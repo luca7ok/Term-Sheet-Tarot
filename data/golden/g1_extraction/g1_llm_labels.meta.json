@@ -7,7 +7,7 @@
   "is_human_gold": false,
   "kappa": 0.817,
   "documents": 30,
-  "regions": 218,
+  "regions": 214,
   "document_ids_from": [
     "pilot.txt",
     "main.txt"
@@ -22,5 +22,8 @@
     "protective_provisions": 0.99
   },
   "attribute_exact_match_on_matched_regions": "102/112 = 0.91 (39 matched region pairs; 5 regions only in this set, 2 only in the second)",
-  "known_weak_spot": "anti_dilution in edgar-0001193125-10-063664-dex31: this set labelled the IPO-triggered fixed adjustments (Section 4(d)(i-3)/(i-4), (i-5)/(i-6)), which the guide's definition (adjustment after a cheaper issuance) does not cover; the second pass labelled the cheaper-issuance formulas instead."
+  "known_weak_spot": "anti_dilution span boundaries still differ between the two passes (kappa 0.654 after adjudication). The 25 main filings had one pass and no adjudication.",
+  "adjudication": "Pilot disagreements between the two LLM passes were adjudicated by reading the source text. edgar-0001193125-10-063664-dex31: removed two anti_dilution regions that adjust the conversion price at an IPO (Section 4(d)(i-4), (i-6)), not after a cheaper issuance; removed one protective_provisions region that only covers an increase in authorised Series I/J shares (not one of the seven matters); removed the Section 2(b) remaining-assets region and set participating true for every series that shares in it, all except Series E-1. edgar-0001193125-23-021672-d379507dex312: removed new_senior_security from the Ritastar consent, whose text lists a Senior Notes conversion and not a new senior security. Multiples stay 1 where the charter states no original issue price. The 25 main filings had a single pass and were not adjudicated.",
+  "kappa_after_adjudication": 0.886,
+  "kappa_after_adjudication_note": "Not an independence measure: the first set was edited after seeing the second pass."
 }
