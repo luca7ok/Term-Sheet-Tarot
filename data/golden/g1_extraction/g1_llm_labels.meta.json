@@ -1,0 +1,16 @@
+{
+  "dataset_version": "g1-llm-v0",
+  "annotation_guide_version": "g1-guide-v1",
+  "corpus_snapshot": null,
+  "corpus_snapshot_note": "not determined when labels were written; raw filings were re-crawled into data/raw/edgar-v2 on 2026-12-04",
+  "source": "LLM-generated (Claude Haiku subagents), one pass per filing, no pre-labels, no human review",
+  "is_human_gold": false,
+  "kappa": null,
+  "documents": 30,
+  "regions": 218,
+  "document_ids_from": [
+    "pilot.txt",
+    "main.txt"
+  ],
+  "format": "Label Studio JSON export (full), readable by tarot.golden.labelstudio.from_export"
+}
