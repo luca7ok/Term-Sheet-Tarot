@@ -5,12 +5,22 @@
   "corpus_snapshot_note": "not determined when labels were written; raw filings were re-crawled into data/raw/edgar-v2 on 2026-12-04",
   "source": "LLM-generated (Claude Haiku subagents), one pass per filing, no pre-labels, no human review",
   "is_human_gold": false,
-  "kappa": null,
+  "kappa": 0.817,
   "documents": 30,
   "regions": 218,
   "document_ids_from": [
     "pilot.txt",
     "main.txt"
   ],
-  "format": "Label Studio JSON export (full), readable by tarot.golden.labelstudio.from_export"
+  "format": "Label Studio JSON export (full), readable by tarot.golden.labelstudio.from_export",
+  "kappa_note": "Pilot only (5 filings, pilot.txt). Computed with tarot.golden.kappa between this label set and a second, independently prompted LLM pass (Claude Haiku subagents, same guide, no access to the first set). Span and clause type at character level; attributes are not part of it. Two LLM passes share the same model family and guide, so this is not agreement between human annotators and the 0.7 gate of the pilot protocol is not met in the intended sense. The second set is not committed.",
+  "kappa_per_type": {
+    "liquidation_preference": 0.913,
+    "anti_dilution": 0.486,
+    "board_composition": 1.0,
+    "drag_along": 1.0,
+    "protective_provisions": 0.99
+  },
+  "attribute_exact_match_on_matched_regions": "102/112 = 0.91 (39 matched region pairs; 5 regions only in this set, 2 only in the second)",
+  "known_weak_spot": "anti_dilution in edgar-0001193125-10-063664-dex31: this set labelled the IPO-triggered fixed adjustments (Section 4(d)(i-3)/(i-4), (i-5)/(i-6)), which the guide's definition (adjustment after a cheaper issuance) does not cover; the second pass labelled the cheaper-issuance formulas instead."
 }
