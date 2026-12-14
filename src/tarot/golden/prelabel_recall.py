@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from tarot.golden.labelstudio import spans
-from tarot.golden.prelabel import prelabel
+from tarot.golden.prelabel import llm_spans, prelabel
 from tarot.ingest.parse import parse_file
 from tarot.schemas import DocumentSource
 
@@ -32,7 +32,17 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.golden.prelabel_recall")
     p.add_argument("raw_dir")
     p.add_argument("gold_export")
+    p.add_argument(
+        "--pre-export",
+        metavar="FILE",
+        help="score an LLM export's snapped regions instead of the heading pre-labeller",
+    )
     a = p.parse_args(argv)
+    llm_export = (
+        json.loads(Path(a.pre_export).read_text(encoding="utf-8")) if a.pre_export else None
+    )
+    llm = llm_spans(llm_export) if llm_export is not None else None
+    llm_text = {t["data"]["document_id"]: t["data"]["text"] for t in llm_export or []}
     files = {f.stem: f for f in Path(a.raw_dir).iterdir() if f.suffix in (".htm", ".html", ".txt")}
     gold, pre = [], []
     for doc, (text, regions) in spans(
@@ -42,7 +52,12 @@ def main(argv: list[str] | None = None) -> None:
         if parsed.text != text:
             raise SystemExit(f"{doc}: parsed text differs from the export text, offsets invalid")
         gold += [(doc, s, e, t) for s, e, t in regions]
-        pre += [(doc, s, e, t) for s, e, t in prelabel(parsed)]
+        if llm is None:
+            pre += [(doc, s, e, t) for s, e, t in prelabel(parsed)]
+            continue
+        if llm_text.get(doc) != text:
+            raise SystemExit(f"{doc}: missing from the pre-label export, or its text differs")
+        pre += [(doc, s, e, t) for s, e, t in llm[doc]]
     res = score(gold, pre)
     fmt = lambda v: "n/a" if v is None else f"{v:.2f}"  # noqa: E731
     for k, (r, pr) in res.items():

@@ -207,3 +207,21 @@ def test_prelabel_from_export_refuses_pilot(tmp_path):
     args = [str(tmp_path), str(tmp_path / "main.txt"), "--from-export", str(tmp_path / "x.json")]
     with pytest.raises(SystemExit, match="refusing"):
         prelabel.main([*args, "--out", str(tmp_path / "o")])
+
+
+def test_recall_scores_llm_pre_labels(tmp_path, capsys):
+    (tmp_path / "d.txt").write_text(SNAP_TEXT)
+    text = parse_file(tmp_path / "d.txt", "d", DocumentSource.UPLOAD).text
+    gold = (_at(text, "In the event"), _at(text, "the Common Stock.", end=True), LP.value, {})
+    (tmp_path / "gold.json").write_text(json.dumps([task("d", text, gold)]))
+    (tmp_path / "llm.json").write_text(json.dumps(_llm_export(text)))
+    prelabel_recall.main(
+        [str(tmp_path), str(tmp_path / "gold.json"), "--pre-export", str(tmp_path / "llm.json")]
+    )
+    out = capsys.readouterr().out
+    assert "all                      recall 1.00  precision 1.00" in out
+    (tmp_path / "llm.json").write_text(json.dumps(_llm_export(text + " changed")))
+    with pytest.raises(SystemExit, match="text differs"):
+        prelabel_recall.main(
+            [str(tmp_path), str(tmp_path / "gold.json"), "--pre-export", str(tmp_path / "llm.json")]
+        )
