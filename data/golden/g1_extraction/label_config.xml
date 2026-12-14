@@ -54,4 +54,5 @@
     <Choice value="majority"/>
     <Choice value="supermajority"/>
   </Choices>
+  <TextArea name="comment" toName="text" perRegion="true" editable="true" visibleWhen="region-selected"/>
 </View>

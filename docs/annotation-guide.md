@@ -1,6 +1,10 @@
-# Annotation guide v1
+# Annotation guide v2
 
-Guide version `g1-guide-v1`. This version is tied to the G1 dataset version, per section 3.1 of the architecture doc.
+Guide version `g1-guide-v2`. This version is tied to the G1 dataset version, per section 3.1 of the architecture doc.
+
+## Changes from v1
+
+v2 adds the six conventions C1 to C6 from `docs/plans/g1-label-fixes.md`, step 0, and three decisions made while reviewing the main filings (C7 to C9). They settle the cases v1 left open: which documents are in scope, how far an `anti_dilution` region reaches, remaining-assets paragraphs, seniority in the middle of a stack, per-share multiples, and the region comment field. They went in as the plan proposed them, without a separate team sign-off, to save time.
 
 ## Purpose
 
@@ -15,12 +19,18 @@ Fill every attribute listed for the type. The tool rejects impossible combinatio
 - `multiple`. The preference as a multiple of the original price. A number above 0. "Original price plus declared dividends" is 1.
 - `participating`. True if holders also share in the remainder with common. False if they take the preference or convert, whichever is more.
 - `cap`. Total return cap as a multiple. Fill it only when `participating` is true. Leave it empty for no cap.
-- `seniority`. `senior`, `pari_passu` or `junior`, relative to the other preferred series.
+- `seniority`. `senior`, `pari_passu` or `junior`, relative to the other preferred series. A series that is paid before at least one other preferred series is `senior`. A series paid after all of them is `junior`. A series paid together with all of them is `pari_passu` (C4).
+
+When the charter states the preference as a per-share amount, `multiple` is that amount divided by the series' original issue price. If no original issue price is stated, divide by the original conversion price. If neither is stated, use 1 (C5).
+
+A "remaining assets" paragraph, which shares what is left after the preferences, is not its own region. It sets `participating` and `cap` on the regions of the series that share in it (C3).
 
 **anti_dilution.** How the conversion price falls after a cheaper issuance.
 
 - `method`. `broad_based_weighted_average`, `narrow_based_weighted_average`, `full_ratchet` or `none`. Broad-based counts all common stock, options and convertibles in the denominator. Narrow-based counts less. Choose `none` when the charter says no adjustment applies.
 - `pay_to_play`. True if holders lose protection or convert when they skip a follow-on round.
+
+The region covers only the price-based adjustment paragraph (C2). Start at its first operative word, for example "In the event the Corporation shall issue … less than the Conversion Price". End after the formula and the definitions of the formula's letters. Leave out the "Additional Shares of Common" definition (span rule 4), "no adjustment" waivers, the deemed-issue and consideration sub-paragraphs, and adjustments for splits, dividends and recapitalisations. Those adjustments are conversion mechanics, which are "none". A charter with only split and dividend adjustments has no `anti_dilution` region. A pay-to-play conversion is not its own region either: record it as `pay_to_play` on the series' `anti_dilution` region.
 
 **board_composition.** Who may elect directors.
 
@@ -51,6 +61,20 @@ Mark a matter in `veto_matters` only if the text lists it. Do not infer matters 
 6. Regions of the same type must not overlap. Regions of different types should not overlap. If they must, kappa counts the earlier start only.
 7. Start and end on word boundaries. A few stray punctuation characters at the edges are fine.
 
+## Documents in scope (C1)
+
+In scope: certificates of incorporation, and any voting, stockholders', shareholders' or securityholders' agreement among the company and its investors.
+
+Out of scope: agreements with a single employee or holder, such as a restricted stock agreement or an employee stockholders agreement, and LLC agreements. Leave an out-of-scope document unlabelled and submit its task empty, even if it has a drag-along or a board clause.
+
+## Decisions made during the G1 review (C7 to C9)
+
+The review of the 25 main filings raised three cases the conventions above did not settle. They apply to every filing.
+
+- **C7. Director vetoes are not protective provisions.** A list of matters that need the approval of a named director or of the board stays unlabelled. Only a consent given by holders, voting as a class, a series or named stockholders, is `protective_provisions`.
+- **C8. No fixed seats, no board region.** If the document fixes no seat count at all, for example a sponsor nominates every director and the board size is left open, leave the clause unlabelled. Do not enter a placeholder count to satisfy the minimum of one seat.
+- **C9. Stated value is an issue price.** For C5, a stated value or purchase price per preferred share, such as "$1,000 per share", counts as the original issue price. Do not divide a per-share preference by a conversion price quoted per common share.
+
 ## What counts as "none"
 
 Unlabelled text is "none". These stay unlabelled.
@@ -64,7 +88,7 @@ If a clause only restates another clause, label the original and leave the resta
 
 ## Multiple series
 
-Make one region per series. Fill the attributes from that series. If the text covers several series at once, make one region and say so in a comment on the region. Series A, B and C often differ in seniority, so check each.
+Make one region per series. Fill the attributes from that series. If the text covers several series at once, make one region and say so in the region's `comment` field, which shows when the region is selected (C6). Series A, B and C often differ in seniority, so check each.
 
 ## NVCA pointers
 
