@@ -1,8 +1,10 @@
 # Fixing the G1 labels from PR #4: step list
 
-This is a working checklist for turning the LLM labels from PR #4 (`data/golden/g1_extraction/g1_llm_labels.json`) into G1 labels that follow `docs/annotation-guide.md` (`g1-guide-v1`). It covers the 25 main filings, which a person reviews starting from the LLM labels as pre-labels, then the 5 pilot filings, which follow the pilot protocol: two people label them from scratch.
+This is a working checklist for turning the LLM labels from PR #4 (now `data/golden/g1_extraction/prelabels/g1_llm_labels.json`) into G1 labels that follow `docs/annotation-guide.md` (`g1-guide-v1`). It covers the 25 main filings, which a person reviews starting from the LLM labels as pre-labels, then the 5 pilot filings, which follow the pilot protocol: two people label them from scratch.
 
 The pre-labels already have their span edges snapped to sentence edges by `python -m tarot.golden.prelabel --from-export` (branch `feat/g1-llm-prelabels`), with section numbers and headings dropped. They still need a human check against every rule below.
+
+**Status, 14 Dec 2026: done by Claude agents, not by people.** The team was short on time, so steps 0 to 8 were run by Claude agents, without Label Studio. The result is `data/golden/g1_extraction/g1.json` (30 filings, 209 regions). Pilot kappa is 0.975 and second-annotator kappa is 0.958. `data/golden/g1_extraction/README.md` records who labelled what, the adjudication decisions and the open questions for a human pass. The checkboxes below were not ticked one by one.
 
 ## Step 0. Agree the conventions first
 
@@ -29,7 +31,7 @@ The guide leaves these cases open, and the LLM labels handle them inconsistently
    ```sh
    uv run python -m tarot.golden.prelabel data/raw/edgar \
      data/golden/g1_extraction/main.txt \
-     --from-export data/golden/g1_extraction/g1_llm_labels.json \
+     --from-export data/golden/g1_extraction/prelabels/g1_llm_labels.json \
      --out data/interim/main_tasks_llm.json
    ```
 
