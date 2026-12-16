@@ -119,3 +119,109 @@ def test_g2_series_that_agree_share_one_row():
     assert len(multiple) == 1
     assert [s["start"] for s in multiple[0]["supporting_spans"]] == [0, 12]
     assert not any("participating" in r["question"] for r in rows)
+
+
+SNAP_TEXT = (
+    "2. Liquidation.\n\n"
+    "(a) Series A Preference. In the event of any liquidation, the holders of\n"
+    "Series A shall be paid one times the original price, before any payment to\n"
+    "the Common Stock.\n\n"
+    "3. Protective Provisions. As long as any Preferred Stock is outstanding,\n"
+    "the Corporation shall not, without consent of the Preferred Majority: (i) amend\n"
+    "this charter; or\n\n"
+    "(ii) pay dividends on the Common Stock\n\n"
+    "7\n\n"
+    "of the Corporation.\n\n"
+    "4. Status of Converted Stock. Converted shares are retired."
+)
+
+
+def _at(text, phrase, end=False):
+    i = text.index(phrase)
+    return i + len(phrase) if end else i
+
+
+def test_snap_widens_line_edges_and_drops_numbers_and_headings():
+    t = SNAP_TEXT
+    # quoted from wrapped lines: starts on the "(a)" number, ends mid-sentence at a line edge
+    s, e = prelabel.snap(t, _at(t, "(a) Series A"), _at(t, "payment to", end=True))
+    assert t[s:e] == t[_at(t, "In the event") : _at(t, "the Common Stock.", end=True)]
+    # starts mid-sentence on the second line, ends on "; or": runs on through item (ii) and
+    # across the page number "7", but stops before the next section
+    s, e = prelabel.snap(
+        t, _at(t, "the Corporation shall not"), _at(t, "this charter; or", end=True)
+    )
+    assert t[s:].startswith("As long as any Preferred Stock")
+    assert t[:e].endswith("on the Common Stock\n\n7\n\nof the Corporation.")
+
+
+def test_snap_keeps_sentences_that_only_look_like_headings():
+    t = "For so long as PAR Capital Management, Inc. holds shares, it may elect one director."
+    assert prelabel.snap(t, 0, len(t)) == (0, len(t))
+    t = "x.\n\nSeries D. Consent of the holders of Series D is required."
+    s, _ = prelabel.snap(t, t.index("Series D."), len(t))
+    assert t[s:].startswith("Consent of the holders")
+
+
+def test_snap_does_not_create_overlaps():
+    t = "Aaa bbb ccc. Ddd eee fff.\n\nGgg hhh."
+    # first region ends mid-sentence just before the second region, which starts mid-sentence
+    regions = [(0, 7), (8, 24)]
+    out = prelabel._snap_doc(t, regions)
+    assert out[0][1] <= out[1][0]
+
+
+def _llm_export(text):
+    lp = (_at(text, "(a) Series A"), _at(text, "payment to", end=True), LP.value)
+    attrs = {"multiple": 1, "participating": False, "seniority": "senior"}
+    return [task("d", text, (*lp, attrs))]
+
+
+def test_llm_tasks_snap_spans_and_keep_attributes(tmp_path):
+    (tmp_path / "d.txt").write_text(SNAP_TEXT)
+    parsed = parse_file(tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    pred = prelabel.llm_tasks([parsed], _llm_export(parsed.text))[0]["predictions"][0]
+    assert pred["model_version"] == "g1-llm-v0"
+    label, *attrs = pred["result"]
+    assert label["value"]["text"].startswith("In the event of any liquidation")
+    assert label["value"]["text"].endswith("the Common Stock.")
+    assert {a["from_name"] for a in attrs} == {"multiple", "participating", "seniority"}
+    assert all(a["id"] == label["id"] and a["to_name"] == "text" for a in attrs)
+    # the predictions still validate as clauses once accepted as an annotation
+    accepted = [{"data": {"document_id": "d", "text": parsed.text}, "annotations": [pred]}]
+    clause = from_export(accepted)["d"][0].clause
+    assert clause.multiple == 1 and clause.seniority == "senior"
+
+
+def test_llm_tasks_refuse_text_that_differs_from_the_parse(tmp_path):
+    (tmp_path / "d.txt").write_text(SNAP_TEXT)
+    parsed = parse_file(tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    with pytest.raises(SystemExit, match="parsed text differs"):
+        prelabel.llm_tasks([parsed], _llm_export(parsed.text + " changed"))
+
+
+def test_prelabel_from_export_refuses_pilot(tmp_path):
+    (tmp_path / "pilot.txt").write_text("d\n")
+    (tmp_path / "main.txt").write_text("d\n")
+    (tmp_path / "x.json").write_text("[]")
+    args = [str(tmp_path), str(tmp_path / "main.txt"), "--from-export", str(tmp_path / "x.json")]
+    with pytest.raises(SystemExit, match="refusing"):
+        prelabel.main([*args, "--out", str(tmp_path / "o")])
+
+
+def test_recall_scores_llm_pre_labels(tmp_path, capsys):
+    (tmp_path / "d.txt").write_text(SNAP_TEXT)
+    text = parse_file(tmp_path / "d.txt", "d", DocumentSource.UPLOAD).text
+    gold = (_at(text, "In the event"), _at(text, "the Common Stock.", end=True), LP.value, {})
+    (tmp_path / "gold.json").write_text(json.dumps([task("d", text, gold)]))
+    (tmp_path / "llm.json").write_text(json.dumps(_llm_export(text)))
+    prelabel_recall.main(
+        [str(tmp_path), str(tmp_path / "gold.json"), "--pre-export", str(tmp_path / "llm.json")]
+    )
+    out = capsys.readouterr().out
+    assert "all                      recall 1.00  precision 1.00" in out
+    (tmp_path / "llm.json").write_text(json.dumps(_llm_export(text + " changed")))
+    with pytest.raises(SystemExit, match="text differs"):
+        prelabel_recall.main(
+            [str(tmp_path), str(tmp_path / "gold.json"), "--pre-export", str(tmp_path / "llm.json")]
+        )
