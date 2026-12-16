@@ -46,7 +46,7 @@ FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
             lambda c: f"{c.investor_seats} investor seats.",
         ),
         (
-            "How is the board composed?",
+            "How many seats does the document fix for investor, common and independent directors?",
             lambda c: (
                 f"{c.investor_seats} investor, {c.common_seats} common and "
                 f"{c.independent_seats} independent seats."
