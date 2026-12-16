@@ -73,9 +73,9 @@ FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
 def _benchmark(g: GoldClause) -> tuple[str, str]:
     t = g.clause.clause_type
     label = t.value.replace("_", " ")
-    got = g.clause.model_dump(mode="json", exclude={"clause_type"})
-    base = BENCHMARK[t].model_dump(mode="json", exclude={"clause_type"})
-    show = lambda v: names(v) if isinstance(v, list) else str(v).replace("_", " ")  # noqa: E731
+    got = g.clause.model_dump(exclude={"clause_type"})
+    base = BENCHMARK[t].model_dump(exclude={"clause_type"})
+    show = lambda v: names(v) if isinstance(v, frozenset) else str(v).replace("_", " ")  # noqa: E731
     diffs = [
         f"{k.replace('_', ' ')} {show(v)} (default {show(base[k])})"
         for k, v in got.items()

@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 from test_golden import task
@@ -119,6 +122,33 @@ def test_g2_series_that_agree_share_one_row():
     assert len(multiple) == 1
     assert [s["start"] for s in multiple[0]["supporting_spans"]] == [0, 12]
     assert not any("participating" in r["question"] for r in rows)
+
+
+def test_g2_benchmark_answer_does_not_depend_on_set_order():
+    probe = (
+        "from tarot.golden.g2 import generate\n"
+        "from tarot.golden.labelstudio import GoldClause\n"
+        "from tarot.ontology.clauses import ProtectiveProvisions, VetoMatter\n"
+        "from tarot.schemas import Span\n"
+        "matters = frozenset(sorted(VetoMatter, reverse=True))\n"
+        "clause = ProtectiveProvisions(veto_matters=matters, voting_threshold='supermajority')\n"
+        "gold = {'d': [GoldClause(span=Span(start=0, end=10), clause=clause)]}\n"
+        "rows = generate(gold, 'v', 's')\n"
+        "print([r['expected_answer'] for r in rows if r['question_type'] == 'benchmark'][0])\n"
+    )
+    answers = {
+        subprocess.run(
+            [sys.executable, "-c", probe],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        for seed in range(8)
+    }
+    assert answers == {
+        "Differs from the NVCA default: voting threshold supermajority (default majority)."
+    }
 
 
 SNAP_TEXT = (
