@@ -7,18 +7,15 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
-from qdrant_client import QdrantClient, models
+from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.parse import Store, parse_and_store
 from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
+from tarot.retrieval.search import Hit, search
 from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_hex
 
-QUERY_PREFIX = (
-    "Instruct: Given a question about a legal contract, retrieve the clause that answers it\n"
-    "Query: "
-)
 SUFFIXES = {".htm", ".html", ".txt"}
 
 
@@ -48,15 +45,6 @@ class IngestResult(TarotModel):
     chunks: int
     embedded: int
     skipped: int
-
-
-class Hit(TarotModel):
-    chunk_id: str
-    score: float
-    section_path: list[str]
-    span_start: int
-    span_end: int
-    text: str
 
 
 class SearchResult(TarotModel):
@@ -107,27 +95,9 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     async def search_document(document_id: str, query: str, k: int = 5) -> SearchResult:
         """Dense search within one document."""
         d = deps()
-        found = d.qdrant.query_points(
-            f"chunks_{d.variant}",
-            query=d.embed([QUERY_PREFIX + query])[0],
-            using="dense",
-            query_filter=models.Filter(
-                must=models.FieldCondition(
-                    key="document_id", match=models.MatchValue(value=document_id)
-                )
-            ),
-            limit=k,
-        )
         return SearchResult(
             document_id=document_id,
-            hits=[
-                Hit(
-                    chunk_id=str(h.id),
-                    score=h.score,
-                    **{f: h.payload[f] for f in Hit.model_fields.keys() - {"chunk_id", "score"}},
-                )
-                for h in found.points
-            ],
+            hits=search(d.qdrant, d.embed, d.variant, document_id, query, k),
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
