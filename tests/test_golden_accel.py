@@ -124,6 +124,23 @@ def test_g2_series_that_agree_share_one_row():
     assert not any("participating" in r["question"] for r in rows)
 
 
+def test_g2_asks_about_pay_to_play_only_when_the_span_holds_the_evidence():
+    def questions(*pay_to_play):
+        regions = [
+            (i * 10, i * 10 + 10, "anti_dilution", {"method": "full_ratchet", "pay_to_play": p})
+            for i, p in enumerate(pay_to_play)
+        ]
+        rows = g2.generate(from_export([task("d", "x" * 20, *regions)]), "v", "s")
+        return {r["question"] for r in rows}
+
+    asked = "Does the anti-dilution protection include pay-to-play?"
+    compared = "How does the anti dilution clause compare with the NVCA default?"
+    method = "Which anti-dilution method applies to the preferred stock?"
+    assert {asked, compared, method} == questions(False)
+    assert {method} == questions(True)
+    assert {method} == questions(True, False)
+
+
 def test_g2_benchmark_answer_does_not_depend_on_set_order():
     probe = (
         "from tarot.golden.g2 import generate\n"
