@@ -33,7 +33,7 @@ def load_split(g2: Path, split: str) -> list[dict]:
     return [r for r in rows if (r["document_id"] in test) == (split == "test")]
 
 
-def _doc_chunks(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str) -> list[Span]:
+def chunk_spans(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str) -> list[Span]:
     scope = models.Filter(
         must=models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id))
     )
@@ -50,7 +50,7 @@ def _doc_chunks(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str
 def evaluate(
     qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
 ) -> dict[str, float]:
-    chunks = {d: _doc_chunks(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
+    chunks = {d: chunk_spans(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
     if missing := [d for d, spans in chunks.items() if not spans]:
         raise ValueError(f"chunks_{variant} has no chunks for {missing}")
     recall, ndcg, n_relevant = [], [], []
