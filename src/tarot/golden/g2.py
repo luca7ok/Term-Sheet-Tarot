@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from tarot.golden.labelstudio import GoldClause, from_export
-from tarot.ontology.clauses import BENCHMARK, ClauseType
+from tarot.ontology.clauses import BENCHMARK, AntiDilution, ClauseType
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
         ),
         (
             "Does the anti-dilution protection include pay-to-play?",
-            lambda c: yn(c.pay_to_play) + ".",
+            lambda c: None if c.pay_to_play else "No.",
         ),
     ),
     ClauseType.board_composition: (
@@ -46,7 +46,7 @@ FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
             lambda c: f"{c.investor_seats} investor seats.",
         ),
         (
-            "How is the board composed?",
+            "How many seats does the document fix for investor, common and independent directors?",
             lambda c: (
                 f"{c.investor_seats} investor, {c.common_seats} common and "
                 f"{c.independent_seats} independent seats."
@@ -70,9 +70,11 @@ FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
 }
 
 
-def _benchmark(g: GoldClause) -> tuple[str, str]:
+def _benchmark(g: GoldClause) -> tuple[str, str | None]:
     t = g.clause.clause_type
-    label = t.value.replace("_", " ")
+    question = f"How does the {t.value.replace('_', ' ')} clause compare with the NVCA default?"
+    if isinstance(g.clause, AntiDilution) and g.clause.pay_to_play:
+        return question, None
     got = g.clause.model_dump(exclude={"clause_type"})
     base = BENCHMARK[t].model_dump(exclude={"clause_type"})
     show = lambda v: names(v) if isinstance(v, frozenset) else str(v).replace("_", " ")  # noqa: E731
@@ -86,7 +88,7 @@ def _benchmark(g: GoldClause) -> tuple[str, str]:
         if diffs
         else ("Matches the NVCA default.")
     )
-    return f"How does the {label} clause compare with the NVCA default?", answer
+    return question, answer
 
 
 def generate(
@@ -100,7 +102,7 @@ def generate(
             + [("benchmark", *_benchmark(g))]
             for g in ordered
         ]
-        answers: dict[str, set[str]] = defaultdict(set)
+        answers: dict[str, set[str | None]] = defaultdict(set)
         for questions in candidates:
             for _, question, answer in questions:
                 answers[question].add(answer)
@@ -111,7 +113,7 @@ def generate(
         emitted: dict[str, dict] = {}
         for g, questions in zip(ordered, candidates, strict=True):
             for kind, q, answer in questions:
-                if len(answers[q]) > 1:
+                if answer is None or len(answers[q]) > 1:
                     continue
                 span = {"chunk_id": None, "start": g.span.start, "end": g.span.end}
                 if q in emitted:  # several series agree: one row citing every span
