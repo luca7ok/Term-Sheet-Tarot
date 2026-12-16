@@ -1,0 +1,33 @@
+{
+  "dataset_version": "g2-v0.1",
+  "corpus_snapshot": "snap-2026-11-24-3060edae",
+  "split": "dev",
+  "k": 10,
+  "embedding_model": {
+    "name": "Qwen/Qwen3-Embedding-0.6B",
+    "version": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+  },
+  "results": {
+    "c0": {
+      "questions": 137,
+      "recall@10": 0.8164754953076121,
+      "ndcg@10": 0.6272656813364732,
+      "chunks_per_document": 50.578947368421055,
+      "relevant_chunks_per_question": 2.4817518248175183
+    },
+    "c1": {
+      "questions": 137,
+      "recall@10": 0.794577685088634,
+      "ndcg@10": 0.6020252592526838,
+      "chunks_per_document": 71.78947368421052,
+      "relevant_chunks_per_question": 2.656934306569343
+    },
+    "c2": {
+      "questions": 137,
+      "recall@10": 0.8065693430656934,
+      "ndcg@10": 0.6413786524602596,
+      "chunks_per_document": 71.78947368421052,
+      "relevant_chunks_per_question": 2.656934306569343
+    }
+  }
+}
