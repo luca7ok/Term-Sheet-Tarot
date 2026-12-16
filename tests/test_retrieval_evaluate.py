@@ -57,6 +57,8 @@ def test_evaluate_scores_the_server_search(tmp_path):
         "questions": 1,
         "recall@1": 1.0,
         "ndcg@1": 1.0,
+        "chunks_per_document": len(chunks),
+        "relevant_chunks_per_question": 1,
     }
     assert evaluate(qdrant, embed, [liquidation], ChunkingVariant.C1, 1)["recall@1"] == 0.0
     with pytest.raises(ValueError, match="no chunks"):
@@ -69,3 +71,4 @@ def test_load_split_partitions_by_test_documents(tmp_path):
     (tmp_path / "test_documents.txt").write_text("b\n")
     assert [r["document_id"] for r in load_split(tmp_path, "dev")] == ["a", "c"]
     assert [r["document_id"] for r in load_split(tmp_path, "test")] == ["b"]
+
