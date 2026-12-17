@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from math import log2
 
 import pytest
@@ -8,6 +9,7 @@ from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import parse_file
 from tarot.retrieval.evaluate import evaluate, load_split, ndcg_at_k, recall_at_k, relevant
+from tarot.retrieval.index_g1 import parsed_g1
 from tarot.schemas import ChunkingVariant, DocumentSource, Span
 
 TEXT = (
@@ -57,6 +59,8 @@ def test_evaluate_scores_the_server_search(tmp_path):
         "questions": 1,
         "recall@1": 1.0,
         "ndcg@1": 1.0,
+        "chunks_per_document": len(chunks),
+        "relevant_chunks_per_question": 1,
     }
     assert evaluate(qdrant, embed, [liquidation], ChunkingVariant.C1, 1)["recall@1"] == 0.0
     with pytest.raises(ValueError, match="no chunks"):
@@ -69,3 +73,13 @@ def test_load_split_partitions_by_test_documents(tmp_path):
     (tmp_path / "test_documents.txt").write_text("b\n")
     assert [r["document_id"] for r in load_split(tmp_path, "dev")] == ["a", "c"]
     assert [r["document_id"] for r in load_split(tmp_path, "test")] == ["b"]
+
+
+def test_g1_corpus_is_what_the_parser_makes_from_the_same_text(tmp_path):
+    docs = parsed_g1()
+    for d in docs:
+        path = tmp_path / f"{d.document.document_id}.txt"
+        path.write_text(d.text)
+        parsed = parse_file(path, d.document.document_id, DocumentSource.UPLOAD)
+        assert (parsed.text, parsed.headings) == (d.text, d.headings)
+    assert Counter(d.document.kind for d in docs) == {"charter": 20, "voting_agreement": 10}

@@ -33,7 +33,7 @@ def load_split(g2: Path, split: str) -> list[dict]:
     return [r for r in rows if (r["document_id"] in test) == (split == "test")]
 
 
-def _doc_chunks(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str) -> list[Span]:
+def chunk_spans(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str) -> list[Span]:
     scope = models.Filter(
         must=models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id))
     )
@@ -50,17 +50,24 @@ def _doc_chunks(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str
 def evaluate(
     qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
 ) -> dict[str, float]:
-    chunks = {d: _doc_chunks(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
+    chunks = {d: chunk_spans(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
     if missing := [d for d, spans in chunks.items() if not spans]:
         raise ValueError(f"chunks_{variant} has no chunks for {missing}")
-    recall, ndcg = [], []
+    recall, ndcg, n_relevant = [], [], []
     for r in rows:
         gold = [Span(start=s["start"], end=s["end"]) for s in r["supporting_spans"]]
         hits = search(qdrant, embed, variant, r["document_id"], r["question"], k)
         ranked = [Span(start=h.span_start, end=h.span_end) for h in hits]
         recall.append(recall_at_k(gold, ranked, k))
         ndcg.append(ndcg_at_k(gold, ranked, chunks[r["document_id"]], k))
-    return {"questions": len(rows), f"recall@{k}": mean(recall), f"ndcg@{k}": mean(ndcg)}
+        n_relevant.append(sum(relevant(c, gold) for c in chunks[r["document_id"]]))
+    return {
+        "questions": len(rows),
+        f"recall@{k}": mean(recall),
+        f"ndcg@{k}": mean(ndcg),
+        "chunks_per_document": mean(len(spans) for spans in chunks.values()),
+        "relevant_chunks_per_question": mean(n_relevant),
+    }
 
 
 def main(argv: list[str] | None = None) -> None:
