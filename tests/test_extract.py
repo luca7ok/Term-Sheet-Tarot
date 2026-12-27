@@ -320,7 +320,13 @@ def test_series_at_the_end_of_a_sentence_is_accepted() -> None:
 
 @pytest.mark.parametrize(
     ("series", "accepted"),
-    [("Series", False), ("Preferred Stock", False), ("Series A Preferred", True)],
+    [
+        ("", False),
+        ("   ", False),
+        ("Series", False),
+        ("Preferred Stock", False),
+        ("Series A Preferred", True),
+    ],
 )
 def test_series_needs_more_than_generic_words(series: str, accepted: bool) -> None:
     reply = {"series": series, "multiple": GOOD}

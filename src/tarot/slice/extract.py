@@ -67,15 +67,15 @@ class _Quoted(TarotModel):
 _REPLY = TypeAdapter(dict[str, Any])
 
 
-# hyphen, soft hyphen, the Unicode dashes and the minus sign, as found in PDF and Word text
-_NAME_CHARS = "[\\w\\-\u00ad\u2010-\u2015\u2212]"
+_NAME_AND_DASH_CHARS = "[\\w\\-\u00ad\u2010-\u2015\u2212]"
 _GENERIC_SERIES_WORDS = {"series", "preferred", "stock", "shares"}
 
 
 def _is_whole_series_name(series: str, text: str) -> bool:
-    if set(series.casefold().split()) <= _GENERIC_SERIES_WORDS:  # also true when blank
+    words = set(series.casefold().split())
+    if not series.strip() or words <= _GENERIC_SERIES_WORDS:
         return False
-    whole = rf"(?<!{_NAME_CHARS}){re.escape(series)}(?!{_NAME_CHARS}|\.\d)"
+    whole = rf"(?<!{_NAME_AND_DASH_CHARS}){re.escape(series)}(?!{_NAME_AND_DASH_CHARS}|\.\d)"
     return re.search(whole, text) is not None
 
 
@@ -93,6 +93,14 @@ def _describe_without_echoing_model_names(errors: dict[str, str]) -> str:
 
 def _verified(checked: _Checked) -> dict[str, Any]:
     return checked.values | ({"series": checked.series} if checked.series else {})
+
+
+def _drop_values_that_changed(checked: _Checked, changed: set[str]) -> None:
+    for name in changed:
+        checked.values.pop(name, None)
+        checked.evidence.pop(name, None)
+        if name == "series":
+            checked.series = None
 
 
 def _check(raw: str, document_text: str, span: ClauseSpan) -> _Checked:
@@ -176,12 +184,7 @@ def extract_span(
             {"role": "user", "content": f"Invalid reply. {named}. Send the whole reply again."},
         ]
 
-    # two verified but different values: neither can be trusted
-    for name in changed:
-        checked.values.pop(name, None)
-        checked.evidence.pop(name, None)
-        if name == "series":
-            checked.series = None
+    _drop_values_that_changed(checked, changed)
     supplied_but_unresolved = supplied_names - _verified(checked).keys()
     if checked.errors or supplied_but_unresolved:
         status = Status.needs_review
