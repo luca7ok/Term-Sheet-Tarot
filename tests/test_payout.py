@@ -30,14 +30,14 @@ def pay(clause, exit_value, invested=INVESTED, ownership=OWNERSHIP):
         (1, 1, 1),
         (4_000_000, 4_000_000, 4_000_000),
         (4_000_001, 4_000_001, 4_000_000),
-        (6_000_000, 6_000_000, 4_000_000),  # the preference takes everything
+        pytest.param(6_000_000, 6_000_000, 4_000_000, id="preference-takes-everything"),
         (6_000_005, 6_000_001, 4_000_000),
-        (20_000_000, 8_800_000, 4_000_000),  # the benchmark starts converting
+        pytest.param(20_000_000, 8_800_000, 4_000_000, id="benchmark-starts-converting"),
         (20_000_005, 8_800_001, 4_000_001),
         (35_999_995, 11_999_999, 7_199_999),
-        (36_000_000, 12_000_000, 7_200_000),  # the cap is reached
+        pytest.param(36_000_000, 12_000_000, 7_200_000, id="cap-reached"),
         (36_000_005, 12_000_000, 7_200_001),
-        (60_000_000, 12_000_000, 12_000_000),  # converting equals the cap
+        pytest.param(60_000_000, 12_000_000, 12_000_000, id="converting-equals-cap"),
         (60_000_005, 12_000_001, 12_000_001),
         (70_000_000, 14_000_000, 14_000_000),
     ],
@@ -91,8 +91,8 @@ def test_a_cap_below_the_multiple_limits_the_preference_too(exit_value, series):
 @pytest.mark.parametrize(
     "participating, exit_value, invested, series, common",
     [
-        (False, "100.01", "0", "66.673366", "33.336634"),  # exactly 66.67336667
-        (True, "100.01", "10", "70.006696", "30.003304"),  # exactly 70.00669667
+        (False, "100.01", "0", "66.673366", "33.336634"),
+        (True, "100.01", "10", "70.006696", "30.003304"),
         (False, "0.000001", "0", "0", "0.000001"),
         (False, "999999999999999.999999", "0", "666666999999999.999999", "333333000000000"),
     ],
@@ -113,14 +113,14 @@ def test_a_fractional_preference_and_benchmark_round_down():
 
 
 def test_a_long_preference_is_not_rounded_before_the_payout():
-    # 5**41 / 10**20 has 29 digits, and 0.2199023255552 is 2**41 / 10**13: their product is 10**8
-    result = pay(
-        clause_with(4.76837158203125, True),
-        1_000_000_000,
-        invested=Decimal("95367431.640625"),
-        ownership=1 - Decimal("0.2199023255552"),
-    )
-    assert result.payouts["Series A"] == Decimal("880097674.4448")
+    multiple = 5**21 / 10**14
+    invested = Decimal(5**20) / 10**6
+    common_share = Decimal(2**41) / 10**13
+    preference_digits = len(str(5**21 * 5**20))
+    assert preference_digits == 29
+    result = pay(clause_with(multiple, True), 10**9, invested, ownership=1 - common_share)
+    preference_kept_from_common = 10**8
+    assert result.payouts["Series A"] == Decimal("780097674.4448") + preference_kept_from_common
 
 
 def test_result_ignores_the_callers_decimal_context():
@@ -227,8 +227,8 @@ def test_payouts_conserve_the_exit_value_across_a_grid(terms, ownership):
     "exit_value, invested, ownership",
     [
         ("0", "4000000", "0.2"),
-        ("6000000", "4000000", "0.2"),  # common gets nothing
-        ("60000000", "4000000", "0.2"),  # no difference from the benchmark
+        pytest.param("6000000", "4000000", "0.2", id="common-gets-nothing"),
+        pytest.param("60000000", "4000000", "0.2", id="no-difference-from-benchmark"),
         ("-0", "4000000", "0.2"),
         ("10000000", "-0", "0"),
         ("10000000", "0", "-0"),

@@ -33,7 +33,6 @@ def simulate_payout(
     if series.strip().lower() in ("", COMMON):
         raise ValueError(f"series name {series!r} must not be blank or common")
     _Deal(exit_value=exit_value, invested=invested, ownership=ownership)
-    # own context, so the caller's precision, rounding and traps cannot change a payout
     with localcontext(Context(prec=100, rounding=ROUND_DOWN)):
         # unary plus turns an input of -0 into 0
         exit_value, invested, ownership = +exit_value, +invested, +ownership
