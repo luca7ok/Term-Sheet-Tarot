@@ -34,7 +34,7 @@ def _amount(text: str) -> Decimal:
 
 
 def _printable(text: str) -> str:
-    """Document text is untrusted, so terminal control codes are removed."""
+    """Remove terminal control codes, because document text is untrusted."""
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
@@ -73,7 +73,8 @@ def main(
     *,
     deps_factory: Callable[[], Deps] = default_deps,
     client: LlmClient | None = None,
-    policy: PolicyCheck | None = None,  # W1-09 supplies check_policy; None withholds the paragraph
+    # Without a policy, the paragraph is withheld. W1-09 adds the real check_policy.
+    policy: PolicyCheck | None = None,
 ) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.slice")
     p.add_argument("--document-id", required=True)

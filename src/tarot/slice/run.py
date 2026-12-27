@@ -38,7 +38,8 @@ class Deal(NamedTuple):
 class ClauseReading(TarotModel):
     clause: ExtractedClause
     status: Status
-    conflict_quotes: tuple[tuple[str, ...], ...] = ()  # one per pair of clause.conflicts
+    # One tuple per conflict in clause.conflicts, with one quote per pair.
+    conflict_quotes: tuple[tuple[str, ...], ...] = ()
     sheet: FactSheet | None = None
     paragraph: Paragraph | None = None
     notes: tuple[str, ...] = ()
@@ -60,7 +61,7 @@ def _compose(
     """Returns the paragraph, the error for the trace, and why the paragraph is withheld."""
     if policy is None:
         return None, _NO_POLICY, _NO_POLICY
-    # one verdict per text, so asking again cannot release a text that was refused
+    # Cache the verdict, so a second call cannot release a text the policy refused.
     policy = cache(policy)
     try:
         return compose_verified(sheet, document_text, compose, policy), None, None
@@ -74,7 +75,7 @@ def _compose(
     if report.passed:
         return template, composer_error, None
     failure = report.failures[0]
-    # the message quotes the refused text, so only the trace may hold it
+    # The message quotes the refused text, so write it to the trace and not to the note.
     error_text = f"{composer_error}; template: {failure.message}"
     return None, error_text, f"the template failed the {failure.check} check"
 
