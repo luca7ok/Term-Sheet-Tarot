@@ -4,6 +4,7 @@ from tarot.schemas.document import Document, DocumentSource, EdgarMetadata, File
 from tarot.schemas.manifest import ComponentVersion, Manifest
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeConflict, RowError, RunId, Status
+from tarot.schemas.trace import TraceRecord
 
 __all__ = [
     "AttributeConflict",
@@ -20,5 +21,6 @@ __all__ = [
     "Span",
     "Status",
     "TarotModel",
+    "TraceRecord",
     "sha256_hex",
 ]
