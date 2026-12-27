@@ -1,5 +1,7 @@
+import importlib
 import json
 import os
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,10 +10,8 @@ from qdrant_client import QdrantClient, models
 
 from tarot.schemas import Chunk, ChunkingVariant, ComponentVersion, EdgarMetadata, sha256_hex
 
-try:
+if sys.platform != "win32":  # Windows has no fcntl
     from fcntl import LOCK_EX, flock
-except ImportError:  # Windows has no fcntl
-    flock = None
 
 Embedder = Callable[[list[str]], list[list[float]]]
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
@@ -20,8 +20,8 @@ SLICE = 64  # upsert every 64 chunks so a crash keeps finished work
 
 
 def qwen_embedder(batch_size: int = 16, allow_cpu: bool = False) -> Embedder:
-    import torch
-    from sentence_transformers import SentenceTransformer
+    torch = importlib.import_module("torch")
+    SentenceTransformer = importlib.import_module("sentence_transformers").SentenceTransformer
 
     if torch.backends.mps.is_available():
         device = "mps"
@@ -64,7 +64,7 @@ def _collection_write_lock(name: str) -> Iterator[None]:
     lock_dir.mkdir(parents=True, exist_ok=True)
     # Keep the file in place so a waiter and a new writer always lock the same inode.
     with (lock_dir / f"{name}.lock").open("a") as lock_file:
-        if flock:  # shortcut: no lock on Windows, run one writer at a time there
+        if sys.platform != "win32":  # shortcut: no lock on Windows, run one writer at a time there
             flock(lock_file, LOCK_EX)
         yield
 
@@ -162,7 +162,9 @@ def _index_locked(
     # Keep old points until every replacement batch has been written successfully.
     obsolete = sorted(have.keys() - current_ids)
     for i in range(0, len(obsolete), SLICE):
-        result = client.delete(name, models.PointIdsList(points=obsolete[i : i + SLICE]), wait=True)
+        result = client.delete(
+            name, models.PointIdsList(points=[*obsolete[i : i + SLICE]]), wait=True
+        )
         if result.status != models.UpdateStatus.COMPLETED:
             raise RuntimeError(
                 f"{name}: obsolete point deletion did not complete ({result.status})"

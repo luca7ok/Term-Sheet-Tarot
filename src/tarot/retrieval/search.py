@@ -41,7 +41,7 @@ def search(
         Hit(
             chunk_id=str(h.id),
             score=h.score,
-            **{f: h.payload[f] for f in Hit.model_fields.keys() - {"chunk_id", "score"}},
+            **{f: (h.payload or {})[f] for f in Hit.model_fields.keys() - {"chunk_id", "score"}},
         )
         for h in found.points
     ]

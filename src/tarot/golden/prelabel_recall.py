@@ -59,7 +59,10 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"{doc}: missing from the pre-label export, or its text differs")
         pre += [(doc, s, e, t) for s, e, t in llm[doc]]
     res = score(gold, pre)
-    fmt = lambda v: "n/a" if v is None else f"{v:.2f}"  # noqa: E731
+
+    def fmt(v: float | None) -> str:
+        return "n/a" if v is None else f"{v:.2f}"
+
     for k, (r, pr) in res.items():
         print(f"{k:24} recall {fmt(r)}  precision {fmt(pr)}")
     r = res["all"][0]

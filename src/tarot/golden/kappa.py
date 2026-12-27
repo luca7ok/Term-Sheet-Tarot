@@ -23,7 +23,8 @@ def _kappa(pairs: Counter) -> float | None:
     if n == 0:
         return None
     po = sum(c for (a, b), c in pairs.items() if a == b) / n
-    ca, cb = Counter(), Counter()
+    ca: Counter = Counter()
+    cb: Counter = Counter()
     for (a, b), c in pairs.items():
         ca[a] += c
         cb[b] += c
@@ -43,7 +44,7 @@ def kappa(export_a: list[dict], export_b: list[dict]) -> dict:
         pairs.update(zip(_chars(text, ra), _chars(text, rb), strict=True))
     per_type = {}
     for t in ClauseType:
-        one_vs_rest = Counter()
+        one_vs_rest: Counter = Counter()
         for (x, y), c in pairs.items():
             one_vs_rest[(x == t, y == t)] += c
         per_type[t.value] = _kappa(one_vs_rest) if any(t in p for p in pairs) else None

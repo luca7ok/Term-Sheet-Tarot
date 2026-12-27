@@ -4,7 +4,7 @@ import html
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import takewhile
 from pathlib import Path
 
@@ -155,11 +155,11 @@ def crawl(client: SecClient, out_dir: Path, limit: int, kinds=tuple(KINDS)) -> i
         if index_path.stat().st_size == 0:
             writer.writeheader()
         # takewhile stops paging a kind's search as soon as that kind is full
-        hits = (
-            (k, h)
-            for k in kinds
-            for h in takewhile(lambda _, k=k: added[k] < limit, search(client, k))
-        )
+
+        def under_limit(k: str) -> Callable[[object], bool]:
+            return lambda _: added[k] < limit
+
+        hits = ((k, h) for k in kinds for h in takewhile(under_limit(k), search(client, k)))
         for kind, hit in hits:
             parsed = parse_hit(hit, kind)
             if parsed is None:

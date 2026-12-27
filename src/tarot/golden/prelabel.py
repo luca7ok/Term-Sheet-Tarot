@@ -78,7 +78,9 @@ _MAX_REACH = 1500  # never move an edge further than this; leave the span for th
 
 def _ends_sentence(text: str, dot: int) -> bool:
     """Whether the period at text[dot] ends a sentence, not an abbreviation or an initial."""
-    word = re.search(r"[\w.]*$", text[:dot]).group(0).lower()
+    match = re.search(r"[\w.]*$", text[:dot])
+    assert match  # the pattern also matches the empty string
+    word = match.group(0).lower()
     if re.fullmatch(r"[a-z]", word):  # an initial, unless it names a series: "Series D."
         return bool(re.search(r"\b(?:series|class)\s+\w$", text[:dot], re.IGNORECASE))
     return word not in _ABBR

@@ -70,6 +70,7 @@ def chunk(
     if variant not in (ChunkingVariant.C0, ChunkingVariant.C1, ChunkingVariant.C2):
         raise ValueError(f"{variant} waits for E1 (Week 8)")
     text = parsed.text
+    bounds: list[tuple[int, int, tuple[str, ...]]]
     if variant == ChunkingVariant.C0:
         bounds = [(0, len(text), ())]
     else:
@@ -85,7 +86,7 @@ def chunk(
     doc_type = {
         "charter": "Certificate of Incorporation",
         "voting_agreement": "Voting Agreement",
-    }.get(parsed.document.kind, "Document")
+    }.get(parsed.document.kind or "", "Document")
     defined = _defined_terms(text) if variant == ChunkingVariant.C2 else set()
     chunks = []
     for start, end, path in bounds:

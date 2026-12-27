@@ -42,7 +42,8 @@ def chunk_spans(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str
         points, offset = qdrant.scroll(
             f"chunks_{variant}", scope, offset=offset, limit=256, with_payload=True
         )
-        spans += [Span(start=p.payload["span_start"], end=p.payload["span_end"]) for p in points]
+        payloads = [p.payload or {} for p in points]
+        spans += [Span(start=p["span_start"], end=p["span_end"]) for p in payloads]
         if offset is None:
             return spans
 

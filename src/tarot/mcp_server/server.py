@@ -68,7 +68,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     # shortcut: async tools keep sqlite on one thread but block the loop while embedding
     mcp = MCPServer("term-sheet-tarot")
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
     async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
         """Parse, chunk and index an upload, replacing its prior chunks for the same document ID."""
         d = deps()
@@ -91,7 +91,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             skipped=len(chunks) - embedded,
         )
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def search_document(document_id: str, query: str, k: int = 5) -> SearchResult:
         """Dense search within one document."""
         d = deps()
@@ -100,7 +100,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             hits=search(d.qdrant, d.embed, d.variant, document_id, query, k),
         )
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     def query_graph(clauses: list[dict]) -> GraphResult:
         """Match risk patterns and expansion edges for extracted clauses."""
         try:
