@@ -13,11 +13,15 @@ def _trace_path(run_id: str, root: Path) -> Path:
     return root / _RUN_ID.validate_python(run_id) / "trace.jsonl"
 
 
+# shortcut: one writer per run_id, no lock or fsync; add both if runs are ever written in parallel
 def append(record: TraceRecord, root: Path = RUNS) -> None:
+    # revalidate, then parse the exact line back, so nothing unreadable reaches the disk
+    line = TraceRecord.model_validate(record.model_dump()).model_dump_json()
+    TraceRecord.model_validate_json(line)
     path = _trace_path(record.run_id, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("ab") as file:
-        file.write(record.model_dump_json().encode() + b"\n")
+        file.write(line.encode() + b"\n")
 
 
 def read(run_id: str, root: Path = RUNS) -> list[TraceRecord]:

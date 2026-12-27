@@ -166,3 +166,31 @@ def test_default_root_is_runs(tmp_path, monkeypatch):
 
     assert (tmp_path / "runs" / "run-1" / "trace.jsonl").is_file()
     assert read("run-1") == [record()]
+
+
+def assert_append_writes_nothing(tmp_path, bad, message):
+    with pytest.raises(ValueError, match=message):
+        append(bad, root=tmp_path / "runs")
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_append_rejects_a_record_too_deep_to_read_back(tmp_path):
+    nested = 0
+    for _ in range(200):
+        nested = [nested]
+
+    assert_append_writes_nothing(tmp_path, record(output={"a": nested}), "recursion limit")
+
+
+def test_append_rejects_nan_added_after_construction(tmp_path):
+    edited = record()
+    edited.output["multiple"] = float("nan")
+
+    assert_append_writes_nothing(tmp_path, edited, "Out of range float values")
+
+
+def test_append_rejects_a_lone_surrogate_without_creating_a_file(tmp_path):
+    bad = record(output={"quote": "\ud800"})
+
+    assert_append_writes_nothing(tmp_path, bad, "surrogates not allowed")
