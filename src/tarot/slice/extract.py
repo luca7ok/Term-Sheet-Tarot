@@ -67,8 +67,16 @@ class _Quoted(TarotModel):
 _REPLY = TypeAdapter(dict[str, Any])
 
 
+# hyphen, soft hyphen, the Unicode dashes and the minus sign, as found in PDF and Word text
+_NAME_CHARS = "[\\w\\-\u00ad\u2010-\u2015\u2212]"
+_GENERIC_SERIES_WORDS = {"series", "preferred", "stock", "shares"}
+
+
 def _is_whole_series_name(series: str, text: str) -> bool:
-    return bool(series.strip() and re.search(rf"(?<![\w-]){re.escape(series)}(?![\w-])", text))
+    if set(series.casefold().split()) <= _GENERIC_SERIES_WORDS:  # also true when blank
+        return False
+    whole = rf"(?<!{_NAME_CHARS}){re.escape(series)}(?!{_NAME_CHARS}|\.\d)"
+    return re.search(whole, text) is not None
 
 
 def _tag_the_text_cannot_close(text: str) -> str:
@@ -81,6 +89,10 @@ def _describe_without_echoing_model_names(errors: dict[str, str]) -> str:
         f"{name if name in known else 'unknown attribute'}: {error}"
         for name, error in errors.items()
     )
+
+
+def _verified(checked: _Checked) -> dict[str, Any]:
+    return checked.values | ({"series": checked.series} if checked.series else {})
 
 
 def _check(raw: str, document_text: str, span: ClauseSpan) -> _Checked:
@@ -98,7 +110,7 @@ def _check(raw: str, document_text: str, span: ClauseSpan) -> _Checked:
         if isinstance(series, str) and _is_whole_series_name(series, text):
             checked.series = series
         else:
-            checked.errors["series"] = "not an exact substring of the block"
+            checked.errors["series"] = "not the exact name of one series in the block"
 
     for name, item in reply.items():
         if item is None:
@@ -147,10 +159,15 @@ def extract_span(
     ]
     schema = _reply_schema()
     supplied_names: set[str] = set()
+    first_verified: dict[str, Any] = {}
+    changed: set[str] = set()
     for _ in range(2):
         raw = client.complete_json(messages, schema)
         checked = _check(raw, document_text, span)
         supplied_names |= checked.supplied_names
+        for name, value in _verified(checked).items():
+            if first_verified.setdefault(name, value) != value:
+                changed.add(name)
         if not checked.errors:
             break
         named = _describe_without_echoing_model_names(checked.errors)
@@ -159,8 +176,13 @@ def extract_span(
             {"role": "user", "content": f"Invalid reply. {named}. Send the whole reply again."},
         ]
 
-    resolved = checked.values.keys() | ({"series"} if checked.series else set())
-    supplied_but_unresolved = supplied_names - resolved
+    # two verified but different values: neither can be trusted
+    for name in changed:
+        checked.values.pop(name, None)
+        checked.evidence.pop(name, None)
+        if name == "series":
+            checked.series = None
+    supplied_but_unresolved = supplied_names - _verified(checked).keys()
     if checked.errors or supplied_but_unresolved:
         status = Status.needs_review
     elif checked.values:
