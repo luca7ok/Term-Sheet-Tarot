@@ -1,5 +1,3 @@
-"""Extract a liquidation preference from one clause span (spec §3.2)."""
-
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,17 +34,18 @@ class _Checked:
     values: dict[str, Any] = field(default_factory=dict)
     evidence: dict[str, Evidence] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
-    claimed: set[str] = field(default_factory=set)  # every name the reply gave something for
+    supplied_names: set[str] = field(default_factory=set)
 
 
 def _reply_schema() -> dict[str, Any]:
     attributes = LiquidationPreferenceAttributes.model_json_schema()
     properties: dict[str, Any] = {"series": {"type": ["string", "null"]}}
     for name, prop in attributes["properties"].items():
+        non_null_schema = prop["anyOf"][0]
         properties[name] = {
             "type": "object",
             "properties": {
-                "value": prop["anyOf"][0],  # the non-null branch
+                "value": non_null_schema,
                 "quote": {"type": "string", "minLength": 1},
             },
             "required": ["value", "quote"],
@@ -68,8 +67,23 @@ class _Quoted(TarotModel):
 _REPLY = TypeAdapter(dict[str, Any])
 
 
+def _is_whole_series_name(series: str, text: str) -> bool:
+    return bool(series.strip() and re.search(rf"(?<![\w-]){re.escape(series)}(?![\w-])", text))
+
+
+def _tag_the_text_cannot_close(text: str) -> str:
+    return f"span-{sha256_hex(text)[:16]}"
+
+
+def _describe_without_echoing_model_names(errors: dict[str, str]) -> str:
+    known = {"reply", "series", *LiquidationPreferenceAttributes.model_fields}
+    return "; ".join(
+        f"{name if name in known else 'unknown attribute'}: {error}"
+        for name, error in errors.items()
+    )
+
+
 def _check(raw: str, document_text: str, span: ClauseSpan) -> _Checked:
-    """Split a reply into what passed and an error for each part that did not."""
     checked = _Checked()
     try:
         reply = _REPLY.validate_json(raw)
@@ -77,16 +91,11 @@ def _check(raw: str, document_text: str, span: ClauseSpan) -> _Checked:
         checked.errors["reply"] = f"not a JSON object ({error.errors()[0]['msg']})"
         return checked
 
-    checked.claimed = {name for name, item in reply.items() if item is not None}
+    checked.supplied_names = {name for name, item in reply.items() if item is not None}
     series = reply.pop("series", None)
     if series is not None:
         text = document_text[span.start : span.end]
-        # whole-name match, so "Series A" is not found inside "Series A-1"
-        if (
-            isinstance(series, str)
-            and series.strip()
-            and re.search(rf"(?<![\w-]){re.escape(series)}(?![\w-])", text)
-        ):
+        if isinstance(series, str) and _is_whole_series_name(series, text):
             checked.series = series
         else:
             checked.errors["series"] = "not an exact substring of the block"
@@ -131,36 +140,28 @@ def extract_span(
     if span.end > len(document_text):
         raise ValueError(f"span end ({span.end}) is past the end of the document")
     text = document_text[span.start : span.end]
-    # a hash of the text as the tag, so the text cannot contain its own closing tag
-    tag = f"span-{sha256_hex(text)[:16]}"
+    tag = _tag_the_text_cannot_close(text)
     messages = [
         {"role": "system", "content": _SYSTEM.format(tag=tag)},
         {"role": "user", "content": f"<{tag}>\n{text}\n</{tag}>"},
     ]
     schema = _reply_schema()
-    claimed: set[str] = set()
+    supplied_names: set[str] = set()
     for _ in range(2):
         raw = client.complete_json(messages, schema)
         checked = _check(raw, document_text, span)
-        claimed |= checked.claimed
+        supplied_names |= checked.supplied_names
         if not checked.errors:
             break
-        # only our own names go back: a reply key may carry text injected by the document
-        known = {"reply", "series", *LiquidationPreferenceAttributes.model_fields}
-        named = "; ".join(
-            f"{name if name in known else 'unknown attribute'}: {error}"
-            for name, error in checked.errors.items()
-        )
+        named = _describe_without_echoing_model_names(checked.errors)
         messages += [
             {"role": "assistant", "content": raw},
             {"role": "user", "content": f"Invalid reply. {named}. Send the whole reply again."},
         ]
 
-    # Anything claimed in either attempt and absent from the result is unresolved: an ok
-    # clause without its cap would read as uncapped downstream.
     resolved = checked.values.keys() | ({"series"} if checked.series else set())
-    dropped = claimed - resolved
-    if checked.errors or dropped:
+    supplied_but_unresolved = supplied_names - resolved
+    if checked.errors or supplied_but_unresolved:
         status = Status.needs_review
     elif checked.values:
         status = Status.ok

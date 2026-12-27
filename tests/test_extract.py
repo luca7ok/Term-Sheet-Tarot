@@ -25,7 +25,6 @@ GOOD = quoted(1, "one times the Original\nIssue Price")
 
 
 def run(*replies: object) -> tuple[ExtractedClause, list[dict]]:
-    """Serve one reply per call; a str is sent as raw model content."""
     requests: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -97,8 +96,8 @@ def test_bad_then_good_quote_is_ok_and_the_retry_names_the_error() -> None:
     "quote",
     [
         "One times the Original",
-        "one times the Original Issue Price",  # space where the source has a newline
-        "one times the Original Issue Price.\n\n",  # only in the preamble, outside the span
+        pytest.param("one times the Original Issue Price", id="space-for-newline"),
+        pytest.param("one times the Original Issue Price.\n\n", id="runs-past-span-end"),
         "",
         "   ",
     ],
@@ -190,7 +189,6 @@ def test_cap_without_participation_drops_both() -> None:
 
 
 def test_attribute_dropped_on_retry_instead_of_fixed_is_needs_review() -> None:
-    # an ok clause with a silently dropped cap would read as uncapped downstream
     first = {"multiple": GOOD, "participation_cap_multiple": quoted(3, "three times")}
     clause, _ = run(first, {"multiple": GOOD})
 
@@ -244,7 +242,6 @@ def test_url_and_model_come_from_the_environment(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize(
     ("first", "second"),
     [
-        # a passed cap disappears while another quote is being fixed
         (
             {"multiple": BAD, "participation_cap_multiple": quoted(3, "one times")},
             {"multiple": GOOD},
@@ -276,13 +273,19 @@ def test_prompt_names_every_field() -> None:
         assert name in request["messages"][0]["content"]
 
 
-@pytest.mark.parametrize("series", ["Series", "Series A Pref", "eries A"])
+@pytest.mark.parametrize("series", ["Series A Pref", "eries A"])
 def test_series_cut_inside_a_word_is_rejected(series: str) -> None:
     reply = {"series": series, "multiple": GOOD}
     clause, _ = run(reply, reply)
 
-    # "Series" alone is a whole word, the other two cut one in half
-    assert (clause.series is None) is (series != "Series")
+    assert clause.status is Status.needs_review
+    assert clause.series is None
+
+
+def test_any_whole_word_in_the_span_is_accepted_as_a_series() -> None:
+    clause, _ = run({"series": "Series", "multiple": GOOD})
+
+    assert clause.series == "Series"
 
 
 def test_series_prefix_of_a_hyphenated_series_is_rejected() -> None:

@@ -1,5 +1,3 @@
-"""Client for a self-hosted OpenAI-compatible endpoint."""
-
 import os
 from typing import Any
 
