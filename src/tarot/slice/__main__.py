@@ -1,8 +1,10 @@
 import argparse
+import sqlite3
 from collections.abc import Callable, Sequence
 from decimal import Decimal, InvalidOperation
 
 from pydantic import TypeAdapter
+from qdrant_client.http.exceptions import ApiException
 
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps, default_deps
@@ -36,16 +38,15 @@ def _printable(text: str) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
-def _lines(reading: ClauseReading, document_text: str) -> list[str]:
+def _lines(reading: ClauseReading) -> list[str]:
     clause, sheet = reading.clause, reading.sheet
     series = _printable(clause.series or "not stated")
     status = _STATUS_TEXT[reading.status]
     lines = [f"Clause: {_printable(clause.clause_id)} | Series: {series} | Status: {status}"]
-    for conflict in clause.conflicts:
+    for conflict, quotes in zip(clause.conflicts, reading.conflict_quotes, strict=True):
         sides = " | ".join(
-            f'{value} "{_printable(document_text[span.start : span.end])}"'
-            f" [{span.start}:{span.end}]"
-            for value, span in conflict.pairs
+            f'{value} "{_printable(quote)}" [{span.start}:{span.end}]'
+            for (value, span), quote in zip(conflict.pairs, quotes, strict=True)
         )
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")
     if sheet is not None:
@@ -85,17 +86,17 @@ def main(
     deal = None if None in amounts else Deal(*amounts)
     try:
         deps = deps_factory()
-    except (ImportError, RuntimeError) as error:
-        raise SystemExit(f"error: cannot load the embedder: {error}") from error
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+        raise SystemExit(f"error: cannot start: {error}") from error
     try:
         readings = run_slice(
             args.document_id, args.run_id, deps, client or LlmClient(), policy=policy, deal=deal
         )
     except (LlmError, ValueError) as error:
         raise SystemExit(f"error: {error}") from error
-    parsed = deps.store.get(args.document_id)
-    document_text = parsed.text if parsed else ""
-    print("\n\n".join("\n".join(_lines(r, document_text)) for r in readings))
+    except ApiException as error:
+        raise SystemExit(f"error: search index unavailable: {error}") from error
+    print("\n\n".join("\n".join(_lines(r)) for r in readings))
 
 
 if __name__ == "__main__":

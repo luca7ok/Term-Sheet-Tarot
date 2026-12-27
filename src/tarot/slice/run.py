@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -37,6 +38,7 @@ class Deal(NamedTuple):
 class ClauseReading(TarotModel):
     clause: ExtractedClause
     status: Status
+    conflict_quotes: tuple[tuple[str, ...], ...] = ()  # one per pair of clause.conflicts
     sheet: FactSheet | None = None
     paragraph: Paragraph | None = None
     notes: tuple[str, ...] = ()
@@ -58,6 +60,8 @@ def _compose(
     """Returns the paragraph, the error for the trace, and why the paragraph is withheld."""
     if policy is None:
         return None, _NO_POLICY, _NO_POLICY
+    # one verdict per text, so asking again cannot release a text that was refused
+    policy = cache(policy)
     try:
         return compose_verified(sheet, document_text, compose, policy), None, None
     except (LlmError, ValueError) as error:
@@ -124,7 +128,13 @@ def run_slice(
         source = {"content_hash": parsed.document.content_hash, "variant": deps.variant.value}
         record("extract", source, stated, clause.status)
         if clause.status is not Status.ok:
-            return ClauseReading(clause=clause, status=clause.status, notes=shared_notes)
+            quotes = tuple(
+                tuple(parsed.text[span.start : span.end] for _, span in conflict.pairs)
+                for conflict in clause.conflicts
+            )
+            return ClauseReading(
+                clause=clause, status=clause.status, conflict_quotes=quotes, notes=shared_notes
+            )
 
         def needs_review(
             step: str, input: dict[str, Any], error: ValueError, notes: tuple[str, ...]

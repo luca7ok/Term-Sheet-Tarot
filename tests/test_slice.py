@@ -1,10 +1,12 @@
 import json
+import sqlite3
 from decimal import Decimal
 from pathlib import Path
 
 import httpx
 import pytest
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
@@ -42,6 +44,7 @@ class Filing:
 
     def __init__(self, tmp_path: Path, replies: dict[str, object], *sections: str) -> None:
         self.runs = tmp_path / "runs"
+        self.on_model_call = lambda: None
         path = tmp_path / "d.txt"
         path.write_text("ARTICLE IV\n" + "\n\n".join(sections) + "\n")
         self.deps = Deps(
@@ -57,6 +60,7 @@ class Filing:
         index_chunks(self.deps.qdrant, chunks, self.deps.embed, {})
 
         def handler(request: httpx.Request) -> httpx.Response:
+            self.on_model_call()
             block = json.loads(request.content)["messages"][1]["content"]
             reply = next((r for marker, r in replies.items() if marker in block), {})
             return httpx.Response(
@@ -488,11 +492,57 @@ def test_reusing_a_run_id_adds_to_its_trace(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "error", [ModuleNotFoundError("No module named 'torch'"), RuntimeError("no MPS or CUDA device")]
+    "error",
+    [
+        ModuleNotFoundError("No module named 'torch'"),
+        RuntimeError("no MPS or CUDA device"),
+        ValueError("'c9' is not a valid ChunkingVariant"),
+        OSError("no cached model files"),
+        sqlite3.OperationalError("unable to open database file"),
+    ],
 )
-def test_the_cli_exits_with_a_clear_message_when_the_embedder_cannot_load(error):
+def test_the_cli_exits_with_a_clear_message_when_it_cannot_start(error):
     def deps_factory():
         raise error
 
-    with pytest.raises(SystemExit, match=f"^error: cannot load the embedder: {error}"):
+    with pytest.raises(SystemExit, match=f"^error: cannot start: {error}"):
         main(["--document-id", "d", "--run-id", "r1"], deps_factory=deps_factory)
+
+
+def test_text_the_policy_refused_once_is_never_released_by_asking_again(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    verdicts = iter(["alarmism"])
+
+    (reading,) = filing.run(policy=lambda text: next(verdicts, None))
+
+    assert reading.paragraph is None
+    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
+
+
+def test_the_cli_exits_with_a_clear_message_when_the_index_is_down(tmp_path, monkeypatch):
+    filing = Filing(tmp_path, {}, ONE_X)
+
+    def refuse(*args, **kwargs):
+        raise ResponseHandlingException(ConnectionError("connection refused"))
+
+    monkeypatch.setattr(filing.deps.qdrant, "query_points", refuse)
+
+    with pytest.raises(SystemExit, match="^error: search index unavailable: .*refused"):
+        cli(filing, monkeypatch)
+
+
+def test_conflict_quotes_come_from_the_text_that_was_read(tmp_path, monkeypatch, capsys):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+
+    def ingest_a_new_version():
+        path = tmp_path / "d.txt"
+        path.write_text("A new first line.\n" + ONE_X + "\n\n" + TWO_X + "\n")
+        parse_and_store(filing.deps.store, path, "d", DocumentSource.UPLOAD)
+
+    filing.on_model_call = ingest_a_new_version
+
+    cli(filing, monkeypatch)
+
+    assert 'multiple: 1.0 "one times"' in (out := capsys.readouterr().out)
+    assert '| 2.0 "two times"' in out
