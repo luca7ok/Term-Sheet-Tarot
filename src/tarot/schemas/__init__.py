@@ -3,8 +3,10 @@ from tarot.schemas.chunk import Chunk, ChunkingVariant
 from tarot.schemas.document import Document, DocumentSource, EdgarMetadata, FileType
 from tarot.schemas.manifest import ComponentVersion, Manifest
 from tarot.schemas.span import Span
+from tarot.schemas.status import AttributeConflict, RowError, RunId, Status
 
 __all__ = [
+    "AttributeConflict",
     "Chunk",
     "ChunkingVariant",
     "ComponentVersion",
@@ -13,7 +15,10 @@ __all__ = [
     "EdgarMetadata",
     "FileType",
     "Manifest",
+    "RowError",
+    "RunId",
     "Span",
+    "Status",
     "TarotModel",
     "sha256_hex",
 ]
