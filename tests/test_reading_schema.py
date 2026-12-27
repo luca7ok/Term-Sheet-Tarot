@@ -19,7 +19,6 @@ from tarot.schemas.reading import (
 from tarot.schemas.scoring import PayoutResult, RuleResult
 
 BASE = ["LP-BASE", 20]
-# the §3.3 worked example
 RULES = {
     "score": 50,
     "fired": [["LP-BASE", 20], ["LP-MULT", 15], ["LP-PART", 20], ["LP-CAP", -5]],
@@ -54,7 +53,7 @@ def rejects(message, model, data):
         (PayoutResult, PAYOUT),
         (Card, CARD),
         (FactSheet, SHEET),
-        (FactSheet, SHEET | {"payout": None}),  # no deal numbers were given
+        (FactSheet, SHEET | {"payout": None}),
         (Claim, CLAIM),
         (Paragraph, PARAGRAPH),
         (CheckFailure, FAILURE),
@@ -71,7 +70,7 @@ def test_spec_example_round_trips_and_every_field_is_required(model, data):
 
 
 def test_score_bounds():
-    for points, score in ((-20, 0), (-21, 0), (80, 100), (81, 100)):  # clamped at both ends
+    for points, score in ((-20, 0), (-21, 0), (80, 100), (81, 100)):
         data = RULES | {"fired": [BASE, ["LP-X", points]], "worse_than_benchmark": points > 0}
         assert RuleResult.model_validate(data | {"score": score}).score == score
     rejects("greater than or equal to 0", RuleResult, RULES | {"score": -1})
@@ -82,10 +81,17 @@ def test_score_bounds():
     "fired, score, deviations, worse",
     [
         ([BASE], 20, [], False),
-        ([BASE], 20, ["multiple"], False),  # founder-friendly: 0.5x differs but is not worse
+        ([BASE], 20, ["multiple"], False),
         ([BASE, ["LP-CAP", -5], ["LP-X", 0]], 15, ["multiple"], False),
         ([BASE, ["LP-X", 1]], 21, ["multiple"], True),
-        ([BASE, ["LP-DIV", 10]], 30, [], True),  # worse without any benchmark deviation
+        ([BASE, ["LP-DIV", 10]], 30, [], True),
+    ],
+    ids=[
+        "benchmark terms",
+        "founder-friendly deviation",
+        "zero and negative points",
+        "one point is enough",
+        "worse without a deviation",
     ],
 )
 def test_worse_than_benchmark_only_when_a_non_base_rule_adds_points(
@@ -99,7 +105,6 @@ def test_worse_than_benchmark_only_when_a_non_base_rule_adds_points(
 
 
 def test_base_rule_ids_must_have_fired():
-    # a typo here would count LP-BASE as a non-base rule
     rejects("base rules ['LP-BSE'] did not fire", RuleResult, RULES | {"base_rule_ids": ["LP-BSE"]})
 
 
@@ -159,13 +164,11 @@ def test_rule_result_rejects(message, change):
         ),
         ("no more than 6 decimal places", {"exit_value": "0.0000001"}),
         ("less than or equal to 1000000000000000", {"exit_value": "1000000000000000.000001"}),
-        # unbounded, this exponent takes seconds to expand
         ("less than or equal to 1000000000000000", {"exit_value": "1E+3000000"}),
         (
             "greater than or equal to -1000000000000000",
             {"difference": {"series_a": "2800000", "common": "-1000000000000001"}},
         ),
-        # a JSON number may already have been rounded by the parser
         ("a string in JSON", {"exit_value": 10000000}),
         ("a string in JSON", {"exit_value": 10000000.5}),
         ("a string in JSON", {"payouts": {"series_a": 6800000, "common": "3200000"}}),
@@ -183,7 +186,7 @@ def test_payout_rejects_floats():
 def test_payout_checks_do_not_depend_on_decimal_precision():
     off_by_one = {"payouts": {"series_a": "6800000", "common": "3200001"}}
     moved_by_one = {"payouts": {"series_a": "6800001", "common": "3199999"}}
-    with localcontext(prec=3):  # Decimal arithmetic would round both errors away
+    with localcontext(prec=3):
         rejects("Value error, payouts must sum to", PayoutResult, PAYOUT | off_by_one)
         rejects("difference for 'series_a'", PayoutResult, PAYOUT | moved_by_one)
 
@@ -232,16 +235,13 @@ def test_fact_sheet_has_no_place_for_document_text():
     ids=lambda clause: clause["status"],
 )
 def test_fact_sheet_rejects_a_clause_that_is_not_ok(clause):
-    ExtractedClause.model_validate_json(
-        json.dumps(clause)
-    )  # valid alone, so only the sheet objects
+    ExtractedClause.model_validate_json(json.dumps(clause))
     message = f"a fact sheet needs an ok clause, not {clause['status']}"
     rejects(message, FactSheet, SHEET | {"clause": clause})
 
 
 @pytest.mark.parametrize("name", ["multiple", "participating"])
 def test_fact_sheet_rejects_an_ok_clause_that_cannot_be_scored(name):
-    # the cap needs participation, so leave it out with either
     clause = payload(attributes=without(name, "participation_cap_multiple"))
     assert ExtractedClause.model_validate_json(json.dumps(clause)).status == "ok"
     rejects(f"a fact sheet needs a stated {name}", FactSheet, SHEET | {"clause": clause})
@@ -269,7 +269,6 @@ def test_claim_accepts_each_source_kind(source):
         ("does not match any of the expected tags", {"source": {"kind": "opinion"}}),
         ("name\n  Field required", {"source": {"kind": "attribute"}}),
         ("at least 1 character", {"source": {"kind": "attribute", "name": ""}}),
-        # two sources: as a list, merged into one object, or as a second field
         (
             "Input should be an object",
             {"source": [MULTIPLE, {"kind": "rule", "rule_id": "LP-MULT"}]},
@@ -322,7 +321,6 @@ def test_claim_source_rejects_a_blank_reference(source, field, message, blank):
 
 
 def test_paragraph_rejects_no_claims_and_a_non_boolean_fallback():
-    # an empty paragraph would pass every critic check
     rejects("at least 1 item", Paragraph, PARAGRAPH | {"claims": []})
     rejects("valid boolean", Paragraph, PARAGRAPH | {"is_fallback": "no"})
 

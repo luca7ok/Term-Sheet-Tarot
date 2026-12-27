@@ -35,9 +35,8 @@ Payouts = Annotated[dict[NonEmpty, Annotated[Money, Field(ge=0)]], Field(min_len
 class RuleResult(TarotModel):
     score: int = Field(ge=0, le=100, strict=True)
     fired: tuple[tuple[NonEmpty, StrictInt], ...] = Field(min_length=1)
-    # rules whose condition is "true"; W1-01 derives them from the rules file, not visible here
     base_rule_ids: tuple[NonEmpty, ...] = Field(min_length=1)
-    deviations: tuple[str, ...]  # every difference from the benchmark, in either direction
+    deviations: tuple[str, ...]
     worse_than_benchmark: StrictBool
     rules_version: NonEmpty
 
@@ -51,7 +50,7 @@ class RuleResult(TarotModel):
         if self.score != score:
             raise ValueError(f"score must be {score} for the fired rules")
         missing = set(self.base_rule_ids) - set(fired_ids)
-        if missing:  # a base rule always fires, so this is a wrong id
+        if missing:
             raise ValueError(f"base rules {sorted(missing)} did not fire")
         worse = any(pts > 0 and rule_id not in self.base_rule_ids for rule_id, pts in self.fired)
         if self.worse_than_benchmark != worse:
@@ -69,9 +68,7 @@ class PayoutResult(TarotModel):
     exit_value: Money = Field(ge=0)
     payouts: Payouts
     benchmark_payouts: Payouts
-    difference: dict[
-        NonEmpty, Annotated[Money, Field(ge=-(10**15))]
-    ]  # payouts minus benchmark_payouts
+    difference: dict[NonEmpty, Annotated[Money, Field(ge=-(10**15))]]
 
     @model_validator(mode="after")
     def _money_is_conserved(self) -> Self:

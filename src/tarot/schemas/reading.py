@@ -22,17 +22,17 @@ class Orientation(StrEnum):
 
 class Card(TarotModel):
     suit: Suit
-    rank: int = Field(ge=1, le=10, strict=True)  # 1 is the Ace
+    rank: int = Field(ge=1, le=10, strict=True)
     orientation: Orientation
 
 
 class FactSheet(TarotModel):
-    """The only things a composer may see. The evidence quotes are the only document text."""
+    """The only things a composer may see."""
 
     clause: ExtractedClause
     rule_result: RuleResult
     card: Card
-    payout: PayoutResult | None  # None: no deal numbers; no default, so never omitted
+    payout: PayoutResult | None
 
     @model_validator(mode="after")
     def _clause_is_scorable(self) -> Self:
@@ -61,9 +61,7 @@ class BenchmarkSource(TarotModel):
 
 class PayoutSource(TarotModel):
     kind: Literal["payout"] = "payout"
-    figure: Literal[
-        "exit_value", "payouts", "benchmark_payouts", "difference"
-    ]  # PayoutResult fields
+    figure: Literal["exit_value", "payouts", "benchmark_payouts", "difference"]
     holder: NonEmpty | None = None
 
     @model_validator(mode="after")
@@ -84,7 +82,7 @@ class Claim(TarotModel):
 
 
 class Paragraph(TarotModel):
-    claims: tuple[Claim, ...] = Field(min_length=1)  # an empty one would pass every check
+    claims: tuple[Claim, ...] = Field(min_length=1)
     is_fallback: StrictBool
 
 
