@@ -44,10 +44,10 @@ def _lines(reading: ClauseReading) -> list[str]:
     lines = [
         f"Clause: {_without_control_codes(clause.clause_id)} | Series: {series} | Status: {status}"
     ]
+    quotes = dict(reading.conflict_quotes)
     for conflict in clause.conflicts:
         sides = " | ".join(
-            f'{value} "{_without_control_codes(reading.conflict_quotes[span])}"'
-            f" [{span.start}:{span.end}]"
+            f'{value} "{_without_control_codes(quotes[span])}" [{span.start}:{span.end}]'
             for value, span in conflict.pairs
         )
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")

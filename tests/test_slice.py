@@ -17,7 +17,7 @@ from tarot.mcp_server.server import Deps
 from tarot.schemas import ChunkingVariant, DocumentSource
 from tarot.schemas.reading import Claim, Orientation, Paragraph, RuleSource, Suit
 from tarot.slice.__main__ import main
-from tarot.slice.run import Deal, run_slice
+from tarot.slice.run import ClauseReading, Deal, run_slice
 
 DEAL = Deal(exit_value=Decimal(10_000_000), invested=Decimal(2_000_000), ownership=Decimal("0.2"))
 FULL_TRACE = ["extract", "score", "payout", "fact_sheet", "compose"]
@@ -544,3 +544,14 @@ def test_conflict_quotes_come_from_the_text_that_was_read(tmp_path, monkeypatch,
 
     assert 'multiple: 1.0 "one times"' in (out := capsys.readouterr().out)
     assert '| 2.0 "two times"' in out
+
+
+def test_a_conflict_reading_survives_a_json_round_trip(tmp_path):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
+
+    (reading,) = filing.run()
+
+    assert [quote for _, quote in reading.conflict_quotes][:2] == ["one times", "two times"]
+    assert ClauseReading.model_validate(reading.model_dump()) == reading
+    assert ClauseReading.model_validate_json(reading.model_dump_json()) == reading

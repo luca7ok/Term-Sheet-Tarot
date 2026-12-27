@@ -4,7 +4,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from pydantic import Field, ValidationError
+from pydantic import ValidationError
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
@@ -38,7 +38,7 @@ class Deal(NamedTuple):
 class ClauseReading(TarotModel):
     clause: ExtractedClause
     status: Status
-    conflict_quotes: dict[Span, str] = Field(default_factory=dict)
+    conflict_quotes: tuple[tuple[Span, str], ...] = ()
     sheet: FactSheet | None = None
     paragraph: Paragraph | None = None
     notes: tuple[str, ...] = ()
@@ -135,11 +135,11 @@ def run_slice(
         source = {"content_hash": parsed.document.content_hash, "variant": deps.variant.value}
         record("extract", source, stated, clause.status)
         if clause.status is not Status.ok:
-            quotes = {
-                span: parsed.text[span.start : span.end]
+            quotes = tuple(
+                (span, parsed.text[span.start : span.end])
                 for conflict in clause.conflicts
                 for _, span in conflict.pairs
-            }
+            )
             return ClauseReading(
                 clause=clause, status=clause.status, conflict_quotes=quotes, notes=shared_notes
             )
