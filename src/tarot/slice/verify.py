@@ -29,7 +29,7 @@ PolicyCheck = Callable[[str], str | None]
 Compose = Callable[[FactSheet, tuple[CheckFailure, ...]], Paragraph]
 """Takes the fact sheet and the failures of the previous attempt, empty on the first."""
 _MAX_REGENERATIONS = 3
-# 1000 characters take up to 0.13 s to check, and 4000 took 4.5 s
+_MAX_SCORE = 100
 _MAX_CLAIM_LENGTH = 1000
 
 
@@ -94,7 +94,6 @@ _Wording = tuple[str, Callable[[Any], bool]]
 
 # shortcut: the checks ignore wording that is not in this table, such as "generous terms". Add
 # phrases when composer output needs them, or use a model as judge if false claims still pass.
-# The first pattern that matches a phrase removes it from the text, so negations come first.
 _WORDINGS: dict[str, tuple[_Wording, ...]] = {
     "participating": (
         (r"\bnot\s+non-?\s?participating\b", lambda value: value is True),
@@ -313,9 +312,8 @@ def _names(sheet: FactSheet) -> set[str]:
     return {_normalize(name) for name in (sheet.clause.series or "preferred", *holders)}
 
 
-def _without_series_name(text: str, sheet: FactSheet) -> str:
+def _without_plain_series_name(text: str, sheet: FactSheet) -> str:
     name = _normalize(sheet.clause.series or "")
-    # removing any other name could hide a word or a number from the checks
     if not PLAIN_SERIES.fullmatch(name):
         return text
     return re.sub(rf"(?<!\w){re.escape(name)}(?![\w-])", " ", text, flags=re.IGNORECASE)
@@ -371,13 +369,12 @@ def _without_whole_quotes(claim: Claim, sheet: FactSheet) -> str:
     return text
 
 
-def _prose(claim: Claim, sheet: FactSheet) -> str:
-    """The claim without its complete evidence quotes, which are the document's words."""
+def _text_without_whole_quotes(claim: Claim, sheet: FactSheet) -> str:
     return _normalize(_without_whole_quotes(claim, sheet))
 
 
 def _statement(claim: Claim, sheet: FactSheet) -> str:
-    return _without_series_name(_prose(claim, sheet), sheet)
+    return _without_plain_series_name(_text_without_whole_quotes(claim, sheet), sheet)
 
 
 def _mentions(name: str, text: str) -> bool:
@@ -386,8 +383,9 @@ def _mentions(name: str, text: str) -> bool:
 
 def _names_holder(holder: str, holders: Collection[str], text: str) -> bool:
     name = _normalize(holder)
-    if holder != COMMON and len(holders) == 2 and _mentions("preferred stock", text):
-        return True  # the only other holder is the common stock
+    is_only_preferred = holder != COMMON and len(holders) == 2
+    if is_only_preferred and _mentions("preferred stock", text):
+        return True
     if name not in (COMMON, "preferred") and not PLAIN_SERIES.fullmatch(name):
         return False
     return _mentions(name, text) or any(_mentions(short, name) for short in _SERIES.findall(text))
@@ -413,7 +411,7 @@ def _quote_errors(claim: Claim, sheet: FactSheet, document_text: str) -> Iterato
 
 
 def _subject_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
-    text = _prose(claim, sheet)
+    text = _text_without_whole_quotes(claim, sheet)
     source = claim.source
     for series in _SERIES.findall(text):
         if not any(_mentions(series, name) for name in _names(sheet)):
@@ -434,9 +432,11 @@ def _subject_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
     about_benchmark = isinstance(source, BenchmarkSource) or (
         isinstance(source, PayoutSource) and source.figure == "benchmark_payouts"
     )
-    text = _without_series_name(text, sheet)
+    text = _without_plain_series_name(text, sheet)
     if isinstance(source, PayoutSource) and source.figure == "difference":
-        stated = any(_phrases(_DIFFERENCE, text)) or any(n.signed for n in _numbers(text))
+        stated = any(_phrases_first_match_wins(_DIFFERENCE, text)) or any(
+            n.signed for n in _numbers(text)
+        )
         if not stated and not re.search(r"\bdifference\b", text, re.IGNORECASE):
             yield "the claim does not say that the amount is a difference"
         if _BENCHMARK_WORD.search(text) and not _AGAINST.search(text):
@@ -493,11 +493,11 @@ _TERMS = {
     "participation_cap_multiple": "cap(?:ped)?",
     "original_issue_price": r"issue\s+price",
 }
+_BARE_RATIO = "bare ratio"
 _RATIO = re.compile(r"(?:x|times)$", re.IGNORECASE)
 
 
 def _role(text: str, number: _Number) -> str | None:
-    """Name the fact a number refers to. "ratio" is a bare 1.5x, and None is a bare number."""
     before = text[: number.start].removesuffix("$")
     after = text[number.start + len(number.written) :]
     if _RANK_BEFORE.search(before) or _RANK_AFTER.match(after):
@@ -513,15 +513,15 @@ def _role(text: str, number: _Number) -> str | None:
         if re.match(rf"\s+(?:participation\s+)?{term}\b", after, re.IGNORECASE):
             return name
     for name, term in _TERMS.items():
-        # in "the multiple of the issue price is 1.5x", the number is the multiple
-        if ratio and name == "original_issue_price":
+        multiplies_the_price = ratio and name == "original_issue_price"
+        if multiplies_the_price:
             continue
         if re.search(rf"\b{term}(?:\s+[a-z]+){{0,2}}\s+$", before, re.IGNORECASE):
             return name
-    return "ratio" if ratio else None
+    return _BARE_RATIO if ratio else None
 
 
-def _phrases(
+def _phrases_first_match_wins(
     wordings: Iterable[_Wording], text: str
 ) -> Iterator[tuple[str, Callable[[Any], bool]]]:
     for pattern, holds in wordings:
@@ -534,7 +534,7 @@ def _states_wording(name: str, text: str) -> bool:
     wordings = _WORDINGS[name]
     if name == "participating":
         wordings += _WORDINGS["participation_cap_multiple"]
-    return any(_phrases(wordings, text))
+    return any(_phrases_first_match_wins(wordings, text))
 
 
 def _polarity_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
@@ -553,7 +553,7 @@ def _polarity_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
         facts.append(("the payout difference", _DIFFERENCE, difference))
     text = _statement(claim, sheet)
     for name, wordings, fact in facts:
-        for phrase, holds in _phrases(wordings, text):
+        for phrase, holds in _phrases_first_match_wins(wordings, text):
             if not holds(fact):
                 yield f"{phrase!r} contradicts {name}"
     capped = "participation_cap_multiple" in _cited_attributes(claim)
@@ -562,7 +562,7 @@ def _polarity_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
         if _DENIED.search(before) and not (capped and _UPPER_BOUND.search(before)):
             yield f"{number.written!r} is denied or only a bound"
     if isinstance(source, PayoutSource) and source.figure != "difference":
-        for phrase, _ in _phrases(_DIFFERENCE, text):
+        for phrase, _ in _phrases_first_match_wins(_DIFFERENCE, text):
             yield f"{phrase!r} describes a difference, not an amount"
     yield from _hidden_loss_errors(claim, sheet, text)
 
@@ -582,10 +582,10 @@ def _hidden_loss_errors(claim: Claim, sheet: FactSheet, text: str) -> Iterator[s
     if not loss or not numbers:
         return
     signed = any(number.signed for number in numbers)
-    worded = any(holds(-1) for _, holds in _phrases(wordings, text))
+    worded = any(holds(-1) for _, holds in _phrases_first_match_wins(wordings, text))
     if signed and worded:
         yield "the claim takes away a negative amount, which is a gain"
-    elif not signed and not any(_phrases(wordings, text)):
+    elif not signed and not any(_phrases_first_match_wins(wordings, text)):
         yield "the claim does not say that the amount is a loss"
 
 
@@ -603,7 +603,7 @@ def _evidence_errors(claim: Claim, sheet: FactSheet, document_text: str) -> Iter
                 pattern.search(text) for pattern in (_SUIT_NAME, _ORIENTATION, _OTHER_CARD)
             )
             if not (has_number or names_card or _RULE_ID.search(text)) and not any(
-                _phrases(wordings, text)
+                _phrases_first_match_wins(wordings, text)
             ):
                 yield f"the claim states nothing that rule {rule_id!r} supports"
         case AttributeSource(name=name) | BenchmarkSource(key=name):
@@ -626,7 +626,7 @@ def _facts_for_role(claim: Claim, sheet: FactSheet, role: str | None) -> list[Fr
             if role == "points":
                 return [Fraction(dict(sheet.rule_result.fired)[rule_id])]
             read = _cited_attributes(claim)
-            return _attribute_numbers(sheet, [n for n in read if role in (n, "ratio")])
+            return _attribute_numbers(sheet, [n for n in read if role in (n, _BARE_RATIO)])
         case AttributeSource(name=name) | BenchmarkSource(key=name):
             return [] if role in _TERMS and role != name else allowed
     return allowed
@@ -639,10 +639,11 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
     )
     for number in _numbers(text):
         role = _role(text, number)
-        if role == "rank" and isinstance(claim.source, RuleSource):
-            continue  # _card_errors compares it with the drawn card
-        if number.value == 100 and _OUT_OF_BEFORE.search(text[: number.start]):
-            continue  # 100 is the top of the score range, so no source holds it
+        judged_by_card_check = role == "rank" and isinstance(claim.source, RuleSource)
+        if judged_by_card_check:
+            continue
+        if number.value == _MAX_SCORE and _OUT_OF_BEFORE.search(text[: number.start]):
+            continue
         written = number.written
         dollars = "$" in written or text[: number.start].endswith("$")
         if not any(number.states(fact) for fact in _facts_for_role(claim, sheet, role)):
@@ -729,6 +730,10 @@ def verify_paragraph(
     return VerifierReport(passed=not failures, failures=tuple(failures))
 
 
+def _skip_policy(text: str) -> None:
+    return None
+
+
 def compose_verified(
     sheet: FactSheet, document_text: str, compose: Compose, policy: PolicyCheck | None
 ) -> Paragraph:
@@ -741,8 +746,7 @@ def compose_verified(
         if not failures:
             return paragraph.model_copy(update={"is_fallback": False})
     template = render_template(sheet)
-    # the policy check is skipped because the template's wording is fixed
-    report = verify_paragraph(template, sheet, document_text, lambda text: None)
+    report = verify_paragraph(template, sheet, document_text, _skip_policy)
     if not report.passed:
         raise ValueError(f"the template paragraph fails its checks: {report.failures[0].message}")
     return template

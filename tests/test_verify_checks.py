@@ -1,5 +1,3 @@
-"""The six checks of verify_paragraph. Wording variants are in test_verify_parsing.py."""
-
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,7 +25,6 @@ PLAIN = {"multiple": 1.0, "participating": False, "participation_cap_multiple": 
 
 
 def make_sheet(*, series="Series A", card=CARD, payout=True, **changes):
-    """By default 1.5x, participating with a 3x cap, which scores 50. None leaves a term out."""
     terms = {name: (changes.get(name, value), quote) for name, (value, quote) in TERMS.items()}
     terms = {name: term for name, term in terms.items() if term[0] is not None}
     evidence = {}
@@ -112,9 +109,6 @@ def test_a_true_claim_passes_for_every_source(text, source):
     assert checks((text, source)) == []
 
 
-# Check 1: citation
-
-
 @pytest.mark.parametrize(
     "source, named",
     [
@@ -152,9 +146,6 @@ def test_the_holder_key_is_preferred_when_the_series_is_not_stated():
     text = "The preferred receives $6,800,000."
     assert checks((text, payout("payouts", "preferred")), sheet=sheet) == []
     assert checks((text, PAID_A), sheet=sheet) == ["citation"]
-
-
-# Check 2: evidence
 
 
 @pytest.mark.parametrize("source", [MULTIPLE, rule("LP-MULT")])
@@ -207,9 +198,6 @@ def test_a_claim_must_state_what_its_source_holds(text, source):
 )
 def test_a_true_figure_given_to_the_wrong_subject_fails(text, source):
     assert checks((text, source)) == ["evidence"]
-
-
-# Check 3: number
 
 
 @pytest.mark.parametrize(
@@ -273,9 +261,6 @@ def test_a_payout_may_be_rounded_to_the_cent_but_no_further(amount, expected):
     assert checks((f"Series A receives ${amount}.", PAID_A), sheet=sheet) == expected
 
 
-# Check 4: polarity
-
-
 @pytest.mark.parametrize(
     "text, source",
     [
@@ -304,9 +289,6 @@ def test_a_statement_with_the_meaning_reversed_fails(text, source):
     assert checks((text, source)) == ["polarity"]
 
 
-# Check 5: card
-
-
 @pytest.mark.parametrize(
     "text, named",
     [
@@ -330,9 +312,6 @@ def test_an_ace_is_rank_one():
     assert checks(("The upright Ace of Pentacles.", rule("LP-BASE")), sheet=sheet) == []
     assert checks(("The reversed 1 of Pentacles.", rule("LP-BASE")), sheet=sheet) == ["card"]
     assert checks(("The Ace of Pentacles.", rule("LP-BASE"))) == ["card"]
-
-
-# Check 6: policy
 
 
 def test_legal_advice_fails_the_policy_check_with_its_reason():

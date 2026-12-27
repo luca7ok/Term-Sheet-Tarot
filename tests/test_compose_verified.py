@@ -1,5 +1,3 @@
-"""Tests the retries of compose_verified and the W1-05 template that it falls back to."""
-
 from decimal import Decimal
 from itertools import product
 
@@ -22,8 +20,6 @@ ADVICE = paragraph("The multiple is 1.5x, so sign.")
 
 
 class Composer:
-    """Returns the given paragraphs in turn and records the failures passed to each attempt."""
-
     def __init__(self, *paragraphs):
         self.paragraphs = paragraphs
         self.failures = []

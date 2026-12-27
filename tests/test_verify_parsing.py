@@ -1,5 +1,3 @@
-"""Tests how verify_paragraph reads numbers, quotes, names and wording."""
-
 import pytest
 from test_verify_checks import (
     CAP,
@@ -28,9 +26,6 @@ from test_verify_checks import (
 BASE, MULT, PART = rule("LP-BASE"), rule("LP-MULT"), rule("LP-PART")
 CAP_RULE = rule("LP-CAP")
 UNCAPPED = {"participation_cap_multiple": None}
-
-
-# Numbers
 
 
 @pytest.mark.parametrize(
@@ -103,9 +98,6 @@ def test_an_overlong_claim_fails_without_being_parsed(text):
     assert len(failure.message) < 1100
 
 
-# The role of a number
-
-
 @pytest.mark.parametrize(
     "text, source",
     [
@@ -160,9 +152,6 @@ def test_a_number_in_the_role_of_another_fails(text, source):
     assert checks((text, source)) == ["number"]
 
 
-# Quotations
-
-
 @pytest.mark.parametrize(
     "quoted",
     [
@@ -212,9 +201,6 @@ def test_a_quote_matches_across_a_line_break_in_the_document():
         assert checks(claim, sheet=sheet, document=document) == []
 
 
-# Series and holder names
-
-
 @pytest.mark.parametrize(
     "series, written",
     [
@@ -256,8 +242,6 @@ def test_a_series_name_that_is_only_a_number_does_not_hide_that_number():
     claim = ("The multiple is 1.5x, or 7x.", MULTIPLE)
     assert checks(claim, sheet=make_sheet(series="7x")) == ["number"]
 
-
-# Wording about the terms. Each phrase passes for its own value and fails for every other value.
 
 PARTICIPATION_WORDING = {
     True: ["is participating", "is a double-dip", "is not non-participating"]
@@ -369,9 +353,6 @@ def test_the_seniority_of_another_class_is_not_the_seniority_of_this_one(stated,
     assert checks((text, SENIORITY), sheet=make_sheet(seniority=stated)) == ["evidence"]
 
 
-# Wording about bounds, directions and the benchmark
-
-
 @pytest.mark.parametrize("bound", ["less than", "lower than", "at most", "above"])
 def test_a_bound_is_not_the_stated_number(bound):
     assert checks((f"The multiple is {bound} 1.5x.", MULTIPLE)) == ["polarity"]
@@ -422,9 +403,6 @@ def test_a_comparison_with_the_benchmark_must_match_the_rule_result(words, true_
     for case, sheet in sheets.items():
         found = checks((f"The terms {words} the benchmark.", BASE), sheet=sheet)
         assert found == ([] if case in true_for else ["polarity"]), case
-
-
-# Cards
 
 
 @pytest.mark.parametrize(
