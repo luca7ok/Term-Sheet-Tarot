@@ -1,0 +1,498 @@
+import json
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+from qdrant_client import QdrantClient
+
+from tarot import traces
+from tarot.ingest.chunk import chunk
+from tarot.ingest.index import index_chunks
+from tarot.ingest.parse import Store, parse_and_store
+from tarot.llm import LlmClient, LlmError
+from tarot.mcp_server.server import Deps
+from tarot.schemas import ChunkingVariant, DocumentSource
+from tarot.schemas.reading import Claim, Orientation, Paragraph, RuleSource, Suit
+from tarot.slice.__main__ import main
+from tarot.slice.run import Deal, run_slice
+
+DEAL = Deal(exit_value=Decimal(10_000_000), invested=Decimal(2_000_000), ownership=Decimal("0.2"))
+FULL_TRACE = ["extract", "score", "payout", "fact_sheet", "compose"]
+
+
+def quoted(value: object, quote: str) -> dict[str, object]:
+    return {"value": value, "quote": quote}
+
+
+ONE_X = "Section 4.1 Liquidation. Series A Preferred Stock receives one times and no more."
+ONE_X_REPLY = {
+    "series": "Series A",
+    "multiple": quoted(1, "one times"),
+    "participating": quoted(False, "no more"),
+}
+
+
+def allow_all(text: str) -> None:
+    return None
+
+
+class Filing:
+    """An indexed filing "d" with a fake model that replies per section text."""
+
+    def __init__(self, tmp_path: Path, replies: dict[str, object], *sections: str) -> None:
+        self.runs = tmp_path / "runs"
+        path = tmp_path / "d.txt"
+        path.write_text("ARTICLE IV\n" + "\n\n".join(sections) + "\n")
+        self.deps = Deps(
+            store=Store(tmp_path / "tarot.db"),
+            qdrant=QdrantClient(":memory:"),
+            embed=lambda texts: [[1.0, 0.0] for _ in texts],
+            count_tokens=lambda text: len(text.split()),
+            variant=ChunkingVariant.C1,
+            upload_dir=tmp_path,
+        )
+        parsed, _ = parse_and_store(self.deps.store, path, "d", DocumentSource.UPLOAD)
+        chunks = chunk(parsed, self.deps.variant, self.deps.count_tokens)
+        index_chunks(self.deps.qdrant, chunks, self.deps.embed, {})
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            block = json.loads(request.content)["messages"][1]["content"]
+            reply = next((r for marker, r in replies.items() if marker in block), {})
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": json.dumps(reply)}}]}
+            )
+
+        self.client = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+
+    def run(self, *, run_id="r1", deal=DEAL, policy=allow_all, **options):
+        return run_slice(
+            "d",
+            run_id,
+            self.deps,
+            self.client,
+            policy=policy,
+            deal=deal,
+            runs=self.runs,
+            **options,
+        )
+
+    def steps(self, run_id="r1"):
+        return [record.step for record in traces.read(run_id, self.runs)]
+
+
+def text_of(paragraph):
+    return " ".join(claim.text for claim in paragraph.claims)
+
+
+def test_a_benchmark_clause_gets_an_upright_card_and_a_verified_paragraph(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    (reading,) = filing.run()
+
+    sheet = reading.sheet
+    assert sheet.rule_result.score == 20
+    assert sheet.rule_result.fired == (("LP-BASE", 20),)
+    assert (sheet.card.suit, sheet.card.rank) == (Suit.pentacles, 2)
+    assert sheet.card.orientation is Orientation.upright
+    assert sheet.payout.payouts == {"Series A": Decimal(2_000_000), "common": Decimal(8_000_000)}
+    assert "The risk score is 20." in text_of(reading.paragraph)
+    assert reading.notes == ()
+    assert filing.steps() == FULL_TRACE
+
+
+TWO_X = "Section 4.2 Liquidation Preference. Series A gets two times, then shares the rest."
+TWO_X_REPLY = {
+    "series": "Series A",
+    "multiple": quoted(2, "two times"),
+    "participating": quoted(True, "shares the rest"),
+}
+
+
+def test_a_predatory_clause_gets_a_reversed_card_and_a_higher_payout(tmp_path):
+    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+
+    (reading,) = filing.run()
+
+    sheet = reading.sheet
+    assert sheet.rule_result.fired == (("LP-BASE", 20), ("LP-MULT", 30), ("LP-PART", 20))
+    assert (sheet.card.rank, sheet.card.orientation) == (7, Orientation.reversed)
+    assert sheet.payout.payouts["Series A"] == Decimal(5_200_000)
+    assert sheet.payout.benchmark_payouts["Series A"] == Decimal(2_000_000)
+    assert "The risk score is 70." in text_of(reading.paragraph)
+    assert filing.steps() == FULL_TRACE
+
+
+BAD_QUOTE_REPLY = ONE_X_REPLY | {"multiple": quoted(1, "not in the section")}
+
+
+@pytest.mark.parametrize(
+    ("replies", "status"),
+    [
+        ({}, "missing_evidence"),
+        ({"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}, "conflict_detected"),
+        ({"one times": BAD_QUOTE_REPLY}, "needs_review"),
+    ],
+)
+def test_a_clause_that_is_not_ok_stops_after_extraction(tmp_path, replies, status):
+    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+
+    (reading,) = filing.run()
+
+    assert reading.status == status
+    assert (reading.sheet, reading.paragraph) == (None, None)
+    (record,) = traces.read("r1", filing.runs)
+    assert (record.step, record.status) == ("extract", status)
+
+
+def test_the_trace_of_a_conflict_holds_both_values_and_spans(tmp_path):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+
+    filing.run()
+
+    (record,) = traces.read("r1", filing.runs)
+    text = filing.deps.store.get("d").text
+    [multiple] = [c for c in record.output["conflicts"] if c["attribute"] == "multiple"]
+    assert [(v, text[s["start"] : s["end"]]) for v, s in multiple["pairs"]] == [
+        (1.0, "one times"),
+        (2.0, "two times"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "steps"),
+    [
+        ({"multiple": quoted(1, "one times")}, "null participating", ["extract", "score"]),
+        (
+            ONE_X_REPLY | {"series": "Common"},
+            "must not be blank or common",
+            ["extract", "score", "payout", "fact_sheet"],
+        ),
+    ],
+)
+def test_an_ok_clause_that_cannot_be_read_needs_review(tmp_path, reply, reason, steps):
+    section = ONE_X + " Common is paid last."
+    filing = Filing(tmp_path, {"one times": reply}, section)
+
+    (reading,) = filing.run()
+
+    assert reading.status == "needs_review"
+    assert (reading.sheet, reading.paragraph) == (None, None)
+    assert reason in reading.notes[-1]
+    assert filing.steps() == steps
+    last = traces.read("r1", filing.runs)[-1]
+    assert last.status == "needs_review"
+    assert reason in last.output["error"]
+
+
+CUMULATIVE = ONE_X + " It includes cumulative dividends."
+CUMULATIVE_REPLY = ONE_X_REPLY | {
+    "dividends_included": quoted("cumulative", "cumulative dividends")
+}
+
+
+def test_a_refused_payout_keeps_the_score_and_card(tmp_path):
+    reason = "cumulative dividends need an accrued amount"
+    filing = Filing(tmp_path, {"one times": CUMULATIVE_REPLY}, CUMULATIVE)
+
+    (reading,) = filing.run()
+
+    assert (reading.status, reading.sheet.rule_result.score) == ("ok", 30)
+    assert reading.sheet.payout is None
+    assert reading.paragraph is not None
+    assert reason in reading.notes[0]
+    assert filing.steps() == FULL_TRACE
+    refused = traces.read("r1", filing.runs)[2]
+    assert refused.status == "needs_review"
+    assert reason in refused.output["error"]
+
+
+def test_an_impossible_deal_is_refused_with_the_field_named(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    (reading,) = filing.run(deal=DEAL._replace(ownership=Decimal("1.5")))
+
+    assert reading.sheet.payout is None
+    assert reading.notes == ("Payout refused: ownership: Input should be less than or equal to 1",)
+
+
+def test_without_a_deal_the_payout_is_skipped_and_said_so(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    (reading,) = filing.run(deal=None)
+
+    assert reading.sheet.payout is None
+    assert reading.notes == (
+        "Payout skipped: exit value, invested amount and ownership are all needed",
+    )
+    assert filing.steps() == ["extract", "score", "fact_sheet", "compose"]
+
+
+def test_four_bad_replies_fall_back_to_the_template(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    attempts = []
+
+    def compose_wrong_score(sheet, failures):
+        attempts.append(failures)
+        source = RuleSource(rule_id="LP-BASE")
+        return Paragraph(
+            claims=(Claim(text="The risk score is 99.", source=source),), is_fallback=False
+        )
+
+    (reading,) = filing.run(compose=compose_wrong_score)
+
+    assert len(attempts) == 4
+    assert reading.paragraph.is_fallback is True
+    assert "The risk score is 20." in text_of(reading.paragraph)
+    assert "99" not in text_of(reading.paragraph)
+
+
+@pytest.mark.parametrize(
+    "error", [LlmError("the composer is down"), ValueError("the composer reply is not valid")]
+)
+def test_a_composer_that_raises_falls_back_to_the_template(tmp_path, error):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def compose_raises(sheet, failures):
+        raise error
+
+    (reading,) = filing.run(compose=compose_raises)
+
+    assert reading.paragraph.is_fallback is True
+    assert "The risk score is 20." in text_of(reading.paragraph)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "ok")
+    assert record.output["error"] == str(error)
+
+
+def test_a_bug_in_the_composer_is_not_hidden(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def compose_with_a_bug(sheet, failures):
+        raise KeyError("a bug")
+
+    with pytest.raises(KeyError, match="a bug"):
+        filing.run(compose=compose_with_a_bug)
+
+
+def test_a_template_that_fails_the_policy_is_withheld(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    (reading,) = filing.run(policy=lambda text: "alarmism")
+
+    assert reading.paragraph is None
+    assert reading.sheet.rule_result.score == 20
+    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "needs_review")
+    assert "alarmism" in record.output["error"]
+
+
+def test_without_a_policy_the_paragraph_is_withheld(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    (reading,) = filing.run(policy=None)
+
+    assert reading.paragraph is None
+    assert reading.sheet.rule_result.score == 20
+    assert reading.notes == ("Paragraph withheld: policy check unavailable",)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "needs_review")
+
+
+def test_the_same_inputs_give_the_same_reading(tmp_path):
+    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+
+    assert filing.run(run_id="r1") == filing.run(run_id="r2")
+
+    first, second = (
+        [r.model_dump(exclude={"run_id", "created_at"}) for r in traces.read(run, filing.runs)]
+        for run in ("r1", "r2")
+    )
+    assert first == second
+
+
+def test_an_unknown_document_is_an_error_that_names_it(tmp_path):
+    filing = Filing(tmp_path, {}, ONE_X)
+
+    with pytest.raises(ValueError, match="^unknown document_id 'nope'"):
+        run_slice("nope", "r1", filing.deps, filing.client, policy=allow_all, runs=filing.runs)
+    assert not filing.runs.exists()
+
+
+def cli(filing, monkeypatch, *argv, policy=None):
+    monkeypatch.chdir(filing.runs.parent)
+    main(
+        ["--document-id", "d", "--run-id", "r1", *argv],
+        deps_factory=lambda: filing.deps,
+        client=filing.client,
+        policy=policy,
+    )
+
+
+DEAL_ARGS = ["--exit-value", "10000000", "--invested", "2000000", "--ownership", "0.2"]
+
+
+def test_the_cli_prints_the_row_and_card_but_no_paragraph_without_a_policy(
+    tmp_path, monkeypatch, capsys
+):
+    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+
+    cli(filing, monkeypatch, *DEAL_ARGS)
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Clause: d/liquidation_preference/1 | Series: Series A | Status: ok",
+        "Terms: multiple=2.0, participating=True",
+        "Score: 70 | Card: 7 of Pentacles, reversed",
+        "Payout: Series A 5200000.000000 (benchmark 2000000.000000), "
+        "common 4800000.000000 (benchmark 8000000.000000)",
+        "Paragraph withheld: policy check unavailable",
+    ]
+    assert filing.steps() == FULL_TRACE
+
+
+def test_the_cli_prints_the_verified_paragraph_when_there_is_a_policy(
+    tmp_path, monkeypatch, capsys
+):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    cli(filing, monkeypatch, policy=allow_all)
+
+    out = capsys.readouterr().out
+    assert "This clause draws the 2 of Pentacles, upright. The risk score is 20." in out
+    assert "Payout skipped: exit value, invested amount and ownership are all needed" in out
+    assert "withheld" not in out
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [
+        ({}, ["Not found / Needs review"]),
+        ({"one times": BAD_QUOTE_REPLY}, ["Needs manual review"]),
+        (
+            {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY},
+            ["Conflict", 'multiple: 1.0 "one times"', '| 2.0 "two times"', "Which value governs?"],
+        ),
+    ],
+)
+def test_the_cli_shows_no_score_or_card_for_a_clause_that_is_not_ok(
+    tmp_path, monkeypatch, capsys, replies, expected
+):
+    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+
+    cli(filing, monkeypatch, *DEAL_ARGS)
+
+    out = capsys.readouterr().out
+    for text in expected:
+        assert text in out
+    assert "Score" not in out
+    assert "Card" not in out
+
+
+def test_document_text_cannot_send_control_codes_to_the_terminal(tmp_path, monkeypatch, capsys):
+    hostile = "two\x1b[2J times"
+    replies = {
+        "one times": ONE_X_REPLY,
+        "two": TWO_X_REPLY | {"multiple": quoted(2, hostile)},
+    }
+    filing = Filing(tmp_path, replies, ONE_X, TWO_X.replace("two times", hostile))
+
+    cli(filing, monkeypatch)
+
+    out = capsys.readouterr().out
+    assert "Which value governs?" in out
+    assert "\x1b" not in out
+
+
+@pytest.mark.parametrize("given", [DEAL_ARGS[:2], DEAL_ARGS[2:]])
+def test_the_cli_skips_the_payout_when_a_deal_number_is_missing(
+    tmp_path, monkeypatch, capsys, given
+):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    cli(filing, monkeypatch, *given)
+
+    out = capsys.readouterr().out
+    assert "Payout skipped" in out
+    assert "Payout:" not in out
+
+
+def test_the_cli_exits_with_a_clear_message_for_an_unknown_document(tmp_path, monkeypatch):
+    filing = Filing(tmp_path, {}, ONE_X)
+
+    with pytest.raises(SystemExit, match="^error: unknown document_id 'nope'"):
+        cli(filing, monkeypatch, "--document-id", "nope")
+
+
+def test_the_cli_exits_with_a_clear_message_when_the_model_is_down(tmp_path, monkeypatch):
+    filing = Filing(tmp_path, {}, ONE_X)
+    filing.client = LlmClient(
+        httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    )
+
+    with pytest.raises(SystemExit, match="^error: LLM request to .* failed"):
+        cli(filing, monkeypatch)
+
+
+@pytest.mark.parametrize("bad", [["--run-id", "../x"], ["--exit-value", "lots"]])
+def test_the_cli_rejects_bad_arguments_before_doing_any_work(tmp_path, monkeypatch, capsys, bad):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    with pytest.raises(SystemExit, match="^2$"):
+        cli(filing, monkeypatch, *bad)
+
+    assert f"argument {bad[0]}: invalid" in capsys.readouterr().err
+    assert not filing.runs.exists()
+
+
+@pytest.mark.parametrize(("series", "is_unnamed"), [("Series B", False), (None, True)])
+def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(tmp_path, series, is_unnamed):
+    other = TWO_X.replace("Series A", "Series B")
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY | {"series": series}}
+    filing = Filing(tmp_path, replies, ONE_X, other)
+
+    readings = filing.run()
+
+    assert [r.sheet.rule_result.score for r in readings] == [20, 70]
+    for reading in readings:
+        assert reading.sheet.payout is None
+        assert any("the deal numbers do not say which" in note for note in reading.notes)
+        assert any("without naming a series" in note for note in reading.notes) == is_unnamed
+    assert "payout" not in filing.steps()
+
+
+@pytest.mark.parametrize("error", [LlmError("policy is down"), ValueError("bad policy reply")])
+def test_a_policy_that_raises_withholds_only_the_paragraph(tmp_path, error):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def policy_raises(text):
+        raise error
+
+    (reading,) = filing.run(policy=policy_raises)
+
+    assert reading.paragraph is None
+    assert reading.sheet.rule_result.score == 20
+    assert reading.notes == ("Paragraph withheld: policy check unavailable",)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "needs_review")
+    assert str(error) in record.output["error"]
+
+
+def test_reusing_a_run_id_adds_to_its_trace(tmp_path):
+    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    assert filing.run() == filing.run()
+
+    assert filing.steps() == FULL_TRACE * 2
+
+
+@pytest.mark.parametrize(
+    "error", [ModuleNotFoundError("No module named 'torch'"), RuntimeError("no MPS or CUDA device")]
+)
+def test_the_cli_exits_with_a_clear_message_when_the_embedder_cannot_load(error):
+    def deps_factory():
+        raise error
+
+    with pytest.raises(SystemExit, match=f"^error: cannot load the embedder: {error}"):
+        main(["--document-id", "d", "--run-id", "r1"], deps_factory=deps_factory)
