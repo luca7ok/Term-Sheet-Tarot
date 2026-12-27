@@ -33,20 +33,22 @@ def _amount(text: str) -> Decimal:
         raise ValueError(f"{text!r} is not a number") from error
 
 
-def _printable(text: str) -> str:
-    """Remove terminal control codes, because document text is untrusted."""
+def _without_control_codes(text: str) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
 def _lines(reading: ClauseReading) -> list[str]:
     clause, sheet = reading.clause, reading.sheet
-    series = _printable(clause.series or "not stated")
+    series = _without_control_codes(clause.series or "not stated")
     status = _STATUS_TEXT[reading.status]
-    lines = [f"Clause: {_printable(clause.clause_id)} | Series: {series} | Status: {status}"]
-    for conflict, quotes in zip(clause.conflicts, reading.conflict_quotes, strict=True):
+    lines = [
+        f"Clause: {_without_control_codes(clause.clause_id)} | Series: {series} | Status: {status}"
+    ]
+    for conflict in clause.conflicts:
         sides = " | ".join(
-            f'{value} "{_printable(quote)}" [{span.start}:{span.end}]'
-            for (value, span), quote in zip(conflict.pairs, quotes, strict=True)
+            f'{value} "{_without_control_codes(reading.conflict_quotes[span])}"'
+            f" [{span.start}:{span.end}]"
+            for value, span in conflict.pairs
         )
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")
     if sheet is not None:
@@ -56,13 +58,15 @@ def _lines(reading: ClauseReading) -> list[str]:
         if sheet.payout is not None:
             benchmark = sheet.payout.benchmark_payouts
             paid = ", ".join(
-                f"{_printable(holder)} {amount} (benchmark {benchmark[holder]})"
+                f"{_without_control_codes(holder)} {amount} (benchmark {benchmark[holder]})"
                 for holder, amount in sheet.payout.payouts.items()
             )
             lines.append(f"Payout: {paid}")
-    lines += [_printable(note) for note in reading.notes]
+    lines += [_without_control_codes(note) for note in reading.notes]
     if reading.paragraph is not None:
-        lines.append(_printable(" ".join(claim.text for claim in reading.paragraph.claims)))
+        lines.append(
+            _without_control_codes(" ".join(claim.text for claim in reading.paragraph.claims))
+        )
         if reading.paragraph.is_fallback:
             lines.append("[Auto-verified template fallback]")
     return lines
@@ -73,7 +77,6 @@ def main(
     *,
     deps_factory: Callable[[], Deps] = default_deps,
     client: LlmClient | None = None,
-    # Without a policy, the paragraph is withheld. W1-09 adds the real check_policy.
     policy: PolicyCheck | None = None,
 ) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.slice")

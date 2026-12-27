@@ -39,9 +39,7 @@ def allow_all(text: str) -> None:
     return None
 
 
-class Filing:
-    """An indexed filing "d" with a fake model that replies per section text."""
-
+class FilingWithFakeModel:
     def __init__(self, tmp_path: Path, replies: dict[str, object], *sections: str) -> None:
         self.runs = tmp_path / "runs"
         self.on_model_call = lambda: None
@@ -90,7 +88,7 @@ def text_of(paragraph):
 
 
 def test_a_benchmark_clause_gets_an_upright_card_and_a_verified_paragraph(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     (reading,) = filing.run()
 
@@ -114,7 +112,7 @@ TWO_X_REPLY = {
 
 
 def test_a_predatory_clause_gets_a_reversed_card_and_a_higher_payout(tmp_path):
-    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
 
     (reading,) = filing.run()
 
@@ -139,7 +137,7 @@ BAD_QUOTE_REPLY = ONE_X_REPLY | {"multiple": quoted(1, "not in the section")}
     ],
 )
 def test_a_clause_that_is_not_ok_stops_after_extraction(tmp_path, replies, status):
-    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
 
     (reading,) = filing.run()
 
@@ -151,7 +149,7 @@ def test_a_clause_that_is_not_ok_stops_after_extraction(tmp_path, replies, statu
 
 def test_the_trace_of_a_conflict_holds_both_values_and_spans(tmp_path):
     replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
-    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
 
     filing.run()
 
@@ -177,7 +175,7 @@ def test_the_trace_of_a_conflict_holds_both_values_and_spans(tmp_path):
 )
 def test_an_ok_clause_that_cannot_be_read_needs_review(tmp_path, reply, reason, steps):
     section = ONE_X + " Common is paid last."
-    filing = Filing(tmp_path, {"one times": reply}, section)
+    filing = FilingWithFakeModel(tmp_path, {"one times": reply}, section)
 
     (reading,) = filing.run()
 
@@ -198,7 +196,7 @@ CUMULATIVE_REPLY = ONE_X_REPLY | {
 
 def test_a_refused_payout_keeps_the_score_and_card(tmp_path):
     reason = "cumulative dividends need an accrued amount"
-    filing = Filing(tmp_path, {"one times": CUMULATIVE_REPLY}, CUMULATIVE)
+    filing = FilingWithFakeModel(tmp_path, {"one times": CUMULATIVE_REPLY}, CUMULATIVE)
 
     (reading,) = filing.run()
 
@@ -213,7 +211,7 @@ def test_a_refused_payout_keeps_the_score_and_card(tmp_path):
 
 
 def test_an_impossible_deal_is_refused_with_the_field_named(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     (reading,) = filing.run(deal=DEAL._replace(ownership=Decimal("1.5")))
 
@@ -222,7 +220,7 @@ def test_an_impossible_deal_is_refused_with_the_field_named(tmp_path):
 
 
 def test_without_a_deal_the_payout_is_skipped_and_said_so(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     (reading,) = filing.run(deal=None)
 
@@ -234,7 +232,7 @@ def test_without_a_deal_the_payout_is_skipped_and_said_so(tmp_path):
 
 
 def test_four_bad_replies_fall_back_to_the_template(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
     attempts = []
 
     def compose_wrong_score(sheet, failures):
@@ -256,7 +254,7 @@ def test_four_bad_replies_fall_back_to_the_template(tmp_path):
     "error", [LlmError("the composer is down"), ValueError("the composer reply is not valid")]
 )
 def test_a_composer_that_raises_falls_back_to_the_template(tmp_path, error):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     def compose_raises(sheet, failures):
         raise error
@@ -271,7 +269,7 @@ def test_a_composer_that_raises_falls_back_to_the_template(tmp_path, error):
 
 
 def test_a_bug_in_the_composer_is_not_hidden(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     def compose_with_a_bug(sheet, failures):
         raise KeyError("a bug")
@@ -281,7 +279,7 @@ def test_a_bug_in_the_composer_is_not_hidden(tmp_path):
 
 
 def test_a_template_that_fails_the_policy_is_withheld(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     (reading,) = filing.run(policy=lambda text: "alarmism")
 
@@ -294,7 +292,7 @@ def test_a_template_that_fails_the_policy_is_withheld(tmp_path):
 
 
 def test_without_a_policy_the_paragraph_is_withheld(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     (reading,) = filing.run(policy=None)
 
@@ -306,7 +304,7 @@ def test_without_a_policy_the_paragraph_is_withheld(tmp_path):
 
 
 def test_the_same_inputs_give_the_same_reading(tmp_path):
-    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
 
     assert filing.run(run_id="r1") == filing.run(run_id="r2")
 
@@ -318,7 +316,7 @@ def test_the_same_inputs_give_the_same_reading(tmp_path):
 
 
 def test_an_unknown_document_is_an_error_that_names_it(tmp_path):
-    filing = Filing(tmp_path, {}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
 
     with pytest.raises(ValueError, match="^unknown document_id 'nope'"):
         run_slice("nope", "r1", filing.deps, filing.client, policy=allow_all, runs=filing.runs)
@@ -341,7 +339,7 @@ DEAL_ARGS = ["--exit-value", "10000000", "--invested", "2000000", "--ownership",
 def test_the_cli_prints_the_row_and_card_but_no_paragraph_without_a_policy(
     tmp_path, monkeypatch, capsys
 ):
-    filing = Filing(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
 
     cli(filing, monkeypatch, *DEAL_ARGS)
 
@@ -359,7 +357,7 @@ def test_the_cli_prints_the_row_and_card_but_no_paragraph_without_a_policy(
 def test_the_cli_prints_the_verified_paragraph_when_there_is_a_policy(
     tmp_path, monkeypatch, capsys
 ):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     cli(filing, monkeypatch, policy=allow_all)
 
@@ -383,7 +381,7 @@ def test_the_cli_prints_the_verified_paragraph_when_there_is_a_policy(
 def test_the_cli_shows_no_score_or_card_for_a_clause_that_is_not_ok(
     tmp_path, monkeypatch, capsys, replies, expected
 ):
-    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
 
     cli(filing, monkeypatch, *DEAL_ARGS)
 
@@ -400,7 +398,7 @@ def test_document_text_cannot_send_control_codes_to_the_terminal(tmp_path, monke
         "one times": ONE_X_REPLY,
         "two": TWO_X_REPLY | {"multiple": quoted(2, hostile)},
     }
-    filing = Filing(tmp_path, replies, ONE_X, TWO_X.replace("two times", hostile))
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X.replace("two times", hostile))
 
     cli(filing, monkeypatch)
 
@@ -413,7 +411,7 @@ def test_document_text_cannot_send_control_codes_to_the_terminal(tmp_path, monke
 def test_the_cli_skips_the_payout_when_a_deal_number_is_missing(
     tmp_path, monkeypatch, capsys, given
 ):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     cli(filing, monkeypatch, *given)
 
@@ -423,14 +421,14 @@ def test_the_cli_skips_the_payout_when_a_deal_number_is_missing(
 
 
 def test_the_cli_exits_with_a_clear_message_for_an_unknown_document(tmp_path, monkeypatch):
-    filing = Filing(tmp_path, {}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
 
     with pytest.raises(SystemExit, match="^error: unknown document_id 'nope'"):
         cli(filing, monkeypatch, "--document-id", "nope")
 
 
 def test_the_cli_exits_with_a_clear_message_when_the_model_is_down(tmp_path, monkeypatch):
-    filing = Filing(tmp_path, {}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
     filing.client = LlmClient(
         httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     )
@@ -441,7 +439,7 @@ def test_the_cli_exits_with_a_clear_message_when_the_model_is_down(tmp_path, mon
 
 @pytest.mark.parametrize("bad", [["--run-id", "../x"], ["--exit-value", "lots"]])
 def test_the_cli_rejects_bad_arguments_before_doing_any_work(tmp_path, monkeypatch, capsys, bad):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     with pytest.raises(SystemExit, match="^2$"):
         cli(filing, monkeypatch, *bad)
@@ -454,7 +452,7 @@ def test_the_cli_rejects_bad_arguments_before_doing_any_work(tmp_path, monkeypat
 def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(tmp_path, series, is_unnamed):
     other = TWO_X.replace("Series A", "Series B")
     replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY | {"series": series}}
-    filing = Filing(tmp_path, replies, ONE_X, other)
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, other)
 
     readings = filing.run()
 
@@ -468,7 +466,7 @@ def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(tmp_path, series,
 
 @pytest.mark.parametrize("error", [LlmError("policy is down"), ValueError("bad policy reply")])
 def test_a_policy_that_raises_withholds_only_the_paragraph(tmp_path, error):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     def policy_raises(text):
         raise error
@@ -484,7 +482,7 @@ def test_a_policy_that_raises_withholds_only_the_paragraph(tmp_path, error):
 
 
 def test_reusing_a_run_id_adds_to_its_trace(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
     assert filing.run() == filing.run()
 
@@ -510,7 +508,7 @@ def test_the_cli_exits_with_a_clear_message_when_it_cannot_start(error):
 
 
 def test_text_the_policy_refused_once_is_never_released_by_asking_again(tmp_path):
-    filing = Filing(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
     verdicts = iter(["alarmism"])
 
     (reading,) = filing.run(policy=lambda text: next(verdicts, None))
@@ -520,7 +518,7 @@ def test_text_the_policy_refused_once_is_never_released_by_asking_again(tmp_path
 
 
 def test_the_cli_exits_with_a_clear_message_when_the_index_is_down(tmp_path, monkeypatch):
-    filing = Filing(tmp_path, {}, ONE_X)
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
 
     def refuse(*args, **kwargs):
         raise ResponseHandlingException(ConnectionError("connection refused"))
@@ -533,7 +531,7 @@ def test_the_cli_exits_with_a_clear_message_when_the_index_is_down(tmp_path, mon
 
 def test_conflict_quotes_come_from_the_text_that_was_read(tmp_path, monkeypatch, capsys):
     replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
-    filing = Filing(tmp_path, replies, ONE_X, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
 
     def ingest_a_new_version():
         path = tmp_path / "d.txt"

@@ -4,13 +4,13 @@ from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
-from tarot.schemas import Status, TarotModel, TraceRecord
+from tarot.schemas import Span, Status, TarotModel, TraceRecord
 from tarot.schemas.extraction import ExtractedClause
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
 from tarot.simulation.payout import simulate_payout
@@ -38,11 +38,16 @@ class Deal(NamedTuple):
 class ClauseReading(TarotModel):
     clause: ExtractedClause
     status: Status
-    # One tuple per conflict in clause.conflicts, with one quote per pair.
-    conflict_quotes: tuple[tuple[str, ...], ...] = ()
+    conflict_quotes: dict[Span, str] = Field(default_factory=dict)
     sheet: FactSheet | None = None
     paragraph: Paragraph | None = None
     notes: tuple[str, ...] = ()
+
+
+class _Composed(NamedTuple):
+    paragraph: Paragraph | None = None
+    trace_error: str | None = None
+    withheld_reason: str | None = None
 
 
 def _reason(error: ValueError) -> str:
@@ -57,27 +62,28 @@ def _compose_template(sheet: FactSheet, failures: tuple[CheckFailure, ...]) -> P
 
 def _compose(
     sheet: FactSheet, document_text: str, compose: Compose, policy: PolicyCheck | None
-) -> tuple[Paragraph | None, str | None, str | None]:
-    """Returns the paragraph, the error for the trace, and why the paragraph is withheld."""
+) -> _Composed:
     if policy is None:
-        return None, _NO_POLICY, _NO_POLICY
-    # Cache the verdict, so a second call cannot release a text the policy refused.
-    policy = cache(policy)
+        return _Composed(trace_error=_NO_POLICY, withheld_reason=_NO_POLICY)
+    one_verdict_per_text = cache(policy)
     try:
-        return compose_verified(sheet, document_text, compose, policy), None, None
+        return _Composed(compose_verified(sheet, document_text, compose, one_verdict_per_text))
     except (LlmError, ValueError) as error:
         composer_error = str(error)
     template = render_template(sheet)
     try:
-        report = verify_paragraph(template, sheet, document_text, policy)
+        report = verify_paragraph(template, sheet, document_text, one_verdict_per_text)
     except (LlmError, ValueError) as error:
-        return None, f"{composer_error}; template: {error}", _NO_POLICY
+        return _Composed(
+            trace_error=f"{composer_error}; template: {error}", withheld_reason=_NO_POLICY
+        )
     if report.passed:
-        return template, composer_error, None
+        return _Composed(template, trace_error=composer_error)
     failure = report.failures[0]
-    # The message quotes the refused text, so write it to the trace and not to the note.
-    error_text = f"{composer_error}; template: {failure.message}"
-    return None, error_text, f"the template failed the {failure.check} check"
+    return _Composed(
+        trace_error=f"{composer_error}; template: {failure.message}",
+        withheld_reason=f"the template failed the {failure.check} check",
+    )
 
 
 def run_slice(
@@ -129,10 +135,11 @@ def run_slice(
         source = {"content_hash": parsed.document.content_hash, "variant": deps.variant.value}
         record("extract", source, stated, clause.status)
         if clause.status is not Status.ok:
-            quotes = tuple(
-                tuple(parsed.text[span.start : span.end] for _, span in conflict.pairs)
+            quotes = {
+                span: parsed.text[span.start : span.end]
                 for conflict in clause.conflicts
-            )
+                for _, span in conflict.pairs
+            }
             return ClauseReading(
                 clause=clause, status=clause.status, conflict_quotes=quotes, notes=shared_notes
             )
@@ -179,15 +186,16 @@ def run_slice(
             return needs_review("fact_sheet", sheet_input, error, notes)
         facts = sheet.model_dump(mode="json")
         record("fact_sheet", sheet_input, facts)
-        paragraph, error_text, withheld = _compose(sheet, parsed.text, compose, policy)
-        if withheld is not None:
-            notes += (f"Paragraph withheld: {withheld}",)
+        composed = _compose(sheet, parsed.text, compose, policy)
+        paragraph = composed.paragraph
+        if composed.withheld_reason is not None:
+            notes += (f"Paragraph withheld: {composed.withheld_reason}",)
         record(
             "compose",
             facts,
             {
                 "paragraph": paragraph.model_dump(mode="json") if paragraph else None,
-                "error": error_text,
+                "error": composed.trace_error,
             },
             Status.ok if paragraph else Status.needs_review,
         )
