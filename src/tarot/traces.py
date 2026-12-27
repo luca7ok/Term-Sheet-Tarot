@@ -9,15 +9,19 @@ _RUN_ID: TypeAdapter[str] = TypeAdapter(RunId)
 
 
 def _trace_path(run_id: str, root: Path) -> Path:
-    # model_copy and model_construct skip validation, so records are checked here too
     return root / _RUN_ID.validate_python(run_id) / "trace.jsonl"
 
 
-# shortcut: one writer per run_id, no lock or fsync; add both if runs are ever written in parallel
-def append(record: TraceRecord, root: Path = RUNS) -> None:
-    # revalidate, then parse the exact line back, so nothing unreadable reaches the disk
+def _readable_line(record: TraceRecord) -> str:
     line = TraceRecord.model_validate(record.model_dump()).model_dump_json()
     TraceRecord.model_validate_json(line)
+    return line
+
+
+# shortcut: one writer per run_id and no fsync; add a file lock for parallel writers,
+# fsync if traces must survive power loss
+def append(record: TraceRecord, root: Path = RUNS) -> None:
+    line = _readable_line(record)
     path = _trace_path(record.run_id, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("ab") as file:

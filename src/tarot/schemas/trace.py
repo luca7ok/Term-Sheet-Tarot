@@ -19,5 +19,5 @@ class TraceRecord(TarotModel):
     @field_validator("input", "output")
     @classmethod
     def _finite_numbers(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        json.dumps(value, allow_nan=False)  # raises; pydantic would write NaN as null
+        json.dumps(value, allow_nan=False)
         return value

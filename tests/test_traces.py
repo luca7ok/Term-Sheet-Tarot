@@ -91,7 +91,7 @@ GOOD = record().model_dump_json().encode()
         (GOOD + b"\n\n" + GOOD + b"\n", 2),
         (GOOD + b"\n\xff\xfe\n", 2),
         (GOOD + b"\n" + GOOD[:40], 2),
-        (GOOD + b"\n" + GOOD, 2),  # valid JSON, but the newline was never written
+        (GOOD + b"\n" + GOOD, 2),
         (GOOD + b"\n" + GOOD.replace(b'"run-1"', b'"run-2"') + b"\n", 2),
         (b"", 1),
     ],
@@ -131,12 +131,19 @@ def test_failure_states_round_trip(tmp_path, status):
 
 
 def test_records_come_back_in_append_order(tmp_path):
-    # U+2028 is a line break to str.splitlines, and filings contain it
-    steps = [record(step="retrieve", output={"text": "a\u2028b\nc"}), record(step="extract")]
+    steps = [record(step="retrieve"), record(step="extract")]
     for step in steps:
         append(step, root=tmp_path)
 
     assert read("run-1", root=tmp_path) == steps
+
+
+def test_unicode_line_separator_stays_inside_one_record(tmp_path):
+    written = record(output={"text": "a\u2028b\nc"})
+
+    append(written, root=tmp_path)
+
+    assert read("run-1", root=tmp_path) == [written]
 
 
 def test_runs_do_not_see_each_other(tmp_path):
