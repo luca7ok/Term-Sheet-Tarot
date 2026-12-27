@@ -4,7 +4,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from tarot.ingest.parse import ParsedDocument, parse_file
 from tarot.ontology.clauses import (
@@ -19,7 +19,7 @@ from tarot.ontology.clauses import (
 )
 from tarot.schemas import DocumentSource, Span, TarotModel
 
-_MODELS = {
+_MODELS: dict[ClauseType, type[BaseModel]] = {
     ClauseType.liquidation_preference: LiquidationPreference,
     ClauseType.anti_dilution: AntiDilution,
     ClauseType.board_composition: BoardComposition,

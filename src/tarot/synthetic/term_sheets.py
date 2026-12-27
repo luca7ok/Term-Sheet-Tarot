@@ -195,6 +195,7 @@ def make_doc(seed: int, index: int) -> tuple[str, str, list[dict]]:
     rnd = rng.choice(("Seed", "Series A"))
     name = f"{rng.choice(COMPANY[0])} {rng.choice(COMPANY[1])}"
     title = f"TERM SHEET\n{name} Inc.\n{rnd} Preferred Stock Financing"
+    secs: list[tuple[str, str, Clause | None]]
     secs = [(HEADINGS[t], render(rng, c := sample(rng, t)), c) for t in ClauseType]
     secs += [
         (h, rng.choice(FILLERS[h]).format(n=rng.randint(2, 9) * 5), None)

@@ -2,7 +2,7 @@ import argparse
 import json
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from tarot.golden.labelstudio import GoldClause, from_export
@@ -10,8 +10,14 @@ from tarot.ontology.clauses import BENCHMARK, AntiDilution, ClauseType
 
 log = logging.getLogger(__name__)
 
-yn = lambda b: "Yes" if b else "No"  # noqa: E731
-names = lambda vs: ", ".join(sorted(str(v).replace("_", " ") for v in vs))  # noqa: E731
+
+def yn(b: bool) -> str:
+    return "Yes" if b else "No"
+
+
+def names(vs: Iterable[object]) -> str:
+    return ", ".join(sorted(str(v).replace("_", " ") for v in vs))
+
 
 FACTOID: dict[ClauseType, tuple[tuple[str, Callable], ...]] = {
     ClauseType.liquidation_preference: (
@@ -77,7 +83,10 @@ def _benchmark(g: GoldClause) -> tuple[str, str | None]:
         return question, None
     got = g.clause.model_dump(exclude={"clause_type"})
     base = BENCHMARK[t].model_dump(exclude={"clause_type"})
-    show = lambda v: names(v) if isinstance(v, frozenset) else str(v).replace("_", " ")  # noqa: E731
+
+    def show(v: object) -> str:
+        return names(v) if isinstance(v, frozenset) else str(v).replace("_", " ")
+
     diffs = [
         f"{k.replace('_', ' ')} {show(v)} (default {show(base[k])})"
         for k, v in got.items()
@@ -94,7 +103,7 @@ def _benchmark(g: GoldClause) -> tuple[str, str | None]:
 def generate(
     gold: dict[str, list[GoldClause]], dataset_version: str, corpus_snapshot: str
 ) -> list[dict]:
-    rows = []
+    rows: list[dict] = []
     for doc in sorted(gold):
         ordered = sorted(gold[doc], key=lambda x: (x.span.start, x.span.end))
         candidates = [

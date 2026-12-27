@@ -314,7 +314,9 @@ def score(attrs: dict, rules: RuleFile) -> RuleResult:
         score=total,
         fired=fired,
         deviations=deviations,
-        worse_than_benchmark=any(pts > 0 for i, pts in fired if i not in {r.id for r in rules.rules if r.when == "true"}),
+        worse_than_benchmark=any(
+            pts > 0 for i, pts in fired if i not in {r.id for r in rules.rules if r.when == "true"}
+        ),
         rules_version=rules.version,
     )
 ```

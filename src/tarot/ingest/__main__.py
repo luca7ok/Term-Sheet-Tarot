@@ -29,7 +29,9 @@ def main() -> None:
     with (args.raw_dir / "index.csv").open(newline="") as f:
         rows = list(csv.DictReader(f))[: args.limit]
     edgar = {
-        r["document_id"]: EdgarMetadata(**{k: r[k] for k in EdgarMetadata.model_fields})
+        r["document_id"]: EdgarMetadata.model_validate(
+            {k: r[k] for k in EdgarMetadata.model_fields}
+        )
         for r in rows
     }
     store = Store(args.db)

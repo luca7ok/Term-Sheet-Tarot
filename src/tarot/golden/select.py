@@ -58,7 +58,7 @@ def main() -> None:
         if index.exists()
         else {}
     )
-    cands = {}
+    cands: dict[str, dict] = {}
     for f in sorted(raw.iterdir()):
         if f.suffix in (".htm", ".html", ".txt"):
             cands[f.stem] = {
