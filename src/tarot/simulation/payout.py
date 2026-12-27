@@ -17,6 +17,13 @@ class _Deal(TarotModel):
     ownership: Decimal = Field(ge=0, le=1, strict=True)
 
 
+def preferred_holder(clause: ExtractedClause) -> str:
+    series = "preferred" if clause.series is None else clause.series
+    if series.strip().lower() in ("", COMMON):
+        raise ValueError(f"series name {series!r} must not be blank or common")
+    return series
+
+
 def simulate_payout(
     clause: ExtractedClause, exit_value: Decimal, invested: Decimal, ownership: Decimal
 ) -> PayoutResult:
@@ -29,9 +36,7 @@ def simulate_payout(
         raise ValueError("participating is not stated")
     if terms.dividends_included is DividendsIncluded.cumulative:
         raise ValueError("cumulative dividends need an accrued amount, which is not an input")
-    series = "preferred" if clause.series is None else clause.series
-    if series.strip().lower() in ("", COMMON):
-        raise ValueError(f"series name {series!r} must not be blank or common")
+    series = preferred_holder(clause)
     _Deal(exit_value=exit_value, invested=invested, ownership=ownership)
     with localcontext(Context(prec=100, rounding=ROUND_DOWN)):
         # unary plus turns an input of -0 into 0
