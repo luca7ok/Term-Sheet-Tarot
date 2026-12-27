@@ -1,4 +1,4 @@
-"""How verify_paragraph reads numbers, quotes, names and wording. One table row per variant."""
+"""Tests how verify_paragraph reads numbers, quotes, names and wording."""
 
 import pytest
 from test_verify_checks import (
@@ -257,7 +257,7 @@ def test_a_series_name_that_is_only_a_number_does_not_hide_that_number():
     assert checks(claim, sheet=make_sheet(series="7x")) == ["number"]
 
 
-# Wording about the terms: each phrase passes for its own value and fails for every other value
+# Wording about the terms. Each phrase passes for its own value and fails for every other value.
 
 PARTICIPATION_WORDING = {
     True: ["is participating", "is a double-dip", "is not non-participating"]

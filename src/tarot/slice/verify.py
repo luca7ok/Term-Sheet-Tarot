@@ -25,11 +25,12 @@ from tarot.simulation.payout import COMMON
 from tarot.slice.explain import PLAIN_SERIES, render_template
 
 PolicyCheck = Callable[[str], str | None]
-"""Returns None for clean text, or a message that names the violation."""
+"""Takes the paragraph text. Returns None if it is clean, or a message naming the violation."""
 Compose = Callable[[FactSheet, tuple[CheckFailure, ...]], Paragraph]
-"""Gets the failures of its previous attempt, or none on the first."""
+"""Takes the fact sheet and the failures of the previous attempt, empty on the first."""
 _MAX_REGENERATIONS = 3
-_MAX_CLAIM_LENGTH = 1000  # the checks take quadratic time or worse
+# 1000 characters take up to 0.13 s to check, and 4000 took 4.5 s
+_MAX_CLAIM_LENGTH = 1000
 
 
 _RULE_ATTRIBUTES = {
@@ -91,9 +92,9 @@ _THE_BENCHMARK = r"\s+(?:the\s+)?(?:benchmark|market|standard)\b"
 
 _Wording = tuple[str, Callable[[Any], bool]]
 
-# shortcut: a finite phrase table, so wording outside it (irony, "generous terms") is not judged;
-# add phrases as real composer output shows them, or a model-based judge if they keep slipping
-# Each phrase is read once, by the first pattern that matches it, so negations come first.
+# shortcut: the checks ignore wording that is not in this table, such as "generous terms". Add
+# phrases when composer output needs them, or use a model as judge if false claims still pass.
+# The first pattern that matches a phrase removes it from the text, so negations come first.
 _WORDINGS: dict[str, tuple[_Wording, ...]] = {
     "participating": (
         (r"\bnot\s+non-?\s?participating\b", lambda value: value is True),
@@ -296,7 +297,7 @@ _QUOTE_MARKS = str.maketrans(
 
 
 def _normalize(text: str) -> str:
-    # NFKC would turn a one and a half sign into 11/2
+    # without the space, NFKC turns the character for a half after a 1 into 11/2
     text = re.sub("([\u00bc-\u00be\u2150-\u215e])", r" \1", text)
     text = unicodedata.normalize("NFKC", text).replace("\u2044", "/")
     text = re.sub("[\u2010-\u2015\u2212]", "-", text)
@@ -314,7 +315,7 @@ def _names(sheet: FactSheet) -> set[str]:
 
 def _without_series_name(text: str, sheet: FactSheet) -> str:
     name = _normalize(sheet.clause.series or "")
-    # any other name is document text that could hide a word or a number from the checks
+    # removing any other name could hide a word or a number from the checks
     if not PLAIN_SERIES.fullmatch(name):
         return text
     return re.sub(rf"(?<!\w){re.escape(name)}(?![\w-])", " ", text, flags=re.IGNORECASE)
@@ -371,7 +372,7 @@ def _without_whole_quotes(claim: Claim, sheet: FactSheet) -> str:
 
 
 def _prose(claim: Claim, sheet: FactSheet) -> str:
-    """The claim's own words: a whole evidence quote speaks for the document, not the claim."""
+    """The claim without its complete evidence quotes, which are the document's words."""
     return _normalize(_without_whole_quotes(claim, sheet))
 
 
@@ -496,7 +497,7 @@ _RATIO = re.compile(r"(?:x|times)$", re.IGNORECASE)
 
 
 def _role(text: str, number: _Number) -> str | None:
-    """Which fact the words around a number say it is."""
+    """Name the fact a number refers to. "ratio" is a bare 1.5x, and None is a bare number."""
     before = text[: number.start].removesuffix("$")
     after = text[number.start + len(number.written) :]
     if _RANK_BEFORE.search(before) or _RANK_AFTER.match(after):
@@ -512,7 +513,7 @@ def _role(text: str, number: _Number) -> str | None:
         if re.match(rf"\s+(?:participation\s+)?{term}\b", after, re.IGNORECASE):
             return name
     for name, term in _TERMS.items():
-        # "the multiple of the issue price is 1.5x" states the multiple
+        # in "the multiple of the issue price is 1.5x", the number is the multiple
         if ratio and name == "original_issue_price":
             continue
         if re.search(rf"\b{term}(?:\s+[a-z]+){{0,2}}\s+$", before, re.IGNORECASE):
@@ -639,9 +640,9 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
     for number in _numbers(text):
         role = _role(text, number)
         if role == "rank" and isinstance(claim.source, RuleSource):
-            continue  # the card check compares it with the drawn card
+            continue  # _card_errors compares it with the drawn card
         if number.value == 100 and _OUT_OF_BEFORE.search(text[: number.start]):
-            continue  # the scale of the score, not a fact
+            continue  # 100 is the top of the score range, so no source holds it
         written = number.written
         dollars = "$" in written or text[: number.start].endswith("$")
         if not any(number.states(fact) for fact in _facts_for_role(claim, sheet, role)):
@@ -694,7 +695,7 @@ def verify_paragraph(
     paragraph: Paragraph, sheet: FactSheet, document_text: str, policy: PolicyCheck | None
 ) -> VerifierReport:
     if policy is None:
-        raise ValueError("a policy function is required, a missing one is not a pass")
+        raise ValueError("a policy function is required")
     failures = []
 
     def fail(check: Check, claim: Claim, error: str) -> None:
@@ -732,7 +733,7 @@ def compose_verified(
     sheet: FactSheet, document_text: str, compose: Compose, policy: PolicyCheck | None
 ) -> Paragraph:
     if policy is None:
-        raise ValueError("a policy function is required, a missing one is not a pass")
+        raise ValueError("a policy function is required")
     failures: tuple[CheckFailure, ...] = ()
     for _ in range(1 + _MAX_REGENERATIONS):
         paragraph = compose(sheet, failures)
@@ -740,7 +741,7 @@ def compose_verified(
         if not failures:
             return paragraph.model_copy(update={"is_fallback": False})
     template = render_template(sheet)
-    # the policy judges a composer's wording; the template's wording is fixed
+    # the policy check is skipped because the template's wording is fixed
     report = verify_paragraph(template, sheet, document_text, lambda text: None)
     if not report.passed:
         raise ValueError(f"the template paragraph fails its checks: {report.failures[0].message}")

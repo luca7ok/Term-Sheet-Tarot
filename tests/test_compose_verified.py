@@ -1,4 +1,4 @@
-"""The retry and fallback contract of compose_verified, and the real template it falls back to."""
+"""Tests the retries of compose_verified and the W1-05 template that it falls back to."""
 
 from decimal import Decimal
 from itertools import product

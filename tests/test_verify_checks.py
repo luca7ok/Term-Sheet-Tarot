@@ -27,7 +27,7 @@ PLAIN = {"multiple": 1.0, "participating": False, "participation_cap_multiple": 
 
 
 def make_sheet(*, series="Series A", card=CARD, payout=True, **changes):
-    """1.5x, participating, 3x cap: score 50. A term set to None is not stated."""
+    """By default 1.5x, participating with a 3x cap, which scores 50. None leaves a term out."""
     terms = {name: (changes.get(name, value), quote) for name, (value, quote) in TERMS.items()}
     terms = {name: term for name, term in terms.items() if term[0] is not None}
     evidence = {}
