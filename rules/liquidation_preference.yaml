@@ -1,0 +1,10 @@
+clause_type: liquidation_preference
+version: "0.1"
+benchmark: {multiple: 1.0, participating: false}   # source recorded in Week 8
+rules:
+  - {id: LP-BASE, when: "true",                                                                           points: 20}
+  - {id: LP-MULT, when: "multiple is not None and multiple > 1.0", points_per_step: 15, step: 0.5, over: 1.0}
+  - {id: LP-PART, when: "participating == true",                                                          points: 20}
+  - {id: LP-CAP,  when: "participating == true and participation_cap_multiple is not None and participation_cap_multiple <= 3.0", points: -5}
+  - {id: LP-DIV,  when: "dividends_included == 'cumulative'",                                             points: 10}
+  - {id: LP-SEN,  when: "seniority == 'senior_to_prior_preferred'",                                       points: 5}
