@@ -5,10 +5,8 @@ from pydantic import Field, StrictBool, model_validator
 
 from tarot.schemas.base import TarotModel
 from tarot.schemas.extraction import ExtractedClause
-from tarot.schemas.scoring import PayoutResult, RuleResult
+from tarot.schemas.scoring import NonEmpty, PayoutResult, RuleResult
 from tarot.schemas.status import Status
-
-NonEmpty = Annotated[str, Field(min_length=1)]
 
 
 class Suit(StrEnum):
@@ -37,9 +35,12 @@ class FactSheet(TarotModel):
     payout: PayoutResult | None  # None: no deal numbers; no default, so never omitted
 
     @model_validator(mode="after")
-    def _clause_is_ok(self) -> Self:
+    def _clause_is_scorable(self) -> Self:
         if self.clause.status is not Status.ok:
             raise ValueError(f"a fact sheet needs an ok clause, not {self.clause.status}")
+        for name in ("multiple", "participating"):
+            if getattr(self.clause.attributes, name) is None:
+                raise ValueError(f"a fact sheet needs a stated {name}")
         return self
 
 
@@ -75,7 +76,7 @@ class PayoutSource(TarotModel):
 class Claim(TarotModel):
     """One sentence and its one source. The critic (W1-06) checks that the source exists."""
 
-    text: str = Field(pattern=r"\S")
+    text: NonEmpty
     source: Annotated[
         AttributeSource | RuleSource | BenchmarkSource | PayoutSource,
         Field(discriminator="kind"),

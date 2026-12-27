@@ -1,5 +1,6 @@
 import json
 import re
+from decimal import localcontext
 
 import pytest
 from pydantic import ValidationError
@@ -17,6 +18,7 @@ from tarot.schemas.reading import (
 )
 from tarot.schemas.scoring import PayoutResult, RuleResult
 
+BASE = ["LP-BASE", 20]
 # the §3.3 worked example
 RULES = {
     "score": 50,
@@ -69,27 +71,27 @@ def test_spec_example_round_trips_and_every_field_is_required(model, data):
 
 
 def test_score_bounds():
-    for score in (0, 100):
-        assert RuleResult.model_validate(RULES | {"score": score}).score == score
+    for points, score in ((-20, 0), (-21, 0), (80, 100), (81, 100)):  # clamped at both ends
+        data = RULES | {"fired": [BASE, ["LP-X", points]], "worse_than_benchmark": points > 0}
+        assert RuleResult.model_validate(data | {"score": score}).score == score
     rejects("greater than or equal to 0", RuleResult, RULES | {"score": -1})
     rejects("less than or equal to 100", RuleResult, RULES | {"score": 101})
 
 
-BASE = ["LP-BASE", 20]
-
-
 @pytest.mark.parametrize(
-    "fired, deviations, worse",
+    "fired, score, deviations, worse",
     [
-        ([BASE], [], False),
-        ([BASE], ["multiple"], False),  # founder-friendly: 0.5x differs but is not worse
-        ([BASE, ["LP-CAP", -5], ["LP-X", 0]], ["multiple"], False),
-        ([BASE, ["LP-X", 1]], ["multiple"], True),
-        ([BASE, ["LP-DIV", 10]], [], True),  # worse without any benchmark deviation
+        ([BASE], 20, [], False),
+        ([BASE], 20, ["multiple"], False),  # founder-friendly: 0.5x differs but is not worse
+        ([BASE, ["LP-CAP", -5], ["LP-X", 0]], 15, ["multiple"], False),
+        ([BASE, ["LP-X", 1]], 21, ["multiple"], True),
+        ([BASE, ["LP-DIV", 10]], 30, [], True),  # worse without any benchmark deviation
     ],
 )
-def test_worse_than_benchmark_only_when_a_non_base_rule_adds_points(fired, deviations, worse):
-    data = RULES | {"fired": fired, "deviations": deviations}
+def test_worse_than_benchmark_only_when_a_non_base_rule_adds_points(
+    fired, score, deviations, worse
+):
+    data = RULES | {"fired": fired, "score": score, "deviations": deviations}
     result = RuleResult.model_validate(data | {"worse_than_benchmark": worse})
     assert result.deviations == tuple(deviations)
     message = f"worse_than_benchmark must be {worse}"
@@ -104,23 +106,69 @@ def test_base_rule_ids_must_have_fired():
 @pytest.mark.parametrize(
     "message, change",
     [
+        ("score must be 50", {"score": 49}),
+        ("score must be 50", {"score": 99}),
+        ("fired\n  Tuple should have at least 1 item", {"fired": []}),
+        ("base_rule_ids\n  Tuple should have at least 1 item", {"base_rule_ids": []}),
+        ("rule ids must not repeat", {"fired": [BASE, ["LP-X", 15], ["LP-X", 15]]}),
+        ("rule ids must not repeat", {"base_rule_ids": ["LP-BASE", "LP-BASE"]}),
+        ("valid integer", {"score": "50"}),
+        ("valid integer", {"fired": [["LP-BASE", "50"]]}),
+        ("valid boolean", {"worse_than_benchmark": "yes"}),
+        ("at least 1 character", {"rules_version": ""}),
+        ("should match pattern", {"rules_version": "  "}),
+        ("at least 1 character", {"fired": [["", 50]]}),
+        ("should match pattern", {"fired": [["  ", 50]]}),
+        ("should match pattern", {"base_rule_ids": ["  "]}),
+    ],
+)
+def test_rule_result_rejects(message, change):
+    rejects(message, RuleResult, RULES | change)
+
+
+@pytest.mark.parametrize(
+    "message, change",
+    [
         ("greater than or equal to 0", {"exit_value": "-1"}),
         (
             "greater than or equal to 0",
             {"payouts": {"series_a": "10000001", "common": "-1"}},
         ),
+        (
+            "greater than or equal to 0",
+            {"benchmark_payouts": {"series_a": "10000001", "common": "-1"}},
+        ),
         ("finite number", {"exit_value": "NaN"}),
+        ("at least 1 character", {"payouts": {"": "10000000"}}),
+        ("should match pattern", {"payouts": {"  ": "10000000"}}),
         ("at least 1 item", {"payouts": {}}),
         ("same holder classes", {"benchmark_payouts": {"series_a": "10000000"}}),
         ("same holder classes", {"difference": {"series_a": "2800000"}}),
-        ("payouts must sum to", {"payouts": {"series_a": "6800000", "common": "3199999.99"}}),
+        (
+            "Value error, payouts must sum to",
+            {"payouts": {"series_a": "6800000", "common": "3199999.99"}},
+        ),
         (
             "benchmark_payouts must sum to",
             {"benchmark_payouts": {"series_a": "4000000", "common": "6000000.01"}},
         ),
         ("difference for 'common'", {"difference": {"series_a": "2800000", "common": "2800000"}}),
-        # Decimal's default 28 digits would round this sum to exactly 10000000
-        ("payouts must sum to", {"payouts": {"series_a": "10000000", "common": "1E-28"}}),
+        (
+            "difference for 'common'",
+            {"difference": {"series_a": "2800000", "common": "-2799999.999999"}},
+        ),
+        ("no more than 6 decimal places", {"exit_value": "0.0000001"}),
+        ("less than or equal to 1000000000000000", {"exit_value": "1000000000000000.000001"}),
+        # unbounded, this exponent takes seconds to expand
+        ("less than or equal to 1000000000000000", {"exit_value": "1E+3000000"}),
+        (
+            "greater than or equal to -1000000000000000",
+            {"difference": {"series_a": "2800000", "common": "-1000000000000001"}},
+        ),
+        # a JSON number may already have been rounded by the parser
+        ("a string in JSON", {"exit_value": 10000000}),
+        ("a string in JSON", {"exit_value": 10000000.5}),
+        ("a string in JSON", {"payouts": {"series_a": 6800000, "common": "3200000"}}),
     ],
 )
 def test_payout_rejects(message, change):
@@ -130,6 +178,26 @@ def test_payout_rejects(message, change):
 def test_payout_rejects_floats():
     with pytest.raises(ValidationError, match="instance of Decimal"):
         PayoutResult.model_validate(PAYOUT | {"exit_value": 10000000.0})
+
+
+def test_payout_checks_do_not_depend_on_decimal_precision():
+    off_by_one = {"payouts": {"series_a": "6800000", "common": "3200001"}}
+    moved_by_one = {"payouts": {"series_a": "6800001", "common": "3199999"}}
+    with localcontext(prec=3):  # Decimal arithmetic would round both errors away
+        rejects("Value error, payouts must sum to", PayoutResult, PAYOUT | off_by_one)
+        rejects("difference for 'series_a'", PayoutResult, PAYOUT | moved_by_one)
+
+
+def test_largest_and_smallest_money_are_accepted():
+    for exit_value in ("1000000000000000", "0.000001"):
+        data = {
+            "exit_value": exit_value,
+            "payouts": {"series_a": exit_value, "common": "0"},
+            "benchmark_payouts": {"series_a": "0", "common": exit_value},
+            "difference": {"series_a": exit_value, "common": f"-{exit_value}"},
+        }
+        result = PayoutResult.model_validate_json(json.dumps(data))
+        assert PayoutResult.model_validate_json(result.model_dump_json()) == result
 
 
 def test_zero_exit_is_accepted():
@@ -169,6 +237,14 @@ def test_fact_sheet_rejects_a_clause_that_is_not_ok(clause):
     )  # valid alone, so only the sheet objects
     message = f"a fact sheet needs an ok clause, not {clause['status']}"
     rejects(message, FactSheet, SHEET | {"clause": clause})
+
+
+@pytest.mark.parametrize("name", ["multiple", "participating"])
+def test_fact_sheet_rejects_an_ok_clause_that_cannot_be_scored(name):
+    # the cap needs participation, so leave it out with either
+    clause = payload(attributes=without(name, "participation_cap_multiple"))
+    assert ExtractedClause.model_validate_json(json.dumps(clause)).status == "ok"
+    rejects(f"a fact sheet needs a stated {name}", FactSheet, SHEET | {"clause": clause})
 
 
 @pytest.mark.parametrize(
@@ -231,6 +307,20 @@ def test_payout_source_rejects_an_unknown_figure():
     rejects("Input should be 'exit_value'", Claim, CLAIM | {"source": source})
 
 
+@pytest.mark.parametrize("message, blank", [("at least 1 char", ""), ("match pattern", "  ")])
+@pytest.mark.parametrize(
+    "source, field",
+    [
+        (MULTIPLE, "name"),
+        ({"kind": "rule"}, "rule_id"),
+        ({"kind": "benchmark"}, "key"),
+        ({"kind": "payout", "figure": "payouts"}, "holder"),
+    ],
+)
+def test_claim_source_rejects_a_blank_reference(source, field, message, blank):
+    rejects(message, Claim, CLAIM | {"source": source | {field: blank}})
+
+
 def test_paragraph_rejects_no_claims_and_a_non_boolean_fallback():
     # an empty paragraph would pass every critic check
     rejects("at least 1 item", Paragraph, PARAGRAPH | {"claims": []})
@@ -241,9 +331,14 @@ def test_checks_are_the_six_critic_checks_in_order():
     assert list(Check) == ["citation", "evidence", "number", "polarity", "card", "policy"]
     rejects("Input should be 'citation'", CheckFailure, FAILURE | {"check": "tone"})
     rejects("at least 1 character", CheckFailure, FAILURE | {"message": ""})
+    rejects("should match pattern", CheckFailure, FAILURE | {"message": "  "})
 
 
 @pytest.mark.parametrize("passed, failures", [(True, [FAILURE]), (False, [])])
 def test_report_passes_only_without_failures(passed, failures):
     message = "a report passes if and only if it has no failures"
     rejects(message, VerifierReport, {"passed": passed, "failures": failures})
+
+
+def test_report_passed_must_be_a_boolean():
+    rejects("valid boolean", VerifierReport, {"passed": "yes", "failures": []})
