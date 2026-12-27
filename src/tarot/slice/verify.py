@@ -239,14 +239,14 @@ _NUMBER = re.compile(
             (?=(?:{_any_of(_TENS)}|{_any_of(_UNITS)})(?:\b|fold\b))
             (?:(?P<tens>{_any_of(_TENS)})(?:[\s-]+(?=(?:{_any_of(_UNITS)})\b))?)?
             (?P<unit>{_any_of(_UNITS)})?
-            (?:\s+point(?P<decimals>(?:[\s-]+(?:{_any_of(_UNITS)})\b)+))?
+            (?:\s+point(?P<decimals>(?:[\s-]+(?:{_any_of(_UNITS | _TENS)})\b)+))?
             (?:[\s-]+and[\s-]+(?:an?|one)[\s-]+(?P<part>{_any_of(_PARTS)}))?
           | (?P<fraction>{_any_of(_PARTS)})s?
           | (?P<times>{_any_of(_TIMES)})(?![\s-]dip)
           | (?=(?:{_SCALE_WORDS})\b)
         )(?=\b|fold\b)
     )
-    (?:\s*(?P<scale>%|(?:{_SCALE_WORDS}|percent|per\ cent|k|mm|m|bn|b)\b)|\s*(?:x|times)\b)?
+    (?:\s*(?P<scale>%|(?:{_SCALE_WORDS}|percent|per\ cent|k|mm|m|bn|b)\b)|\s*(?:x|times)\b|fold\b)?
     """,
     re.VERBOSE | re.IGNORECASE,
 )
@@ -255,16 +255,25 @@ _NUMBER = re.compile(
 class _Number(NamedTuple):
     start: int
     written: str
-    value: Fraction
+    value: Fraction | None
     signed: bool
 
     def states(self, fact: Fraction) -> bool:
+        if self.value is None:
+            return False
         return self.value == fact or (not self.signed and self.value == abs(fact))
 
 
 def _numbers(text: str) -> Iterator[_Number]:
     for match in _NUMBER.finditer(text):
         part = {name: found.lower() for name, found in match.groupdict().items() if found}
+        decimals = [
+            (_UNITS | _TENS)[word] for word in re.findall("[a-z]+", part.get("decimals", ""))
+        ]
+        has_unreadable_decimals = any(digit > 9 for digit in decimals)
+        if has_unreadable_decimals:
+            yield _Number(match.start(), match[0].strip(), None, "sign" in part)
+            continue
         if "mixed" in part:
             value = sum(map(Fraction, part["mixed"].split()), Fraction())
         elif "digits" in part:
@@ -276,9 +285,8 @@ def _numbers(text: str) -> Iterator[_Number]:
         elif "tens" in part or "unit" in part:
             words = _TENS | _UNITS | _PARTS
             value = sum((words[part[n]] for n in ("tens", "unit", "part") if n in part), Fraction())
-            if "decimals" in part:
-                for place, word in enumerate(re.findall("[a-z]+", part["decimals"]), start=1):
-                    value += _UNITS[word] / 10**place
+            for place, digit in enumerate(decimals, start=1):
+                value += digit / 10**place
         else:
             value = Fraction(1)
         if "scale" in part:
@@ -316,7 +324,9 @@ def _without_plain_series_name(text: str, sheet: FactSheet) -> str:
     name = _normalize(sheet.clause.series or "")
     if not PLAIN_SERIES.fullmatch(name):
         return text
-    return re.sub(rf"(?<!\w){re.escape(name)}(?![\w-])", " ", text, flags=re.IGNORECASE)
+    for written in (name, *_SERIES.findall(name)):
+        text = re.sub(rf"(?<!\w){re.escape(written)}(?![\w-])", " ", text, flags=re.IGNORECASE)
+    return text
 
 
 def _attribute_numbers(sheet: FactSheet, names: Iterable[str]) -> list[Fraction]:
@@ -334,7 +344,7 @@ def _allowed_numbers(claim: Claim, sheet: FactSheet) -> list[Fraction]:
         case source:
             figure = getattr(sheet.payout, source.figure)
             amount = figure[source.holder] if source.holder else figure
-            return [Fraction(amount), Fraction(round(amount, 2))]
+            return [Fraction(amount), round(Fraction(amount), 2)]
 
 
 _QUOTATION = re.compile(r"""\"([^"]*)\"|(?<!\w)'([^']*)'(?!\w)""")
@@ -495,6 +505,9 @@ _TERMS = {
 }
 _BARE_RATIO = "bare ratio"
 _RATIO = re.compile(r"(?:x|times)$", re.IGNORECASE)
+_NOT_MONEY = re.compile(
+    r"(?:x|times|%|percent|per cent|fold|twice|thrice|doubl\w+|tripl\w+|quadruple)$", re.IGNORECASE
+)
 
 
 def _role(text: str, number: _Number) -> str | None:
@@ -619,6 +632,8 @@ def _evidence_errors(claim: Claim, sheet: FactSheet, document_text: str) -> Iter
 
 def _facts_for_role(claim: Claim, sheet: FactSheet, role: str | None) -> list[Fraction]:
     allowed = _allowed_numbers(claim, sheet)
+    if role in ("score", "points") and not isinstance(claim.source, RuleSource):
+        return []
     match claim.source:
         case RuleSource(rule_id=rule_id):
             if role == "score":
@@ -648,7 +663,7 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
         dollars = "$" in written or text[: number.start].endswith("$")
         if not any(number.states(fact) for fact in _facts_for_role(claim, sheet, role)):
             yield f"number {written[:40]!r} is not in the cited source (write amounts in digits)"
-        elif dollars if not money else _RATIO.search(written) or "%" in written:
+        elif _NOT_MONEY.search(written) if money else dollars:
             yield f"number {written[:40]!r} has the wrong unit"
 
 
@@ -730,10 +745,6 @@ def verify_paragraph(
     return VerifierReport(passed=not failures, failures=tuple(failures))
 
 
-def _skip_policy(text: str) -> None:
-    return None
-
-
 def compose_verified(
     sheet: FactSheet, document_text: str, compose: Compose, policy: PolicyCheck | None
 ) -> Paragraph:
@@ -746,7 +757,7 @@ def compose_verified(
         if not failures:
             return paragraph.model_copy(update={"is_fallback": False})
     template = render_template(sheet)
-    report = verify_paragraph(template, sheet, document_text, _skip_policy)
+    report = verify_paragraph(template, sheet, document_text, policy)
     if not report.passed:
         raise ValueError(f"the template paragraph fails its checks: {report.failures[0].message}")
     return template

@@ -68,6 +68,16 @@ def test_an_ungrounded_number_cannot_be_hidden_by_its_spelling(extra):
     assert set(checks((f"The multiple is 1.5x and {extra}.", MULTIPLE))) == {"number"}
 
 
+@pytest.mark.parametrize(
+    "written, partly_read_as",
+    [("one point ten", 2.0), ("one point ten", 1.0), ("twenty point twenty", 20.0)]
+    + [("one point one ten", 1.2), ("ten point twenty-five", 10.0)],
+)
+def test_a_decimal_word_above_nine_is_refused(written, partly_read_as):
+    sheet = make_sheet(multiple=partly_read_as, payout=False)
+    assert checks((f"The multiple is {written} times.", MULTIPLE), sheet=sheet) == ["number"]
+
+
 @pytest.mark.parametrize("figure", ["-2,800,000", "-$2,800,000", "$-2,800,000", "−2,800,000"])
 def test_a_signed_number_must_have_the_right_sign(figure):
     assert checks((f"The difference for common is {figure}.", LOSS_COMMON)) == []
@@ -217,6 +227,14 @@ def test_a_holder_is_recognised_however_its_name_is_written(series, written):
     common = (f"{written} receives $3,200,000, the common share.", PAID_COMMON)
     assert checks(common, sheet=sheet) == ["evidence"]
     assert checks((f"{written} receives $10,000,000.", EXIT), sheet=sheet) == ["evidence"]
+
+
+@pytest.mark.parametrize("written", ["Series A-1", "SERIES A-1", "Series A-1 Preferred"])
+def test_the_number_in_a_shortened_series_name_is_not_a_figure(written):
+    sheet = make_sheet(series="Series A-1 Preferred Stock")
+    paid = payout("payouts", "Series A-1 Preferred Stock")
+    assert checks((f"{written} receives $6,800,000.", paid), sheet=sheet) == []
+    assert checks((f"{written} receives $6,800,000, or 1.", paid), sheet=sheet) == ["number"]
 
 
 @pytest.mark.parametrize(

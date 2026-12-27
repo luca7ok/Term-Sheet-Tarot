@@ -82,6 +82,13 @@ def test_a_policy_that_raises_stops_the_composition():
         compose(Composer(GOOD), policy=down)
 
 
+def test_a_template_that_the_policy_refuses_is_not_returned():
+    composer = Composer(*[GOOD] * 4)
+    with pytest.raises(ValueError, match="fails its checks: the text breaks the policy: tone$"):
+        compose(composer, policy=lambda text: "tone")
+    assert len(composer.failures) == 4
+
+
 def test_no_template_is_returned_for_evidence_that_is_not_in_the_document():
     with pytest.raises(ValueError, match="^the template paragraph fails its checks: the quote for"):
         compose(Composer(*[GOOD] * 4), document="another document")

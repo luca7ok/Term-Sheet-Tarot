@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -215,6 +215,10 @@ def test_a_true_figure_given_to_the_wrong_subject_fails(text, source):
         ("It is about 50.", rule("LP-MULT"), "50"),
         ("Common receives $3.2 million, not $6 million.", PAID_COMMON, "6 million"),
         ("The difference for Series A is -2,800,000.", GAIN_A, "-2,800,000"),
+        ("The risk score is 1.5.", MULTIPLE, "1.5"),
+        ("The multiple is 1.5x and adds 1.5 points.", MULTIPLE, "1.5"),
+        ("The score is 1.", benchmark("multiple"), "1"),
+        ("Common receives 3,200,000 points.", PAID_COMMON, "3,200,000"),
     ],
 )
 def test_a_number_from_another_source_or_role_fails_and_is_named(text, source, wrong):
@@ -241,6 +245,10 @@ def test_a_rule_claim_may_use_only_the_terms_its_condition_reads(each):
         ("The original issue price is 2x.", PRICE),
         ("The exit value is 10,000,000x.", EXIT),
         ("The exit value is 1,000,000,000%.", EXIT),
+        ("The original issue price is 200 percent.", PRICE),
+        ("Common receives 320000000 per cent.", PAID_COMMON),
+        ("The original issue price is twice.", PRICE),
+        ("The original issue price is twofold.", PRICE),
     ],
 )
 def test_a_number_with_the_wrong_unit_fails(text, source):
@@ -258,7 +266,9 @@ def test_a_payout_may_be_rounded_to_the_cent_but_no_further(amount, expected):
     clause = make_sheet(participation_cap_multiple=None).clause
     deal = (Decimal("9999999"), Decimal("4000000"), Decimal("0.333333"))
     sheet = SHEET.model_copy(update={"clause": clause, "payout": simulate_payout(clause, *deal)})
-    assert checks((f"Series A receives ${amount}.", PAID_A), sheet=sheet) == expected
+    for precision in (28, 6):
+        with localcontext(prec=precision):
+            assert checks((f"Series A receives ${amount}.", PAID_A), sheet=sheet) == expected
 
 
 @pytest.mark.parametrize(
