@@ -80,7 +80,6 @@ def test_cap_boundaries(cap, points, total):
 
 
 def test_float_error_does_not_add_a_step(load):
-    # (1.3 - 1.0) / 0.1 is 3.0000000000000004
     step = {"id": "STEP", "when": "multiple > 1.0", "points_per_step": 15, "step": 0.1, "over": 1.0}
     rules = load(BASE, step)
     assert score(STANDARD | {"multiple": 1.3}, rules).fired == (("BASE", 20), ("STEP", 45))
@@ -167,7 +166,7 @@ def test_unguarded_null_stops_scoring(load):
         score(STANDARD, load(BASE, cap))
 
 
-@pytest.mark.parametrize(
+UNSAFE_CONDITIONS = pytest.mark.parametrize(
     "when, rejected",
     [
         ("abs(multiple) > 1", "abs(multiple)"),
@@ -194,12 +193,21 @@ def test_unguarded_null_stops_scoring(load):
         ("multiple == ...", "..."),
     ],
 )
+
+
+def not_allowed(rejected):
+    return re.escape(f"rule BAD: {rejected!r} is not allowed in a condition")
+
+
+@UNSAFE_CONDITIONS
 def test_unsafe_condition_is_rejected_when_the_file_loads(load, when, rejected):
-    message = f"rule BAD: {rejected!r} is not allowed in a condition"
-    with pytest.raises(ValidationError, match=re.escape(message)):
+    with pytest.raises(ValidationError, match=not_allowed(rejected)):
         load(BASE, {"id": "BAD", "when": when, "points": 5})
-    # a Rule built in code skips the loader, so evaluation enforces the same allowlist
-    with pytest.raises(RuleError, match=f"^{re.escape(message)}$"):
+
+
+@UNSAFE_CONDITIONS
+def test_unsafe_condition_is_rejected_for_a_rule_that_skipped_the_loader(when, rejected):
+    with pytest.raises(RuleError, match=f"^{not_allowed(rejected)}$"):
         eval_condition(Rule(id="BAD", when=when), {"multiple": 1.0, "seniority": "a"})
 
 

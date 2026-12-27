@@ -33,9 +33,17 @@ _ORDERINGS: dict[type[ast.cmpop], Callable[[float, float], bool]] = {
     ast.Gt: operator.gt,
     ast.GtE: operator.ge,
 }
-# every attribute is declared as `X | None`, where X may be Annotated
-_ATTRIBUTE_TYPES: dict[str, type] = {
-    name: getattr(get_args(field.annotation)[0], "__origin__", get_args(field.annotation)[0])
+_FLOAT_ERROR_DECIMALS = 9
+
+
+def _non_null_type(annotation: object) -> type:
+    [stated] = [arg for arg in get_args(annotation) if arg is not NoneType]
+    unannotated: type = getattr(stated, "__origin__", stated)
+    return unannotated
+
+
+_ATTRIBUTE_TYPES = {
+    name: _non_null_type(field.annotation)
     for name, field in LiquidationPreferenceAttributes.model_fields.items()
 }
 
@@ -120,19 +128,23 @@ def _compile(node: ast.expr, names: Collection[str]) -> Condition:
 
 
 def _type_of(node: ast.expr, types: Mapping[str, type]) -> type:
-    """The type of a condition that _compile accepted."""
     match node:
         case ast.Constant(value=value):
             return float if type(value) is int else type(value)
+        case ast.Name(id="true" | "false"):
+            return bool
         case ast.Name(id=name):
-            return types.get(name, bool)  # the other names are true and false
+            return types[name]
         case ast.UnaryOp(operand=operand):
             _require_boolean(operand, types)
+            return bool
         case ast.BoolOp(values=operands):
             for part in operands:
                 _require_boolean(part, types)
+            return bool
         case ast.Compare(left=left, ops=[ast.Is() | ast.IsNot()]):
             _type_of(left, types)
+            return bool
         case ast.Compare(left=left, ops=[op], comparators=[right]):
             a, b = _type_of(left, types), _type_of(right, types)
             if type(op) in _ORDERINGS:
@@ -141,9 +153,9 @@ def _type_of(node: ast.expr, types: Mapping[str, type]) -> type:
                 comparable = (
                     (a is b and a is not NoneType) or _is_member(left, b) or _is_member(right, a)
                 )
-            if not comparable:
-                raise RuleError(f"cannot compare {ast.unparse(node)}")
-    return bool
+            if comparable:
+                return bool
+    raise RuleError(f"cannot compare {ast.unparse(node)}")
 
 
 def _is_member(node: ast.expr, enum: type) -> bool:
@@ -220,7 +232,7 @@ def _points(rule: FlatRule | SteppedRule, multiple: float) -> int:
     if isinstance(rule, FlatRule):
         return rule.points
     # shortcut: steps always count the multiple, add an attribute key when another clause needs one
-    steps = round((multiple - rule.over) / rule.step, 9)  # float error must not add a step
+    steps = round((multiple - rule.over) / rule.step, _FLOAT_ERROR_DECIMALS)
     if math.isinf(steps):
         raise RuleError(f"rule {rule.id}: multiple {multiple} is too large to score")
     return rule.points_per_step * max(0, math.ceil(steps))
