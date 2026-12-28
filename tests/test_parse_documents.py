@@ -1,4 +1,5 @@
 import io
+import re
 import sys
 import zipfile
 from contextlib import nullcontext
@@ -9,7 +10,14 @@ import pytest
 from test_mcp_server import make_deps, session, snapshot
 
 from tarot.ingest.chunk import chunk
-from tarot.ingest.parse import Store, list_marker, page_kind, parse_and_store, parse_file
+from tarot.ingest.parse import (
+    Store,
+    has_raised_digit,
+    list_marker,
+    page_kind,
+    parse_and_store,
+    parse_file,
+)
 from tarot.schemas import ChunkingVariant, DocumentSource, FileType
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -28,10 +36,12 @@ def word_xml(element="r", namespace=WORD):
     return f'<d:document xmlns:d="{WORD}"><d:p>{child}</d:p></d:document>'
 
 
-def make_docx(member="word/document.xml", xml=None):
+def make_docx(member="word/document.xml", xml=None, styles=None):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr(member, xml or word_xml())
+        if styles:
+            archive.writestr("word/styles.xml", styles)
     return buffer.getvalue()
 
 
@@ -332,6 +342,7 @@ def test_fake_pdfium_page_with_unmapped_characters_is_not_text(tmp_path, monkeyp
         PdfiumError=RuntimeError,
         raw=SimpleNamespace(FPDF_PAGEOBJ_IMAGE=3),
     )
+    monkeypatch.setattr("tarot.ingest.parse._page_has_raised_digit", lambda *_: False)
     monkeypatch.setitem(sys.modules, "pypdfium2", module)
     message = "a.pdf page 1 is scanned and is not supported yet"
     assert_rejected(tmp_path, "a.pdf", b"%PDF-1.7 invented", message)
@@ -369,3 +380,122 @@ def test_fake_readers_drawn_shape_and_plain_tracked_changes_are_accepted(
     raw = make_docx(xml=word_xml(element, namespace))
     result = ingest(tmp_path, make_deps(tmp_path), "a.docx", raw)
     assert result.structured_content["status"] == "ok"
+
+
+# Every "^" raises the character after it: (text, whether a raised digit follows a number).
+RAISED = [
+    ("$5.00^1 per share", True),
+    ("$5,000,000.^1", True),
+    ("5,^1", True),
+    ("10^t^h", False),
+    ("m^2^3", False),
+    ("$5.00 ^1", False),
+    ("$5.001", False),
+    ("5.00^*", False),
+]
+
+
+@pytest.mark.parametrize(("marked", "expected"), RAISED)
+def test_raised_digit_in_pdf_characters(marked, expected):
+    text = marked.replace("^", "")
+    raised = {m.start() - i for i, m in enumerate(re.finditer(r"\^", marked))}
+    assert has_raised_digit(text, lambda i: (4, 7) if i in raised else (0, 11)) is expected
+
+
+@pytest.mark.parametrize(
+    ("baseline", "size", "expected"),
+    [(1.1, 7, False), (1.2, 7, True), (4, 11, True), (11, 7, False)],
+)
+def test_raised_digit_needs_a_higher_character_on_the_same_line(baseline, size, expected):
+    assert has_raised_digit("51", [(0, 11), (baseline, size)].__getitem__) is expected
+
+
+RAISED_WORD = (
+    "a.docx has a raised digit right after a number, such as a footnote mark:"
+    " put a space before it and upload again"
+)
+STRUCK = "a.docx contains struck-out text: delete it and upload again"
+UP = '<w:vertAlign w:val="superscript"/>'
+STYLES = f"""<w:styles xmlns:w="{WORD}">
+<w:style w:type="character" w:styleId="Up"><w:rPr>{UP}</w:rPr></w:style>
+<w:style w:type="character" w:styleId="UpChild"><w:basedOn w:val="Up"/></w:style>
+<w:style w:type="character" w:styleId="Loop"><w:basedOn w:val="Loop"/></w:style>
+<w:style w:type="character" w:styleId="Gone"><w:rPr><w:strike/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="GoneBody"><w:rPr><w:dstrike/></w:rPr></w:style>
+</w:styles>"""
+
+
+def run(text, properties=""):
+    return f"<w:r><w:rPr>{properties}</w:rPr><w:t>{text}</w:t></w:r>"
+
+
+def upload_word(tmp_path, runs, paragraph_style="", namespace=WORD):
+    style = f'<w:pPr><w:pStyle w:val="{paragraph_style}"/></w:pPr>' if paragraph_style else ""
+    xml = f'<w:document xmlns:w="{WORD}"><w:p>{style}{runs}</w:p></w:document>'
+    raw = make_docx(xml=xml.replace(WORD, namespace), styles=STYLES.replace(WORD, namespace))
+    deps = make_deps(tmp_path)
+    result = ingest(tmp_path, deps, "a.docx", raw)
+    if result.is_error:
+        assert snapshot(deps) == ([], [])
+        return result.content[0].text
+    return result.structured_content["status"]
+
+
+@pytest.mark.parametrize(("marked", "refused"), RAISED)
+def test_fake_readers_raised_digit_in_word(tmp_path, monkeypatch, marked, refused):
+    fake_readers(monkeypatch, TEXT)
+    parts = re.findall(r"\^?[^^]", marked)
+    runs = "".join(run(p[-1], UP if p[0] == "^" else "") for p in parts)
+    message = upload_word(tmp_path, runs)
+    assert RAISED_WORD in message if refused else message == "ok"
+
+
+@pytest.mark.parametrize("namespace", [WORD, STRICT_WORD])
+@pytest.mark.parametrize(
+    ("runs", "paragraph_style", "message"),
+    [
+        (run("5") + run("1", '<w:rStyle w:val="Up"/>'), "", RAISED_WORD),
+        (run("5") + run("1", '<w:rStyle w:val="UpChild"/>'), "", RAISED_WORD),
+        (run("5") + run("1", '<w:position w:val="6"/>'), "", RAISED_WORD),
+        (run("5") + run("1", '<w:position w:val="-6"/>'), "", "ok"),
+        (run("5") + run("1", '<w:rStyle w:val="Loop"/>'), "", "ok"),
+        (run("5") + "<w:r><w:tab/></w:r>" + run("1", UP), "", "ok"),
+        (run("5") + f"<w:r><w:rPr>{UP}</w:rPr><w:footnoteReference/></w:r>", "", "ok"),
+        (run("x", "<w:strike/>"), "", STRUCK),
+        (run("x", "<w:dstrike/>"), "", STRUCK),
+        (run("x", '<w:rStyle w:val="Gone"/>'), "", STRUCK),
+        (run("x"), "GoneBody", STRUCK),
+        (run("x", '<w:strike w:val="0"/>'), "", "ok"),
+        (run("x", '<w:rStyle w:val="Gone"/><w:strike w:val="false"/>'), "", "ok"),
+        (run(" ", "<w:strike/>"), "", "ok"),
+        (run("5") + "<w:del><w:r><w:tab/></w:r></w:del>" + run("1", UP), "", RAISED_WORD),
+        (run("5") + '<w:r><w:br w:type="page"/></w:r>' + run("1", UP), "", RAISED_WORD),
+        (run("5") + "<w:r><w:br/></w:r>" + run("1", UP), "", "ok"),
+        (run("5", '<w:position w:val="2"/>') + run("1", UP), "", RAISED_WORD),
+        (
+            run("5") + f"<w:r><w:pict><w:p>{run('Note')}</w:p></w:pict></w:r>" + run("1", UP),
+            "",
+            RAISED_WORD,
+        ),
+        (run("a") + f"<w:r><w:pict><w:p>{run('5')}</w:p></w:pict></w:r>" + run("1", UP), "", "ok"),
+    ],
+)
+def test_fake_readers_word_run_formatting(
+    tmp_path, monkeypatch, runs, paragraph_style, message, namespace
+):
+    fake_readers(monkeypatch, TEXT)
+    assert message in upload_word(tmp_path, runs, paragraph_style, namespace)
+
+
+@pytest.mark.parametrize(
+    "styles",
+    [
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+        "<w:rPr><w:strike/></w:rPr></w:style>",
+        "<w:docDefaults><w:rPrDefault><w:rPr><w:strike/></w:rPr></w:rPrDefault></w:docDefaults>",
+    ],
+)
+def test_word_text_struck_out_by_default_is_refused(tmp_path, styles):
+    xml = f'<w:document xmlns:w="{WORD}"><w:p>{run("x")}</w:p></w:document>'
+    raw = make_docx(xml=xml, styles=f'<w:styles xmlns:w="{WORD}">{styles}</w:styles>')
+    assert_rejected(tmp_path, "a.docx", raw, STRUCK)

@@ -1,10 +1,13 @@
+import ctypes
 import importlib
 import io
 import json
+import math
 import re
 import sqlite3
 import zipfile
 import zlib
+from collections.abc import Callable, Iterator
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -163,6 +166,85 @@ def _file_type(path: Path) -> FileType:
     return FILE_TYPES.get(Path(path).suffix.lower(), FileType.TXT)
 
 
+def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -> None:
+    """Refuse Word formatting that plain text would lose, where the loss changes the terms."""
+    word = root.tag.partition("}")[0] + "}"  # the normal or the "strict" namespace
+    val = f"{word}val"
+    if styles is None:
+        styles = ElementTree.Element("styles")
+    by_id = {style.get(f"{word}styleId"): style for style in styles.iter(f"{word}style")}
+    default = next(
+        (
+            style_id
+            for style_id, style in by_id.items()
+            if style.get(f"{word}type") == "paragraph"
+            and style.get(f"{word}default") in ("1", "true", "on")
+        ),
+        None,
+    )
+
+    def formatting(body_style: str | None, run: ElementTree.Element, name: str) -> str:
+        """Return the value set on the run, or by its style, its paragraph or the document."""
+        path = f"{word}rPr/{word}{name}"
+        found = run.find(path)
+        character = run.find(f"{word}rPr/{word}rStyle")
+        for style_id in (
+            None if character is None else character.get(val),
+            body_style,
+        ):
+            seen = set()
+            while found is None and style_id in by_id and style_id not in seen:
+                seen.add(style_id)
+                found = by_id[style_id].find(path)
+                parent = by_id[style_id].find(f"{word}basedOn")
+                style_id = None if parent is None else parent.get(val)
+        if found is None:
+            found = styles.find(f"{word}docDefaults/{word}rPrDefault/{path}")
+        return "off" if found is None else found.get(val, "on")
+
+    def runs(node: ElementTree.Element) -> Iterator[ElementTree.Element]:
+        for child in node:
+            if child.tag == f"{word}r":
+                yield child
+            elif child.tag not in (f"{word}p", f"{word}del"):
+                yield from runs(child)
+
+    def text_of(part: ElementTree.Element) -> str:
+        if part.tag == f"{word}t":
+            return part.text or ""
+        # Docling keeps a tab and a line break, and drops a page break
+        line_break = part.tag == f"{word}br" and part.get(f"{word}type") in (None, "textWrapping")
+        return " " if line_break or part.tag in (f"{word}tab", f"{word}cr") else ""
+
+    for paragraph in root.iter(f"{word}p"):
+        before, height = "", 0
+        body = paragraph.find(f"{word}pPr/{word}pStyle")
+        body_style = default if body is None else body.get(val)
+        for run in runs(paragraph):
+            text = "".join(text_of(part) for part in run)
+            if text.strip() and any(
+                formatting(body_style, run, name) not in ("off", "0", "false")
+                for name in ("strike", "dstrike")
+            ):
+                raise DocumentRejected("contains struck-out text: delete it and upload again")
+            position = re.match(r"-?[0-9]+", formatting(body_style, run, "position"))
+            run_height = int(position[0]) if position else 0
+            if formatting(body_style, run, "vertAlign") == "superscript":
+                run_height += 1000  # above any position that is set by hand
+            if (
+                run_height > max(height, 0)
+                and re.search(r"[0-9][.,]?$", before)
+                and re.match(r"[.,]?[0-9]", text)
+            ):
+                raise DocumentRejected(
+                    "has a raised digit right after a number, such as a footnote mark:"
+                    " put a space before it and upload again"
+                )
+            if text.strip(".,"):  # a full stop does not change the height of the number before it
+                height = run_height
+            before = (before + text)[-2:]
+
+
 def _check_file(raw: bytes, file_type: FileType) -> None:
     if not raw:
         raise DocumentRejected("is empty")
@@ -173,6 +255,8 @@ def _check_file(raw: bytes, file_type: FileType) -> None:
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             root = ElementTree.fromstring(archive.read("word/document.xml"))
+            has_styles = "word/styles.xml" in archive.namelist()
+            styles = ElementTree.fromstring(archive.read("word/styles.xml")) if has_styles else None
     except (
         zipfile.BadZipFile,
         zlib.error,
@@ -189,6 +273,7 @@ def _check_file(raw: bytes, file_type: FileType) -> None:
         )
     if tags & EQUATION_TAGS:
         raise DocumentRejected("contains an equation: type it as plain text and upload again")
+    _check_runs(root, styles)
 
 
 def _import_extra(name: str) -> Any:
@@ -252,6 +337,38 @@ def _docling_convert(raw: bytes) -> tuple[str, str]:
     return result.status.value, serializer.serialize().text
 
 
+def has_raised_digit(text: str, measure: Callable[[int], tuple[float, float]]) -> bool:
+    """Say if a footnote mark would join a number: $5.00 with a raised 1 reads as $5.001.
+
+    `measure` gives the baseline and the size of the character at an index.
+    """
+    for match in re.finditer(r"[0-9](?=[.,]?([0-9]))", text):
+        baseline, size = measure(match.start())
+        next_baseline, _ = measure(match.start(1))
+        # a larger rise is another line, not a footnote mark
+        if 0.1 * size < next_baseline - baseline < size:
+            return True
+    return False
+
+
+def _page_has_raised_digit(textpage: Any, api: Any) -> bool:
+    def measure(index: int) -> tuple[float, float]:
+        matrix, x, y = api.FS_MATRIX(), ctypes.c_double(), ctypes.c_double()
+        api.FPDFText_GetMatrix(textpage, index, matrix)
+        api.FPDFText_GetCharOrigin(textpage, index, x, y)
+        # The matrix can scale, rotate, slant or flip the text, so measure across its line.
+        length = math.hypot(matrix.a, matrix.b) or 1
+        across_x, across_y = -matrix.b / length, matrix.a / length
+        size = api.FPDFText_GetFontSize(textpage, index)
+        size *= across_x * matrix.c + across_y * matrix.d
+        up = math.copysign(1, size)
+        return up * (x.value * across_x + y.value * across_y), abs(size)
+
+    count = textpage.count_chars()
+    text = "".join(chr(api.FPDFText_GetUnicode(textpage, i)) for i in range(count))
+    return has_raised_digit(text, measure)
+
+
 def page_kind(chars: int, objects: int, image_share: float) -> Literal["text", "blank", "scanned"]:
     """Decide one PDF page from its characters, its drawn objects and its share of image area."""
     if chars == 0:
@@ -278,8 +395,14 @@ def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
     pages: list[tuple[str, str]] = []
     try:
         with pdfium.PdfDocument(raw) as pdf:
-            for page in pdf:
-                text = page.get_textpage().get_text_bounded()
+            for number, page in enumerate(pdf, 1):
+                textpage = page.get_textpage()
+                text = textpage.get_text_bounded()
+                if _page_has_raised_digit(textpage, pdfium.raw):
+                    raise DocumentRejected(
+                        f"page {number} has a raised digit right after a number, such as a footnote"
+                        " mark: upload the Word version with a space before the mark"
+                    )
                 chars = len("".join(text.split()))
                 # a font without a character map gives control characters, not text
                 if CONTROL_RE.search(re.sub(r"[\r\x02]", "", text)):
