@@ -31,7 +31,7 @@ from tarot.schemas import (
 )
 from tarot.schemas.extraction import ExtractedClause
 from tarot.schemas.scoring import RuleResult
-from tarot.slice.rules import load_rules, score_clause
+from tarot.slice.rules import RuleError, load_rules, score_clause
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +116,10 @@ def _read_run(d: Deps, document_id: str, run_id: str) -> list[TraceRecord]:
         raise ToolError(f"{run_id!r} is not a valid run_id") from error
     except FileNotFoundError as error:
         raise ToolError(f"unknown run_id {run_id!r}") from error
+    except ValueError as error:
+        # without the error text, which can quote the document
+        log.error("the trace of run %s cannot be read", run_id)
+        raise ToolError(f"the trace of run {run_id!r} cannot be read") from error
     if any(record.document_id != document_id for record in records):
         raise ToolError(f"run {run_id!r} does not belong to document {document_id!r}")
     return records
@@ -123,9 +127,13 @@ def _read_run(d: Deps, document_id: str, run_id: str) -> list[TraceRecord]:
 
 def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
     records = _read_run(d, document_id, run_id)
+    if any(r.step == "extract" and r.text_sha256 is None for r in records):
+        raise ToolError(
+            f"run {run_id!r} does not record which document text it read: start a new run"
+        )
     parsed = d.store.get(document_id)
     text_sha256 = sha256_hex(parsed.text) if parsed else None
-    if text_sha256 is None or any(r.text_sha256 != text_sha256 for r in records):
+    if text_sha256 is None or any(r.text_sha256 not in (None, text_sha256) for r in records):
         raise ToolError(
             f"document {document_id!r} has changed since run {run_id!r} started: start a new run"
         )
@@ -276,8 +284,20 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         arguments = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        scored = score_clause(clause, _RULES)
-        result = ScoreResult(**arguments, status=clause.status, result=scored)
+        status, reason, scored = clause.status, None, None
+        if status is Status.ok:
+            try:
+                scored = score_clause(clause, _RULES)
+            except RuleError as error:
+                status, reason = Status.needs_review, str(error)
+        result = ScoreResult(
+            document_id=document_id,
+            run_id=run_id,
+            clause_id=clause_id,
+            status=status,
+            reason=reason,
+            result=scored,
+        )
         _trace(d, run, "score_clause", arguments, result)
         return result
 
