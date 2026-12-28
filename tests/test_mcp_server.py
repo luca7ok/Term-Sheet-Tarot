@@ -605,3 +605,62 @@ def test_simulate_payout_refuses_a_bad_deal_number(tmp_path, changed, message):
     assert message in refusal(filing.deps, "simulate_payout", **(PAYOUT_CALL | changed))
 
     assert trace_bytes(filing) == before
+
+
+def test_a_null_cap_is_reported_as_not_stated(tmp_path):
+    reply = TWO_X_REPLY | {"seniority": quoted("senior_to_prior_preferred", "then")}
+    filing = FilingWithFakeModel(tmp_path, {"two times": reply}, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    described = {p["id"]: p["description"] for p in result["patterns"]}
+    assert described["participating_uncapped"] == (
+        "Participating liquidation preference, no cap stated in the document"
+    )
+    assert result["not_checked"] == []
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("query_graph", None, "ok")
+    assert record.input == {"document_id": "d", "run_id": "r1"}
+    assert record.output == result
+
+
+SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "then")}
+
+
+@pytest.mark.parametrize(
+    ("replies", "patterns", "not_checked"),
+    [
+        ({"two times": SENIOR_TO_COMMON}, ["participating_uncapped", "high_multiple"], []),
+        ({"two times": SENIOR_TO_COMMON, "one times": SERIES_B_REPLY}, [], [LP1, LP1[:-1] + "2"]),
+        ({"two times": TWO_X_REPLY}, [], [LP1]),
+        ({"two times": ONE_X_REPLY}, [], [LP1]),
+        ({}, [], [LP1]),
+    ],
+)
+def test_clauses_that_were_not_checked_are_named(tmp_path, replies, patterns, not_checked):
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    assert [p["id"] for p in result["patterns"]] == patterns
+    assert result["not_checked"] == not_checked
+
+
+def test_only_ok_clauses_of_other_types_are_matched(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET | {"status": "needs_review"})
+
+    result = call(deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    assert result == {"patterns": [], "expansions": {}, "not_checked": ["c1"]}
+
+
+def test_a_clause_that_is_not_a_liquidation_preference_cannot_be_scored_yet(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+
+    text = refusal(deps, "score_clause", document_id="d", run_id="r1", clause_id="c1")
+
+    assert "'c1' in run 'r1' is not a valid liquidation preference" in text
