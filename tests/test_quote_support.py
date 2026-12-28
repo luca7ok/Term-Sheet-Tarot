@@ -338,3 +338,41 @@ def test_g1_values_are_accepted_where_stated_and_wrong_values_never() -> None:
 
     assert len(clauses) == 45
     assert accepted == {MULTIPLE: 8, PARTICIPATING: 14, SENIORITY: 26}
+
+
+ON_CHANGE = "two times in a Change of Control"
+ONE_TIMES = f"one times {PRICE}"
+TWO_SERIES = "Original Issue Price means $1.00 for Series A and $2.00 for Series B"
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "text", "value"),
+    [
+        (ISSUE_PRICE, f"{PRICE} of $1.", f"{PRICE} of $1.50 per share", 1.0),
+        (ISSUE_PRICE, TWO_SERIES, None, 1.0),
+        (ISSUE_PRICE, "Original Issue Price means $1.00", TWO_SERIES, 1.0),
+        (MULTIPLE, "1x", "1x, or 2x on a Change of Control", 1.0),
+        (MULTIPLE, "two times", "one or two times, as the case may be", 2.0),
+        (MULTIPLE, "2x", "between 1x and 2x", 2.0),
+        (MULTIPLE, ONE_TIMES, f"{ONE_TIMES} (or {ON_CHANGE})", 1.0),
+        (MULTIPLE, ONE_TIMES, f"{ONE_TIMES}, or {ON_CHANGE}", 1.0),
+        (MULTIPLE, "two times", f"{ONE_TIMES}, or {ON_CHANGE}", 2.0),
+        (MULTIPLE, f"100% of {PRICE}", f"100% of {PRICE} (or 110% in a Change of Control)", 1.0),
+        (MULTIPLE, f"not exceed the greater of $5.00 and three times {PRICE}", None, 3.0),
+        (MULTIPLE, f"not to exceed, with the preference, three times {PRICE}", None, 3.0),
+        (MULTIPLE, "participating with a 3x total cap", None, 3.0),
+        (MULTIPLE, f"The Conversion Price shall be equal to {PRICE}", None, 1.0),
+        (MULTIPLE, f"fifty percent of {PRICE}", f"one hundred fifty percent of {PRICE}", 0.5),
+        (CAP, "up to 100% of the assets of the Corporation", None, 1.0),
+        (CAP, "dividends at a maximum of 8% per annum", None, 0.08),
+    ],
+)
+def test_a_number_that_is_cut_optional_or_about_something_else_needs_review(
+    name: str, quote: str, text: str | None, value: float
+) -> None:
+    assert not supports(name, value, quote, text)
+
+
+@pytest.mark.parametrize("rest", [", up to three times such price", " and Series B gets two times"])
+def test_a_later_cap_or_another_series_does_not_hide_a_clear_multiple(rest: str) -> None:
+    assert supports(MULTIPLE, 1.0, ONE_TIMES, f"Series A receives {ONE_TIMES}{rest}")

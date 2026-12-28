@@ -123,11 +123,11 @@ _LINK = (
     r"\W*$"
 )
 _BOUND = r"(?:more than|exceed\w*|in excess of|greater than)"
-_LIMIT_BEFORE = re.compile(
+_LIMIT = (
     rf"(?:\b(?:up to|at most|maximum|cap(?:ped)?|limit(?:ed)?)\b|{_NOT}[^.;]{{0,60}}?\b{_BOUND})"
-    rf"{_LINK}",
-    re.IGNORECASE,
 )
+_LIMIT_BEFORE = re.compile(rf"{_LIMIT}{_LINK}", re.IGNORECASE)
+_LIMIT_EARLIER = re.compile(rf"{_LIMIT}[^;]*$", re.IGNORECASE)
 _LIMIT_AFTER = re.compile(
     r"\s(?:participation )?(?:cap|limit)\b"
     r"|[^.;(\d]{0,80}\((?:the )?\W?(?:\w+ ){0,3}?(?:maximum|cap)\b",
@@ -139,7 +139,8 @@ _UNCLEAR_BEFORE = re.compile(
     re.IGNORECASE,
 )
 _UNCLEAR_AFTER = re.compile(
-    r"\s(?:per|in|during|each|the (?:aggregate )?(?:amount|dividends?|number)(?! equal))\b",
+    r"(?:\s\w+){1,2} (?:cap|limit)\b"
+    r"|\s(?:per|in|during|each|the (?:aggregate )?(?:amount|dividends?|number)(?! equal))\b",
     re.IGNORECASE,
 )
 _UNIT = re.compile(r"\s?(?:times|x|fold)\b", re.IGNORECASE)
@@ -167,7 +168,13 @@ _MULTIPLIED = re.compile(
     rf"|\b(?:multiplied by|product of)\b[^.;]{{0,80}}{_PRICE}",
     re.IGNORECASE,
 )
-_ALTERNATIVES = re.compile(r"(?:%|\bx|\btimes)\)?,? or\b[^;]*(?:%|\btimes\b|\dx\b)", re.IGNORECASE)
+_ALTERNATIVES = re.compile(
+    r"(?:%|\dx\b|\btimes\b)[^;]{0,80}?\bor\b[^;]{0,120}?(?:%|\dx\b|\btimes\b)", re.IGNORECASE
+)
+_JOINED_NUMBERS = re.compile(r"\s?(?:(?:times|x|fold)\b)?,?\s*(?:\b(?:or|to|and)\b|-)?\s*\$?", re.I)
+_OTHER_PRICE = re.compile(
+    r"\b(?:conversion|redemption|repurchase|exercise) price\b[^.;]{0,80}?\bequal to\b", re.I
+)
 _FRACTION = re.compile(r"half|third|quarter|/", re.IGNORECASE)
 
 
@@ -199,10 +206,10 @@ def _attribute_of(before: str, written: str, after: str) -> str | None:
         named = _PRICE_BEFORE.search(before) or _PRICE_AFTER.match(after)
         return "original_issue_price" if named else "money"
     after = after[unit.end() :] if unit else after
-    if _LIMIT_BEFORE.search(before) or _LIMIT_AFTER.match(after):
-        return "participation_cap_multiple"
     if percent and not _PERCENT_OF_PRICE.match(after):
         return None
+    if _LIMIT_BEFORE.search(before) or _LIMIT_AFTER.match(after):
+        return "participation_cap_multiple"
     if _UNCLEAR_BEFORE.search(before) or _UNCLEAR_AFTER.match(after):
         return None
     return "multiple"
@@ -211,13 +218,24 @@ def _attribute_of(before: str, written: str, after: str) -> str | None:
 def _numbers_by_attribute(
     text: str, start: int, stop: int
 ) -> dict[str | None, set[Fraction | None]]:
-    found: dict[str | None, set[Fraction | None]] = defaultdict(set)
-    previous = 0
-    for first, last, value in _number_groups(text):
-        if first < stop and last > start:
-            attribute = _attribute_of(text[previous:first], text[first:last], text[last:])
-            found[attribute].add(value)
+    groups = list(_number_groups(text))
+    attributes: list[str | None] = []
+    previous = after_cap = 0
+    for i, (first, last, _) in enumerate(groups):
+        attribute = _attribute_of(text[previous:first], text[first:last], text[last:])
+        if attribute == "participation_cap_multiple":
+            after_cap = last
+        elif attribute == "multiple" and _LIMIT_EARLIER.search(text[after_cap:first]):
+            attribute = None
+        attributes.append(attribute)
+        two_prices = attribute == "money" and attributes[i - 1 : i] == ["original_issue_price"]
+        if i and (two_prices or _JOINED_NUMBERS.fullmatch(text[previous:first])):
+            attributes[i - 1 : i + 1] = [None, None]
         previous = last
+    found: dict[str | None, set[Fraction | None]] = defaultdict(set)
+    for (first, last, value), attribute in zip(groups, attributes, strict=True):
+        if first < stop and last > start:
+            found[attribute].add(value)
     return found
 
 
@@ -312,10 +330,13 @@ def _unsupported(
         alone, sentence = _blank(_SERIES, alone), _blank(_SERIES, sentence)
         in_quote = _numbers_by_attribute(alone, 0, len(alone))
         in_sentence = _numbers_by_attribute(sentence, start, stop)
+        if name != "original_issue_price" and _ALTERNATIVES.search(sentence):
+            return "the sentence gives an alternative number"
         if name == "multiple":
-            if _MULTIPLIED.search(sentence) or _ALTERNATIVES.search(sentence):
+            if _MULTIPLIED.search(sentence):
                 return "the sentence gives the price another multiplier"
-            if name not in in_quote and _UNMULTIPLIED_PRICE.search(alone):
+            names_other_price = _OTHER_PRICE.search(sentence)
+            if name not in in_quote and not names_other_price and _UNMULTIPLIED_PRICE.search(alone):
                 in_quote[name] = {Fraction(1)}
                 everywhere = _numbers_by_attribute(sentence, 0, len(sentence))
                 in_sentence[name] = everywhere[name] | everywhere["fraction"] | {Fraction(1)}
@@ -332,7 +353,7 @@ def _unsupported(
 
 def _rest_of_sentence(text: str, start: int, stop: int) -> tuple[str, str]:
     before, after = text[:start], text[stop:]
-    ends_sentence = text[start:stop].rstrip().endswith(".")
+    ends_sentence = re.search(r"\.\s*$", text[start:stop]) and not re.match(r"\S", after)
     return re.split(r"\.\s", before)[-1], "" if ends_sentence else re.split(r"\.\s", after)[0]
 
 
