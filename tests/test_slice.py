@@ -16,7 +16,7 @@ from tarot.ingest.parse import Store, parse_and_store
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
-from tarot.schemas import ChunkingVariant, DocumentSource
+from tarot.schemas import ChunkingVariant, DocumentSource, Status
 from tarot.schemas.reading import Claim, Orientation, Paragraph, RuleSource, Suit
 from tarot.slice.__main__ import main
 from tarot.slice.run import ClauseReading, Deal, run_slice
@@ -396,20 +396,56 @@ def test_the_cli_rejects_bad_arguments_before_doing_any_work(tmp_path, monkeypat
     assert not filing.runs.exists()
 
 
-@pytest.mark.parametrize(("series", "is_unnamed"), [("Series B", False), (None, True)])
-def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(tmp_path, series, is_unnamed):
-    other = TWO_X.replace("Series A", "Series B")
-    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY | {"series": series}}
-    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, other)
+SAME_TERMS_UNNAMED = (
+    "Section 4.2 Liquidation Preference. Holders receive 1.0 times and shall not participate "
+    "further."
+)
+SAME_TERMS_UNNAMED_REPLY = {
+    "multiple": quoted(1, "1.0 times"),
+    "participating": quoted(False, "shall not participate further"),
+}
+
+
+@pytest.mark.parametrize(
+    ("other", "other_reply", "scores", "is_unnamed"),
+    [
+        (
+            TWO_X.replace("Series A", "Series B"),
+            {"two times": TWO_X_REPLY | {"series": "Series B"}},
+            [20, 70],
+            False,
+        ),
+        (SAME_TERMS_UNNAMED, {"1.0 times": SAME_TERMS_UNNAMED_REPLY}, [20, 20], True),
+    ],
+)
+def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(
+    tmp_path, other, other_reply, scores, is_unnamed
+):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY} | other_reply, ONE_X, other)
 
     readings = filing.run()
 
-    assert [r.sheet.rule_result.score for r in readings] == [20, 70]
+    assert [r.sheet.rule_result.score for r in readings] == scores
     for reading in readings:
         assert reading.sheet.payout is None
         assert any("the deal numbers do not say which" in note for note in reading.notes)
         assert any("without naming a series" in note for note in reading.notes) == is_unnamed
     assert "payout" not in filing.steps()
+
+
+def test_an_unnamed_clause_that_contradicts_a_named_one_stops_both_scores(tmp_path):
+    other = "Section 4.2 Liquidation Preference. Holders receive two times their price."
+    replies = {"one times": ONE_X_REPLY, "two times": {"multiple": quoted(2, "two times")}}
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, other)
+
+    readings = filing.run()
+
+    assert [(r.clause.series, r.status) for r in readings] == [
+        ("Series A", Status.needs_review),
+        (None, Status.needs_review),
+    ]
+    assert [r.sheet for r in readings] == [None, None]
+    assert filing.steps() == ["extract", "extract"]
 
 
 def test_reusing_a_run_id_adds_to_its_trace(tmp_path):
