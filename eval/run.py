@@ -49,8 +49,7 @@ def load_config(path: Path) -> E1Config:
     return E1Config.model_validate(yaml.safe_load(path.read_bytes()))
 
 
-def check_index(qdrant: QdrantClient, rows: list[dict], variant: ChunkingVariant) -> None:
-    """Fail unless each filing's indexed chunks are exactly what the current code would index."""
+def require_current_index(qdrant: QdrantClient, rows: list[dict], variant: ChunkingVariant) -> None:
     name, wanted = f"chunks_{variant}", {r["document_id"] for r in rows}
     if not qdrant.collection_exists(name):
         raise SystemExit(f"no {name} collection in the index; build it with index_g1")
@@ -59,7 +58,6 @@ def check_index(qdrant: QdrantClient, rows: list[dict], variant: ChunkingVariant
         if (document_id := doc.document.document_id) in wanted:
             for c in chunk(doc, variant, count):
                 body = f"{c.header}\n\n{c.text}" if c.header else c.text
-                # same formula as index_chunks; if that changes, this check fails loudly
                 key = json.dumps([EMBEDDING_MODEL.name, EMBEDDING_MODEL.version, body])
                 expected[document_id].add((str(c.chunk_id), sha256_hex(key)))
     points, offset = qdrant.scroll(name, limit=256, with_payload=True)
@@ -75,11 +73,10 @@ def check_index(qdrant: QdrantClient, rows: list[dict], variant: ChunkingVariant
 
 
 def run_e1(rows: list[dict], config: Path) -> dict[str, dict[str, float]]:
-    """Return metric name -> case id -> score."""
     c = load_config(config)
     qdrant = QdrantClient(path=c.qdrant_path)
     try:
-        check_index(qdrant, rows, c.variant)
+        require_current_index(qdrant, rows, c.variant)
         _, per_question = score_questions(qdrant, qwen_embedder(), rows, c.variant, c.k)
     finally:
         qdrant.close()

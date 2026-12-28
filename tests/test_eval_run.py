@@ -94,7 +94,6 @@ def embed(texts):
 
 
 def build_index(tmp_path: Path) -> list[dict]:
-    """Index one filing as C0 (one chunk) and C2 (one per section); return two questions."""
     (tmp_path / "d.txt").write_text(TEXT)
     parsed = parse_file(tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
     qdrant = QdrantClient(path=str(tmp_path / "qdrant"))
