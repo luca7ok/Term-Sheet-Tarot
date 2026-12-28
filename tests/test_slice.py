@@ -574,3 +574,27 @@ def test_the_cli_prints_the_row_and_card_but_no_paragraph_the_policy_refuses(
         "Payout skipped: exit value, invested amount and ownership are all needed",
         "Paragraph withheld: the template failed the policy check",
     ]
+
+
+@pytest.mark.parametrize(
+    ("seniority", "is_simulated"),
+    [
+        ("senior_to_common", True),
+        ("senior_to_prior_preferred", False),
+        ("pari_passu_with_preferred", False),
+        ("junior_to_prior_preferred", False),
+    ],
+)
+def test_no_payout_is_simulated_when_other_preferred_stock_shares_the_exit(
+    tmp_path, seniority, is_simulated
+):
+    reply = ONE_X_REPLY | {"seniority": quoted(seniority, "ranked as agreed")}
+    section = ONE_X + " It is ranked as agreed."
+    filing = FilingWithFakeModel(tmp_path, {"one times": reply}, section)
+
+    (reading,) = filing.run()
+
+    assert (reading.sheet.payout is not None) == is_simulated
+    assert ("payout" in filing.steps()) == is_simulated
+    assert any("other preferred stock" in note for note in reading.notes) != is_simulated
+    assert reading.paragraph is not None

@@ -13,7 +13,7 @@ from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import Span, Status, TarotModel, TraceRecord
-from tarot.schemas.extraction import ExtractedClause
+from tarot.schemas.extraction import ExtractedClause, StatedSeniority
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.explain import build_fact_sheet, render_template
@@ -26,6 +26,9 @@ _RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preferenc
 _NO_DEAL = "Payout skipped: exit value, invested amount and ownership are all needed"
 _AMBIGUOUS_DEAL = (
     "Payout skipped: the filing has several clauses, the deal numbers do not say which"
+)
+_OTHER_PREFERRED = (
+    "Payout skipped: other preferred stock shares the exit, and its terms are not simulated"
 )
 _UNNAMED_TERMS = "Check by hand: the filing also states terms without naming a series"
 _POLICY_DOWN = "policy check unavailable"
@@ -179,6 +182,8 @@ def run_slice(
             notes += (_NO_DEAL,)
         elif len(clauses) > 1:
             notes += (_AMBIGUOUS_DEAL,)
+        elif clause.attributes.seniority not in (None, StatedSeniority.senior_to_common):
+            notes += (_OTHER_PREFERRED,)
         else:
             deal_input = {name: str(value) for name, value in deal._asdict().items()}
             payout_input = {"clause": stated, **deal_input}
