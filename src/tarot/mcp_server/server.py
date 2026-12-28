@@ -122,13 +122,17 @@ class _Run:
     text_sha256: str
 
 
-def _read_run(d: Deps, document_id: str, run_id: str) -> list[TraceRecord]:
+def _read_run(
+    d: Deps, document_id: str, run_id: str, *, may_start: bool = False
+) -> list[TraceRecord]:
     # the messages of these errors hold server paths, so the client gets new ones
     try:
         records = traces.read(run_id, d.runs)
     except ValidationError as error:
         raise ToolError(f"{run_id!r} is not a valid run_id") from error
     except FileNotFoundError as error:
+        if may_start:
+            return []
         raise ToolError(f"unknown run_id {run_id!r}") from error
     except ValueError as error:
         # without the error text, which can quote the document
@@ -256,13 +260,22 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     mcp = MCPServer("term-sheet-tarot")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
-    async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
+    async def ingest_document(
+        path: str, document_id: str | None = None, run_id: str | None = None
+    ) -> IngestResult:
         """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
         IDs of other documents, and any ID starting with "edgar-", are refused.
         If the screen flags the file as a prompt injection, the server moves it to quarantine and
         stores nothing. The status is then "quarantined", and policy holds the score.
-        If already_stored is also true, the older copy is still stored and searchable."""
+        If already_stored is also true, the older copy is still stored and searchable.
+        With a run_id the call is traced, and an unknown run_id starts a new run. A run reads one
+        text: to replace the document, start a new run."""
         d = deps()
+        arguments: dict[str, JsonValue] = {
+            "path": path,
+            "document_id": document_id,
+            "run_id": run_id,
+        }
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
         if not p.is_relative_to(d.upload_dir.resolve()):
@@ -284,6 +297,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if row is not None and row[0] != DocumentSource.UPLOAD:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
+        records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
         try:
             parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
         except DocumentRejected as error:
@@ -308,7 +322,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 raise ToolError(f"{p.name} changed while it was being screened: upload it again")
             quarantine.mkdir(exist_ok=True)
             p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
-            return IngestResult(
+            quarantined = IngestResult(
                 document_id=document_id,
                 chunks=0,
                 embedded=0,
@@ -317,13 +331,30 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 policy=screened,
                 already_stored=already_stored,
             )
+            if run_id is not None:
+                _trace(
+                    d,
+                    "ingest_document",
+                    arguments,
+                    quarantined,
+                    run_id=run_id,
+                    document_id=document_id,
+                    text_sha256=None,
+                    status=Status.needs_review,
+                )
+            return quarantined
+        text_sha256 = sha256_hex(parsed.text)
+        if any(r.text_sha256 not in (None, text_sha256) for r in records):
+            raise ToolError(
+                f"run {run_id!r} read a different text of document {document_id!r}: start a new run"
+            )
         if not cached:
             d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
             d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
         )
-        return IngestResult(
+        result = IngestResult(
             document_id=document_id,
             chunks=len(chunks),
             embedded=embedded,
@@ -332,15 +363,40 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             policy=screened,
             already_stored=already_stored,
         )
+        if run_id is not None:
+            _trace(
+                d,
+                "ingest_document",
+                arguments,
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=text_sha256,
+            )
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
-    async def search_document(document_id: str, query: str, k: int = 5) -> SearchResult:
-        """Dense search within one document."""
+    async def search_document(
+        document_id: str, query: str, k: int = 5, run_id: str | None = None
+    ) -> SearchResult:
+        """Dense search within one document. With the run_id of an existing run, it is traced."""
         d = deps()
-        return SearchResult(
+        run = _open_run(d, document_id, run_id) if run_id is not None else None
+        result = SearchResult(
             document_id=document_id,
             hits=search(d.qdrant, d.embed, d.variant, document_id, query, k),
         )
+        if run is not None and run_id is not None:
+            _trace(
+                d,
+                "search_document",
+                {"document_id": document_id, "query": query, "k": k, "run_id": run_id},
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=run.text_sha256,
+            )
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
     async def query_graph(document_id: str, run_id: str) -> GraphResult:
