@@ -265,9 +265,17 @@ CAPPED = {"participation_cap_multiple": quoted(3, "up to three times")}
         ([ONE_X, TWO_X], [NO_SHARE], Status.conflict_detected, Status.ok),
         ([BEFORE_COMMON, EQUAL_RANK], [BEFORE_COMMON], Status.ok, Status.ok),
         ([EQUAL_RANK, ABOVE_PRIOR], [EQUAL_RANK], Status.conflict_detected, Status.needs_review),
-        # the merge drops a cap and "no participation" that contradict each other
         ([CAPPED, NO_SHARE], [SHARE], Status.needs_review, Status.needs_review),
         ([SHARE], [CAPPED, NO_SHARE], Status.needs_review, Status.needs_review),
+    ],
+    ids=[
+        "unnamed in conflict",
+        "named in conflict",
+        "conflict on another attribute",
+        "compatible seniority",
+        "seniority in conflict",
+        "named cap contradicts its non-participation",
+        "unnamed cap contradicts its non-participation",
     ],
 )
 def test_every_stated_value_is_compared_even_when_the_merge_left_it_out(

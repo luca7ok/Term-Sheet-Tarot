@@ -441,7 +441,6 @@ def test_an_unnamed_clause_that_contradicts_a_named_one_stops_both_scores(tmp_pa
         ("Series A", Status.needs_review),
         (None, Status.needs_review),
     ]
-    # the sheet holds the score and the card
     assert [r.sheet for r in readings] == [None, None]
     assert filing.steps() == ["extract", "extract"]
 

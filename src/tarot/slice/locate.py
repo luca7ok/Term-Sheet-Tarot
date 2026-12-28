@@ -24,8 +24,8 @@ _FALLBACK_QUERY = "What liquidation preference do the holders of preferred stock
 _FALLBACK_HITS = 5
 _SECTION_NUMBER = re.compile(r"(?:section )?(\d+(?:\.\d+)*)", re.IGNORECASE)
 _STOCK_SUFFIX = re.compile(r"( (preferred|stock|shares))+$")
-_EQUAL_RANK = StatedSeniority.pari_passu_with_preferred
-_COMPATIBLE_SENIORITY = {StatedSeniority.senior_to_common, _EQUAL_RANK}
+_MOST_SPECIFIC_SENIORITY = StatedSeniority.pari_passu_with_preferred
+_COMPATIBLE_SENIORITY = {StatedSeniority.senior_to_common, _MOST_SPECIFIC_SENIORITY}
 
 
 def _names_the_clause(title: str) -> bool:
@@ -47,7 +47,7 @@ def _series_key(series: str | None) -> str | None:
     return _STOCK_SUFFIX.sub("", " ".join(series.casefold().split()))
 
 
-def _differ(values: set[Any]) -> bool:
+def _incompatible(values: set[Any]) -> bool:
     return len(values) > 1 and values != _COMPATIBLE_SENIORITY
 
 
@@ -61,13 +61,12 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
     evidence: dict[str, Evidence] = {}
     conflicts: list[AttributeConflict] = []
     for name, found in stated.items():
-        if _differ({value for value, _ in found}):
+        if _incompatible({value for value, _ in found}):
             pairs = tuple((value, item.span) for value, item in found)
             conflicts.append(AttributeConflict(attribute=name, pairs=pairs))
         else:
-            # equal rank is the value that says how the preferred series rank
             values[name], evidence[name] = next(
-                (pair for pair in found if pair[0] == _EQUAL_RANK), found[0]
+                (pair for pair in found if pair[0] == _MOST_SPECIFIC_SENIORITY), found[0]
             )
 
     cap, participating = "participation_cap_multiple", "participating"
@@ -99,25 +98,27 @@ def _contradict(one: list[ExtractedClause], other: list[ExtractedClause]) -> boo
         return {getattr(clause.attributes, name) for clause in clauses} - {None}
 
     return any(
-        (ours := stated(one, name)) and (theirs := stated(other, name)) and _differ(ours | theirs)
+        (ours := stated(one, name))
+        and (theirs := stated(other, name))
+        and _incompatible(ours | theirs)
         for name in LiquidationPreferenceAttributes.model_fields
     )
 
 
-def _merge_groups(
+def _series_contradicting_unnamed(groups: dict[str | None, list[ExtractedClause]]) -> set[str]:
+    unnamed = groups.get(None, [])
+    return {key for key, group in groups.items() if key and _contradict(unnamed, group)}
+
+
+def _merge_and_flag_contradictions(
     groups: dict[str | None, list[ExtractedClause]], base_id: str
 ) -> tuple[ExtractedClause, ...]:
-    # compared before the merge, which leaves out the values that contradict each other
-    unnamed = groups.get(None, [])
-    differing: set[str | None] = {
-        key for key, group in groups.items() if key and _contradict(unnamed, group)
-    }
-    if differing:
-        differing.add(None)
+    contradicting = _series_contradicting_unnamed(groups)
+    to_review = contradicting | {None} if contradicting else set()
 
     def merged(number: int, key: str | None) -> ExtractedClause:
         clause = _merge(groups[key], f"{base_id}/{number}")
-        if key in differing and clause.status is Status.ok:
+        if key in to_review and clause.status is Status.ok:
             return clause.model_copy(update={"status": Status.needs_review})
         return clause
 
@@ -177,4 +178,4 @@ def extract_document(
     groups: dict[str | None, list[ExtractedClause]] = {}
     for clause in stated:
         groups.setdefault(_series_key(clause.series), []).append(clause)
-    return _merge_groups(groups, base_id)
+    return _merge_and_flag_contradictions(groups, base_id)
