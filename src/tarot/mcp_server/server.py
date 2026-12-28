@@ -12,6 +12,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, ValidationError
 from qdrant_client import QdrantClient
 
+from tarot import traces
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
@@ -34,6 +35,7 @@ class Deps:
     variant: ChunkingVariant
     upload_dir: Path
     check_policy: Callable[[str, Policy], PolicyResult]
+    runs: Path
 
 
 def default_deps() -> Deps:
@@ -45,6 +47,7 @@ def default_deps() -> Deps:
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
         check_policy,
+        traces.RUNS,
     )
 
 

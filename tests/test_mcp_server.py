@@ -43,6 +43,7 @@ def make_deps(tmp_path):
         ChunkingVariant.C2,
         tmp_path,
         fake_policy,
+        tmp_path / "runs",
     )
 
 
