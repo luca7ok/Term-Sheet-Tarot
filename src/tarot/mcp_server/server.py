@@ -1,7 +1,9 @@
+import json
 import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from typing import Literal
@@ -19,11 +21,23 @@ from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
 from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
-from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_hex
+from tarot.schemas import (
+    ChunkingVariant,
+    DocumentSource,
+    Status,
+    TarotModel,
+    TraceRecord,
+    sha256_hex,
+)
+from tarot.schemas.extraction import ExtractedClause
+from tarot.schemas.scoring import RuleResult
+from tarot.slice.rules import load_rules, score_clause
 
 log = logging.getLogger(__name__)
 
 SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
+# shortcut: same path as slice/run.py, which imports this module; share it when rules/ is packaged
+_RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
 
 
 @dataclass
@@ -77,6 +91,41 @@ class PatternHit(TarotModel):
 class GraphResult(TarotModel):
     patterns: list[PatternHit]
     expansions: dict[ClauseType, list[ClauseType]]
+
+
+class ScoreResult(TarotModel):
+    document_id: str
+    run_id: str
+    clause_id: str
+    status: Status
+    reason: str | None = Field(default=None, description="Why an extracted clause has no result")
+    result: RuleResult | None = None
+
+
+def _newest_extracts(records: list[TraceRecord]) -> dict[str, TraceRecord]:
+    # shortcut: a re-used run_id keeps clauses that only its older extraction found,
+    # group the records by extraction when runs are re-extracted on purpose
+    return {r.clause_id: r for r in records if r.step == "extract" and r.clause_id is not None}
+
+
+def _stored_clause(record: TraceRecord) -> ExtractedClause:
+    return ExtractedClause.model_validate_json(json.dumps(record.output))
+
+
+def _trace(d: Deps, step: str, arguments: dict[str, str], result: ScoreResult) -> None:
+    traces.append(
+        TraceRecord(
+            run_id=result.run_id,
+            document_id=result.document_id,
+            clause_id=result.clause_id,
+            step=step,
+            status=result.status,
+            input=dict(arguments),
+            output=result.model_dump(mode="json"),
+            created_at=datetime.now(UTC),
+        ),
+        d.runs,
+    )
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
@@ -185,5 +234,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             ],
             expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in parsed})},
         )
+
+    @mcp.tool(name="score_clause", annotations=ToolAnnotations(read_only_hint=True))
+    async def score_clause_tool(document_id: str, run_id: str, clause_id: str) -> ScoreResult:
+        """Score the risk of a clause that the run has already extracted."""
+        d = deps()
+        arguments = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
+        clause = _stored_clause(_newest_extracts(traces.read(run_id, d.runs))[clause_id])
+        scored = score_clause(clause, _RULES)
+        result = ScoreResult(**arguments, status=clause.status, result=scored)
+        _trace(d, "score_clause", arguments, result)
+        return result
 
     return mcp

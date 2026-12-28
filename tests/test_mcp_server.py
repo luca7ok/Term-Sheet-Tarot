@@ -6,7 +6,9 @@ import anyio
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
+from test_slice import TWO_X, TWO_X_REPLY, FilingWithFakeModel
 
+from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
@@ -57,12 +59,20 @@ def session(tmp_path, body, deps=None):
     return anyio.run(run)
 
 
+def call(deps, tool, **arguments):
+    async def body(client):
+        return await client.call_tool(tool, arguments)
+
+    return session(None, body, deps)
+
+
 def test_tools_listed(tmp_path):
     async def body(client):
         assert {t.name for t in (await client.list_tools()).tools} == {
             "ingest_document",
             "search_document",
             "query_graph",
+            "score_clause",
         }
 
     session(tmp_path, body)
@@ -335,3 +345,30 @@ def test_quarantined_file_cannot_be_ingested_again(tmp_path):
 def test_uploads_are_git_ignored(path):
     root = Path(__file__).parents[1]
     assert subprocess.run(["git", "check-ignore", "-q", path], cwd=root).returncode == 0
+
+
+LP1 = "d/liquidation_preference/1"
+
+
+def test_score_clause_scores_the_clause_that_the_run_extracted(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing.run()
+    arguments = {"document_id": "d", "run_id": "r1", "clause_id": LP1}
+
+    result = call(filing.deps, "score_clause", **arguments).structured_content
+
+    assert result == arguments | {
+        "status": "ok",
+        "reason": None,
+        "result": {
+            "score": 70,
+            "fired": [["LP-BASE", 20], ["LP-MULT", 30], ["LP-PART", 20]],
+            "base_rule_ids": ["LP-BASE"],
+            "deviations": ["multiple", "participating"],
+            "worse_than_benchmark": True,
+            "rules_version": "0.1",
+        },
+    }
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("score_clause", LP1, "ok")
+    assert (record.input, record.output) == (arguments, result)
