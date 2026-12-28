@@ -147,7 +147,7 @@ def write_run(deps, tmp_path, *outputs):
             clause_id=f"c{number}",
             step="extract",
             status=output.get("status", "ok"),
-            input={},
+            input={"clauses": len(outputs)},
             output=output,
             created_at=datetime.now(UTC),
             text_sha256=sha256_hex(parsed.text),
@@ -390,6 +390,7 @@ def test_uploads_are_git_ignored(path):
 
 
 LP1 = "d/liquidation_preference/1"
+LP2 = "d/liquidation_preference/2"
 
 
 def test_score_clause_scores_the_clause_that_the_run_extracted(tmp_path):
@@ -632,7 +633,7 @@ SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "then"
     ("replies", "patterns", "not_checked"),
     [
         ({"two times": SENIOR_TO_COMMON}, ["participating_uncapped", "high_multiple"], []),
-        ({"two times": SENIOR_TO_COMMON, "one times": SERIES_B_REPLY}, [], [LP1, LP1[:-1] + "2"]),
+        ({"two times": SENIOR_TO_COMMON, "one times": SERIES_B_REPLY}, [], [LP1, LP2]),
         ({"two times": TWO_X_REPLY}, [], [LP1]),
         ({"two times": ONE_X_REPLY}, [], [LP1]),
         ({}, [], [LP1]),
@@ -760,3 +761,70 @@ def test_replaying_a_traced_call_gives_the_same_output(tmp_path, tool, arguments
     replayed = call(filing.deps, first.step, **first.input).structured_content
 
     assert (first.step, replayed) == (tool, first.output)
+
+
+TWO_SERIES = {"one times": SERIES_B_REPLY, "two times": SENIOR_TO_COMMON}
+CLAUSE_TOOLS = [
+    ("score_clause", {"clause_id": LP1}),
+    ("simulate_payout", {"clause_id": LP1} | DEAL),
+    ("query_graph", {}),
+]
+
+
+def run_killed_after_the_first_clause(filing):
+    def killed(sheet, failures):
+        raise RuntimeError("killed")
+
+    with pytest.raises(RuntimeError, match="^killed$"):
+        filing.run(compose=killed)
+
+
+@pytest.mark.parametrize("finished_before", [False, True])
+@pytest.mark.parametrize(("tool", "arguments"), CLAUSE_TOOLS)
+def test_an_unfinished_extraction_is_refused_until_it_is_repeated(
+    tmp_path, tool, arguments, finished_before
+):
+    filing = FilingWithFakeModel(tmp_path, TWO_SERIES, SERIES_B, TWO_X)
+    if finished_before:
+        filing.run()
+    run_killed_after_the_first_clause(filing)
+    handles = {"document_id": "d", "run_id": "r1"}
+
+    text = refusal(filing.deps, tool, **handles, **arguments)
+
+    assert "run 'r1' has no complete extraction: extract the clauses again" in text
+    filing.run()
+    assert not call(filing.deps, tool, **handles, **arguments).is_error
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CLAUSE_TOOLS)
+def test_a_run_without_a_clause_count_is_refused(tmp_path, tool, arguments):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: line.replace(',"clauses":1', ""))
+
+    text = refusal(filing.deps, tool, document_id="d", run_id="r1", **arguments)
+
+    assert "run 'r1' has no complete extraction" in text
+
+
+def test_a_run_that_only_ingested_a_document_has_no_patterns_to_report(tmp_path):
+    deps = make_deps(tmp_path)
+    call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+
+    text = refusal(deps, "query_graph", document_id="d", run_id="r1")
+
+    assert "run 'r1' has no complete extraction" in text
+
+
+def test_a_clause_that_the_newest_extraction_did_not_find_is_gone(tmp_path):
+    replies = dict(TWO_SERIES)
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+    del replies["one times"]
+    filing.run()
+
+    old = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP2)
+    payout = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert f"unknown clause_id '{LP2}' in run 'r1'" in old
+    assert payout["status"] == "ok"
