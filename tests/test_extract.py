@@ -251,7 +251,7 @@ def test_url_and_model_come_from_the_environment(monkeypatch: pytest.MonkeyPatch
     ("first", "second"),
     [
         (
-            {"multiple": BAD, "participation_cap_multiple": quoted(3, "one times")},
+            {"multiple": BAD, "participation_cap_multiple": quoted(3, "up to three times")},
             {"multiple": GOOD},
         ),
         ({"series": "Series B", "multiple": GOOD}, {"multiple": GOOD}),
@@ -259,7 +259,8 @@ def test_url_and_model_come_from_the_environment(monkeypatch: pytest.MonkeyPatch
     ],
 )
 def test_claim_lost_between_attempts_is_needs_review(first: object, second: object) -> None:
-    clause, _ = run(first, second)
+    text = f"{CLAUSE} It receives up to three times that price."
+    clause, _ = run(first, second, document=text, span=whole(text))
 
     assert clause.status is Status.needs_review
 

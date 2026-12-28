@@ -342,7 +342,7 @@ def test_the_cli_shows_no_score_or_card_for_a_clause_that_is_not_ok(
 
 
 def test_document_text_cannot_send_control_codes_to_the_terminal(tmp_path, monkeypatch, capsys):
-    hostile = "two times\x1b[2J"
+    hostile = "two times\x1b[J"
     replies = {
         "one times": ONE_X_REPLY,
         "two": TWO_X_REPLY | {"multiple": quoted(2, hostile)},
