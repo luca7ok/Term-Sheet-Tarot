@@ -1,7 +1,10 @@
+import json
 import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
 from typing import Literal
@@ -9,20 +12,36 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, ValidationError
+from pydantic import Field, JsonValue, ValidationError
 from qdrant_client import QdrantClient
 
+from tarot import traces
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
-from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
+from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
-from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_hex
+from tarot.schemas import (
+    ChunkingVariant,
+    DocumentSource,
+    Status,
+    TarotModel,
+    TraceRecord,
+    sha256_hex,
+)
+from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
+from tarot.schemas.scoring import PayoutResult, RuleResult
+from tarot.simulation.payout import simulate_payout
+from tarot.slice.rules import RuleError, load_rules, score_clause
 
 log = logging.getLogger(__name__)
 
 SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
+# shortcut: slice/run.py loads the same file, load it once in slice/rules.py when W2-01 adds more
+_RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
+
+_OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
 
 
 @dataclass
@@ -34,6 +53,7 @@ class Deps:
     variant: ChunkingVariant
     upload_dir: Path
     check_policy: Callable[[str, Policy], PolicyResult]
+    runs: Path
 
 
 def default_deps() -> Deps:
@@ -45,6 +65,7 @@ def default_deps() -> Deps:
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
         check_policy,
+        traces.RUNS,
     )
 
 
@@ -74,21 +95,194 @@ class PatternHit(TarotModel):
 class GraphResult(TarotModel):
     patterns: list[PatternHit]
     expansions: dict[ClauseType, list[ClauseType]]
+    not_checked: list[str] = Field(
+        description="IDs of clauses that no pattern was tested on, so their risk is unknown"
+    )
+
+
+class _ClauseResult(TarotModel):
+    document_id: str
+    run_id: str
+    clause_id: str
+    status: Status
+    reason: str | None = Field(default=None, description="Why an extracted clause has no result")
+
+
+class ScoreResult(_ClauseResult):
+    result: RuleResult | None = None
+
+
+class PayoutToolResult(_ClauseResult):
+    result: PayoutResult | None = None
+
+
+@dataclass(frozen=True)
+class _Run:
+    records: list[TraceRecord]
+    text_sha256: str
+
+
+def _read_run(
+    d: Deps, document_id: str, run_id: str, *, may_start: bool = False
+) -> list[TraceRecord]:
+    try:
+        records = traces.read(run_id, d.runs)
+    except ValidationError as error:
+        raise ToolError(f"{run_id!r} is not a valid run_id") from error
+    except FileNotFoundError as error:
+        if may_start:
+            return []
+        raise ToolError(f"unknown run_id {run_id!r}") from error
+    except ValueError as error:
+        # without the error text, which can quote the document
+        log.error("the trace of run %s cannot be read", run_id)
+        raise ToolError(f"the trace of run {run_id!r} cannot be read") from error
+    if any(record.document_id != document_id for record in records):
+        raise ToolError(f"run {run_id!r} does not belong to document {document_id!r}")
+    return records
+
+
+def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
+    records = _read_run(d, document_id, run_id)
+    if any(r.step == "extract" and r.text_sha256 is None for r in records):
+        raise ToolError(
+            f"run {run_id!r} does not record which document text it read: start a new run"
+        )
+    parsed = d.store.get(document_id)
+    text_sha256 = sha256_hex(parsed.text) if parsed else None
+    if text_sha256 is None or any(r.text_sha256 not in (None, text_sha256) for r in records):
+        raise ToolError(
+            f"document {document_id!r} has changed since run {run_id!r} started: start a new run"
+        )
+    return _Run(records, text_sha256)
+
+
+def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
+    newest: dict[str, TraceRecord] = {}
+    for record in run.records:
+        if record.step == "extract" and record.clause_id is not None:
+            if record.clause_id in newest:
+                newest = {}
+            newest[record.clause_id] = record
+    expected = [record.input.get("clauses") for record in newest.values()][-1:]
+    if expected != [len(newest)]:
+        raise ToolError(
+            f"run {run.records[0].run_id!r} has no complete extraction: extract the clauses again"
+        )
+    return newest
+
+
+def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
+    record = _newest_extraction(run).get(clause_id)
+    if record is None:
+        raise ToolError(f"unknown clause_id {clause_id!r} in run {run.records[0].run_id!r}")
+    try:
+        return ExtractedClause.model_validate_json(json.dumps(record.output))
+    except ValidationError as error:
+        raise ToolError(
+            f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
+        ) from error
+
+
+def _is_preference(record: TraceRecord) -> bool:
+    return record.output.get("clause_type") == ClauseType.liquidation_preference
+
+
+def _is_sole_series(run: _Run) -> bool:
+    return sum(map(_is_preference, _newest_extraction(run).values())) == 1
+
+
+def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
+    if record.status is not Status.ok:
+        return None
+    if _is_preference(record):
+        return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
+    # shortcut: other clause types are read as ontology types until W2-01 and W2-02 extract them
+    try:
+        return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
+    except ValidationError as error:
+        raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
+
+
+def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
+    return not _is_sole_series(run) or clause.attributes.seniority not in (
+        None,
+        StatedSeniority.senior_to_common,
+    )
+
+
+def _number(name: str, text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation as error:
+        raise ToolError(f"{name}: {text!r} is not a number") from error
+
+
+def _trace(
+    d: Deps,
+    step: str,
+    arguments: dict[str, JsonValue],
+    result: TarotModel,
+    *,
+    run_id: str,
+    document_id: str,
+    text_sha256: str | None,
+    status: Status = Status.ok,
+    clause_id: str | None = None,
+) -> None:
+    traces.append(
+        TraceRecord(
+            run_id=run_id,
+            document_id=document_id,
+            clause_id=clause_id,
+            step=step,
+            status=status,
+            input=arguments,
+            output=result.model_dump(mode="json"),
+            created_at=datetime.now(UTC),
+            text_sha256=text_sha256,
+        ),
+        d.runs,
+    )
+
+
+def _trace_clause(
+    d: Deps, run: _Run, step: str, result: _ClauseResult, deal: dict[str, str] | None = None
+) -> None:
+    handles = result.model_dump(include={"document_id", "run_id", "clause_id"})
+    _trace(
+        d,
+        step,
+        handles | (deal or {}),
+        result,
+        **handles,
+        text_sha256=run.text_sha256,
+        status=result.status,
+    )
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
-    deps = cache(deps_factory)  # lazy: query_graph never loads torch
+    deps = cache(deps_factory)
     # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
-    async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
+    async def ingest_document(
+        path: str, document_id: str | None = None, run_id: str | None = None
+    ) -> IngestResult:
         """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
         IDs of other documents, and any ID starting with "edgar-", are refused.
         If the screen flags the file as a prompt injection, the server moves it to quarantine and
         stores nothing. The status is then "quarantined", and policy holds the score.
-        If already_stored is also true, the older copy is still stored and searchable."""
+        If already_stored is also true, the older copy is still stored and searchable.
+        With a run_id the call is traced, and an unknown run_id starts a new run. A run reads one
+        text: to replace the document, start a new run."""
         d = deps()
+        arguments: dict[str, JsonValue] = {
+            "path": path,
+            "document_id": document_id,
+            "run_id": run_id,
+        }
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
         if not p.is_relative_to(d.upload_dir.resolve()):
@@ -110,6 +304,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if row is not None and row[0] != DocumentSource.UPLOAD:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
+        records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
         try:
             parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
         except DocumentRejected as error:
@@ -134,7 +329,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 raise ToolError(f"{p.name} changed while it was being screened: upload it again")
             quarantine.mkdir(exist_ok=True)
             p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
-            return IngestResult(
+            quarantined = IngestResult(
                 document_id=document_id,
                 chunks=0,
                 embedded=0,
@@ -143,13 +338,30 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 policy=screened,
                 already_stored=already_stored,
             )
+            if run_id is not None:
+                _trace(
+                    d,
+                    "ingest_document",
+                    arguments,
+                    quarantined,
+                    run_id=run_id,
+                    document_id=document_id,
+                    text_sha256=None,
+                    status=Status.needs_review,
+                )
+            return quarantined
+        text_sha256 = sha256_hex(parsed.text)
+        if any(r.text_sha256 not in (None, text_sha256) for r in records):
+            raise ToolError(
+                f"run {run_id!r} read a different text of document {document_id!r}: start a new run"
+            )
         if not cached:
             d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
             d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
         )
-        return IngestResult(
+        result = IngestResult(
             document_id=document_id,
             chunks=len(chunks),
             embedded=embedded,
@@ -158,29 +370,130 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             policy=screened,
             already_stored=already_stored,
         )
+        if run_id is not None:
+            _trace(
+                d,
+                "ingest_document",
+                arguments,
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=text_sha256,
+            )
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
-    async def search_document(document_id: str, query: str, k: int = 5) -> SearchResult:
-        """Dense search within one document."""
+    async def search_document(
+        document_id: str, query: str, k: int = 5, run_id: str | None = None
+    ) -> SearchResult:
+        """Dense search within one document. With the run_id of an existing run, it is traced."""
         d = deps()
-        return SearchResult(
+        run = _open_run(d, document_id, run_id) if run_id is not None else None
+        result = SearchResult(
             document_id=document_id,
             hits=search(d.qdrant, d.embed, d.variant, document_id, query, k),
         )
+        if run is not None and run_id is not None:
+            _trace(
+                d,
+                "search_document",
+                {"document_id": document_id, "query": query, "k": k, "run_id": run_id},
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=run.text_sha256,
+            )
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
-    def query_graph(clauses: list[dict]) -> GraphResult:
-        """Match risk patterns and expansion edges for extracted clauses."""
-        try:
-            parsed = [CLAUSE_ADAPTER.validate_python(c) for c in clauses]
-        except ValidationError as e:
-            raise ValueError(f"invalid clause: {e}") from e
-        return GraphResult(
+    async def query_graph(document_id: str, run_id: str) -> GraphResult:
+        """Match risk patterns and expansion edges for the clauses that the run has extracted.
+        A clause in not_checked was not tested: finding no pattern does not mean it is safe."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        clauses = {
+            clause_id: _ontology_clause(run, clause_id, record)
+            for clause_id, record in _newest_extraction(run).items()
+        }
+        checked = [clause for clause in clauses.values() if clause is not None]
+        result = GraphResult(
             patterns=[
                 PatternHit(id=p.id, description=p.description, reads=list(p.reads))
-                for p in match_patterns(parsed)
+                for p in match_patterns(checked)
             ],
-            expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in parsed})},
+            expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in checked})},
+            not_checked=[clause_id for clause_id, clause in clauses.items() if clause is None],
         )
+        _trace(
+            d,
+            "query_graph",
+            {"document_id": document_id, "run_id": run_id},
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=run.text_sha256,
+        )
+        return result
+
+    @mcp.tool(name="score_clause", annotations=ToolAnnotations(read_only_hint=True))
+    async def score_clause_tool(document_id: str, run_id: str, clause_id: str) -> ScoreResult:
+        """Score the risk of a clause that the run has already extracted."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        clause = _stored_clause(run, clause_id)
+        status, reason, scored = clause.status, None, None
+        if status is Status.ok:
+            try:
+                scored = score_clause(clause, _RULES)
+            except RuleError as error:
+                status, reason = Status.needs_review, str(error)
+        result = ScoreResult(
+            document_id=document_id,
+            run_id=run_id,
+            clause_id=clause_id,
+            status=status,
+            reason=reason,
+            result=scored,
+        )
+        _trace_clause(d, run, "score_clause", result)
+        return result
+
+    @mcp.tool(name="simulate_payout", annotations=ToolAnnotations(read_only_hint=True))
+    async def simulate_payout_tool(
+        document_id: str,
+        run_id: str,
+        clause_id: str,
+        exit_value: str,
+        invested: str,
+        ownership: str,
+    ) -> PayoutToolResult:
+        """Split an exit between the preferred holder and common, for an extracted clause.
+        Send the deal numbers as strings, such as "10000000"; ownership is a share from 0 to 1."""
+        d = deps()
+        deal = {"exit_value": exit_value, "invested": invested, "ownership": ownership}
+        amounts = {name: _number(name, text) for name, text in deal.items()}
+        run = _open_run(d, document_id, run_id)
+        clause = _stored_clause(run, clause_id)
+        status, reason, payout = clause.status, None, None
+        if status is Status.ok and _shares_the_exit(run, clause):
+            status, reason = Status.needs_review, _OTHER_PREFERRED
+        elif status is Status.ok:
+            try:
+                payout = simulate_payout(clause, **amounts)
+            except ValidationError as error:
+                problems = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()]
+                raise ToolError("; ".join(problems)) from error
+            except ValueError as error:
+                status, reason = Status.needs_review, str(error)
+        result = PayoutToolResult(
+            document_id=document_id,
+            run_id=run_id,
+            clause_id=clause_id,
+            status=status,
+            reason=reason,
+            result=payout,
+        )
+        _trace_clause(d, run, "simulate_payout", result, deal)
+        return result
 
     return mcp
