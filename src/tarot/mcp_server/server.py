@@ -38,7 +38,7 @@ from tarot.slice.rules import RuleError, load_rules, score_clause
 log = logging.getLogger(__name__)
 
 SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
-# shortcut: same path as slice/run.py, which imports this module; share it when rules/ is packaged
+# shortcut: slice/run.py loads the same file, load it once in slice/rules.py when W2-01 adds more
 _RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
 
 _OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
@@ -125,7 +125,6 @@ class _Run:
 def _read_run(
     d: Deps, document_id: str, run_id: str, *, may_start: bool = False
 ) -> list[TraceRecord]:
-    # the messages of these errors hold server paths, so the client gets new ones
     try:
         records = traces.read(run_id, d.runs)
     except ValidationError as error:
@@ -162,7 +161,6 @@ def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
     newest: dict[str, TraceRecord] = {}
     for record in run.records:
         if record.step == "extract" and record.clause_id is not None:
-            # every extraction starts with the same clause_id, so a repeated one starts a new one
             if record.clause_id in newest:
                 newest = {}
             newest[record.clause_id] = record
@@ -199,7 +197,7 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
         return None
     if _is_preference(record):
         return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
-    # shortcut: ExtractedClause holds only liquidation preferences until W2-01 adds the other types
+    # shortcut: other clause types are read as ontology types until W2-01 and W2-02 extract them
     try:
         return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
     except ValidationError as error:
@@ -207,7 +205,6 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
 
 
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
-    """simulate_payout knows one preferred series, so any other one makes its figures wrong."""
     return not _is_sole_series(run) or clause.attributes.seniority not in (
         None,
         StatedSeniority.senior_to_common,
@@ -265,7 +262,7 @@ def _trace_clause(
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
-    deps = cache(deps_factory)  # lazy: the first tool call loads the embedding model, not startup
+    deps = cache(deps_factory)
     # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
