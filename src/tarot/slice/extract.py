@@ -149,6 +149,7 @@ _PERCENT_OF_PRICE = re.compile(
 )
 
 _REFERENCE = re.compile(r"\b(?:sections?|articles?|paragraphs?)\s(?:[A-Z]+\.)*\d[\w.()]*", re.I)
+_ABBREVIATION = re.compile(r"\b(?:Inc|Corp|Co|Ltd|Sec)\.")
 _NAMED_PRICE = r"(?:issue price|original [^.;$\d\"]{0,40}purchase price|original cost)\b"
 _PRICE_BEFORE = re.compile(
     rf"{_NAMED_PRICE}(?![^$]*\b(?:plus|or|and|minus|less|greater|not|amount|paid|receive)\b)"
@@ -301,6 +302,34 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
         ),
     ),
 }
+_EVENT_BEFORE = (
+    r"\b(?:before|prior to)\b[^.,;]{0,80}?\b(?:common|preferred|series)\b(?: \w+){0,4}? "
+    r"(?:date\b|(?:is|are|was|were|has|have) (?!paid|entitled))"
+)
+_OTHER_STOCK = r"\b(?:common|junior) (?:stock|shares|securities)\b(?: \w+){0,6}? "
+_RULED_OUT: dict[tuple[str, Any], str] = {
+    ("participating", True): (
+        rf"(?:(?<!or ){_NOT}[^;]{{0,160}}?"
+        r"|\b(?:ceas|exclud|waiv|prohibit|instead of|in lieu of)\w*[^;]{0,80}?)\bparticipat\w+"
+    ),
+    ("participating", False): (
+        rf"{_OTHER_STOCK}participat\w+|\bnot non-?\s?participat\w+"
+        rf"|{_NOT}[^;]{{0,60}}?\b(?:participat\w+|right|claim|more)\b[^;]{{0,120}}?\b(?:except|until)\b"
+    ),
+    ("seniority", StatedSeniority.junior_to_prior_preferred): (
+        rf"{_OTHER_STOCK}(?:junior|subordinated?|behind|paid after)\b"
+    ),
+    ("seniority", StatedSeniority.senior_to_prior_preferred): _EVENT_BEFORE,
+    ("seniority", StatedSeniority.senior_to_common): (
+        rf"{_EVENT_BEFORE}|\b(?:after|following|completion of)\b[^;]{{0,60}}?\bpa(?:id|y\w*)\b[^;]*"
+    ),
+    ("dividends_included", DividendsIncluded.none): (
+        r"\bno dividends?\b[^;]{0,80}?\b(?:common|junior|unless|until)\b"
+    ),
+    ("dividends_included", DividendsIncluded.cumulative): (
+        r"\baccru\w+[^;]{0,80}?\b(?:if|when|as|extent) (?:and when )?declared\b"
+    ),
+}
 _CHOICES: dict[str, set[Any]] = {
     "participating": {True, False},
     "seniority": set(StatedSeniority),
@@ -323,8 +352,8 @@ def _unsupported(
     name: str, value: AttributeValue, quote: str, before: str, after: str
 ) -> str | None:
     """Returns why the quote does not support the value. The words around it can only reject."""
-    alone = _blank(_REFERENCE, _normalize(quote))
-    sentence = _blank(_REFERENCE, _normalize(before + quote + after))
+    alone = _blank(_REFERENCE, _normalize(_blank(_ABBREVIATION, quote)))
+    sentence = _blank(_REFERENCE, _normalize(before + _blank(_ABBREVIATION, quote) + after))
     start, stop = len(_normalize(before)), len(sentence) - len(_normalize(after))
     if name in ("multiple", "participation_cap_multiple", "original_issue_price"):
         alone, sentence = _blank(_SERIES, alone), _blank(_SERIES, sentence)
@@ -346,12 +375,17 @@ def _unsupported(
                 return "the quote does not clearly state this number for this attribute"
     if name in _CHOICES:
         in_quote_only = _choices_left(name, alone, 0, len(alone))
-        if in_quote_only != {value} or value not in _choices_left(name, sentence, start, stop):
+        in_sentence_too = _choices_left(name, sentence, start, stop)
+        ruled_out = re.finditer(_RULED_OUT.get((name, value), r"(?!)"), sentence, re.IGNORECASE)
+        if any(match.start() < stop and match.end() > start for match in ruled_out):
+            return "the sentence denies or limits this value, or gives it to other stock"
+        if in_quote_only != {value} or in_sentence_too != {value}:
             return "the quote has no phrase for this value, or a phrase for a different value"
     return None
 
 
 def _rest_of_sentence(text: str, start: int, stop: int) -> tuple[str, str]:
+    text = _blank(_ABBREVIATION, text)
     before, after = text[:start], text[stop:]
     ends_sentence = re.search(r"\.\s*$", text[start:stop]) and not re.match(r"\S", after)
     return re.split(r"\.\s", before)[-1], "" if ends_sentence else re.split(r"\.\s", after)[0]

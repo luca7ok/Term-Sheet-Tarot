@@ -376,3 +376,37 @@ def test_a_number_that_is_cut_optional_or_about_something_else_needs_review(
 @pytest.mark.parametrize("rest", [", up to three times such price", " and Series B gets two times"])
 def test_a_later_cap_or_another_series_does_not_hide_a_clear_multiple(rest: str) -> None:
     assert supports(MULTIPLE, 1.0, ONE_TIMES, f"Series A receives {ONE_TIMES}{rest}")
+
+
+NOT_PARTICIPATING = "shall not participate"
+AFTER_SECTION = "After payment of the amounts in Section 3(a), the holders shall receive"
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "text", "value"),
+    [
+        (PARTICIPATING, "shall not, after payment of the preference, participate", None, True),
+        (PARTICIPATING, "participate", "No holder of Acme Inc. stock shall participate", True),
+        (PARTICIPATING, "participating", "are excluded from participating in the assets", True),
+        (PARTICIPATING, "participate", "shall cease to participate in the assets", True),
+        (PARTICIPATING, "participate", "waives any right to participate", True),
+        (PARTICIPATING, "and no more", "one times, and no more than three times", False),
+        (PARTICIPATING, "The Common Stock shall not participate", None, False),
+        (PARTICIPATING, "shall share, not non-participating", None, False),
+        (PARTICIPATING, NOT_PARTICIPATING, f"{NOT_PARTICIPATING} except as converted", False),
+        (PARTICIPATING, NOT_PARTICIPATING, f"{NOT_PARTICIPATING} until Series B is paid", False),
+        (PARTICIPATING, "no further right to participate except as converted", None, False),
+        (SENIORITY, "The Common Stock shall rank junior to the Series A Preferred", None, JUNIOR),
+        (SENIORITY, "junior to the Series A", "Common Stock is junior to the Series A", JUNIOR),
+        (SENIORITY, f"{BEFORE} Common Stock", f"{AFTER_SECTION}, {BEFORE} Common Stock", COMMON),
+        (SENIORITY, "prior to the Series A Original Issue Date", None, PRIOR),
+        (SENIORITY, "before the Series A Preferred Stock is converted", None, PRIOR),
+        (SENIORITY, "before the Common Stock is delisted", None, COMMON),
+        (DIVIDENDS, "No dividends shall be paid on Common Stock", None, "none"),
+        (DIVIDENDS, "accrued dividends", "accrued dividends, to the extent declared", "cumulative"),
+    ],
+)
+def test_wording_that_is_denied_conditional_or_about_other_stock_needs_review(
+    name: str, quote: str, text: str | None, value: object
+) -> None:
+    assert not supports(name, value, quote, text)
