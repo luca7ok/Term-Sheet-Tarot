@@ -46,7 +46,6 @@ def make_docx(member="word/document.xml", xml=None, styles=None):
 
 
 def ingest(tmp_path, deps, name, raw):
-    """Upload over a stored document, so that any lost or changed row shows up."""
     (tmp_path / name).write_bytes(raw)
 
     async def body(client):
@@ -77,6 +76,11 @@ def assert_rejected(tmp_path, name, raw, message):
         ("a.docx", make_docx("xl/workbook.xml"), "a.docx is not a readable Word file"),
         ("a.docx", make_docx()[:-30], "a.docx is not a readable Word file"),
         ("a.docx", make_docx(xml="<w:broken"), "a.docx is not a readable Word file"),
+        (
+            "a.docx",
+            make_docx(xml='<?xml version="1.0" encoding="bogus"?><a/>'),
+            "a.docx is not a readable Word file",
+        ),
     ],
 )
 def test_unreadable_file_is_rejected_and_nothing_changes(tmp_path, name, raw, message):
@@ -92,10 +96,6 @@ def test_empty_txt_is_still_accepted(tmp_path):
 
 
 def fake_readers(monkeypatch, text, status="success", pages=("text",)):
-    """Stand in for PDFium and Docling, which CI does not install.
-
-    Tests that use this do not prove that the real packages work.
-    """
     read = [(kind, text if kind == "text" else "") for kind in pages]
     monkeypatch.setattr("tarot.ingest.parse._pdf_pages", lambda raw: read)
     monkeypatch.setattr("tarot.ingest.parse._docling_convert", lambda raw: (status, text))
@@ -135,7 +135,7 @@ def test_missing_package_names_the_extra(tmp_path, monkeypatch, name, raw, packa
         ("Section 1.1", "Section 1.1"),
         ("ARTICLE 1", "ARTICLE 1"),
         ("ARTICLE IV", "ARTICLE IV"),
-        ("", "-"),  # a plain bullet, such as "- 2.5 Million dollars shall be paid."
+        pytest.param("", "-", id="plain bullet"),
         ("(a)", "- (a)"),
     ],
 )
@@ -236,7 +236,7 @@ def test_fake_readers_version_change_reparses_only_pdf_and_docx(tmp_path, monkey
     ("chars", "objects", "image_share", "kind"),
     [
         (0, 0, 0.0, "blank"),
-        (0, 1, 0.0, "scanned"),  # text drawn as shapes cannot be read either
+        pytest.param(0, 1, 0.0, "scanned", id="text drawn as shapes"),
         (1, 1, 0.0, "text"),
         (299, 2, 0.5, "scanned"),
         (300, 2, 0.5, "text"),
@@ -290,7 +290,6 @@ def test_fake_pdfium_error_is_rejected_with_our_message(tmp_path, monkeypatch, c
 @pytest.mark.parametrize("name", ["term_sheet.pdf", "term_sheet.docx"])
 def test_fake_readers_gives_the_same_headings_and_chunks_as_txt(monkeypatch, name, variant):
     txt = FIXTURES / "term_sheet.txt"
-    # extra spaces and blank lines, which the shared normalisation must remove
     fake_readers(monkeypatch, txt.read_text().replace("\n\n", "  \n\n\n\n"))
     expected = parse_file(txt, "d", DocumentSource.UPLOAD)
     parsed = parse_file(FIXTURES / name, "d", DocumentSource.UPLOAD)
@@ -382,8 +381,7 @@ def test_fake_readers_drawn_shape_and_plain_tracked_changes_are_accepted(
     assert result.structured_content["status"] == "ok"
 
 
-# Every "^" raises the character after it: (text, whether a raised digit follows a number).
-RAISED = [
+CARET_RAISES_NEXT_CHARACTER = [
     ("$5.00^1 per share", True),
     ("$5,000,000.^1", True),
     ("5,^1", True),
@@ -395,7 +393,7 @@ RAISED = [
 ]
 
 
-@pytest.mark.parametrize(("marked", "expected"), RAISED)
+@pytest.mark.parametrize(("marked", "expected"), CARET_RAISES_NEXT_CHARACTER)
 def test_raised_digit_in_pdf_characters(marked, expected):
     text = marked.replace("^", "")
     raised = {m.start() - i for i, m in enumerate(re.finditer(r"\^", marked))}
@@ -441,7 +439,7 @@ def upload_word(tmp_path, runs, paragraph_style="", namespace=WORD):
     return result.structured_content["status"]
 
 
-@pytest.mark.parametrize(("marked", "refused"), RAISED)
+@pytest.mark.parametrize(("marked", "refused"), CARET_RAISES_NEXT_CHARACTER)
 def test_fake_readers_raised_digit_in_word(tmp_path, monkeypatch, marked, refused):
     fake_readers(monkeypatch, TEXT)
     parts = re.findall(r"\^?[^^]", marked)
@@ -471,6 +469,9 @@ def test_fake_readers_raised_digit_in_word(tmp_path, monkeypatch, marked, refuse
         (run("5") + "<w:del><w:r><w:tab/></w:r></w:del>" + run("1", UP), "", RAISED_WORD),
         (run("5") + '<w:r><w:br w:type="page"/></w:r>' + run("1", UP), "", RAISED_WORD),
         (run("5") + "<w:r><w:br/></w:r>" + run("1", UP), "", "ok"),
+        (run("5") + "<w:r><w:noBreakHyphen/></w:r>" + run("1", UP), "", "ok"),
+        (run("5") + "<w:r><w:ptab/></w:r>" + run("1", UP), "", "ok"),
+        (run("5") + "<w:r><w:sym/></w:r>" + run("1", UP), "", "ok"),
         (run("5", '<w:position w:val="2"/>') + run("1", UP), "", RAISED_WORD),
         (
             run("5") + f"<w:r><w:pict><w:p>{run('Note')}</w:p></w:pict></w:r>" + run("1", UP),

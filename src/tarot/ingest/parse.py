@@ -36,9 +36,11 @@ FILE_TYPES = {
     ".pdf": FileType.PDF,
     ".docx": FileType.DOCX,
 }
-# A scan often carries a short digital footer, such as an e-signature ID.
-SCAN_MAX_CHARS = 300
+SCAN_FOOTER_MAX_CHARS = 300
 SCAN_MIN_IMAGE_SHARE = 0.5
+FOOTNOTE_MIN_RISE = 0.1
+NEXT_LINE_MIN_RISE = 1.0
+SUPERSCRIPT_HEIGHT = 1000
 BLOCK_TAGS = {
     "p",
     "div",
@@ -65,16 +67,16 @@ HEADING_RE = re.compile(
 )
 _NUMBER = r"(?:(?:SECTION|Section)[ \t]+)?\d+(?:\.\d+)*\.?"
 CLAUSE_MARKER_RE = re.compile(_NUMBER + r"|(?:ARTICLE|Article)[ \t]+(?:[IVXLC]+|\d+)[.:]?")
-# A bare integer is left out, because wrapped prose also starts lines with "10 Main Street".
-_CLAUSE = r"(?:(?:SECTION|Section)[ \t]+\d+(?:\.\d+)*\.?|\d+(?:(?:\.\d+)+\.?|\.))[ \t]+[A-Z]"
-# The rest of a title is one word, or capitalised words. Anything else is the clause body.
-SPLIT_HEADING_RE = re.compile(
-    rf"^({_CLAUSE}[^.\n]*)\n(?=[A-Za-z][\w-]*\."
-    r"|(?:(?:[A-Z][\w'’-]*|and|or|of|to|the|for|in|on|with)[ ,]+)*[A-Z][\w'’-]*\.)",
-    re.M,
+_UNAMBIGUOUS_CLAUSE = (
+    r"(?:(?:SECTION|Section)[ \t]+\d+(?:\.\d+)*\.?|\d+(?:(?:\.\d+)+\.?|\.))[ \t]+[A-Z]"
 )
-# PDFium's mark for a line that ends in a hyphen. The next line may start a clause.
-HYPHEN_BEFORE_CLAUSE_RE = re.compile(rf"\x02(?={_CLAUSE})")
+_REST_OF_TITLE = (
+    r"(?:[A-Za-z][\w-]*\."
+    r"|(?:(?:[A-Z][\w'’-]*|and|or|of|to|the|for|in|on|with)[ ,]+)*[A-Z][\w'’-]*\.)"
+)
+SPLIT_HEADING_RE = re.compile(rf"^({_UNAMBIGUOUS_CLAUSE}[^.\n]*)\n(?={_REST_OF_TITLE})", re.M)
+# PDFium's mark for a line that ends in a hyphen.
+HYPHEN_BEFORE_CLAUSE_RE = re.compile(rf"\x02(?={_UNAMBIGUOUS_CLAUSE})")
 # Docling drops moved text and writes the equation 5 as "$5$". The second namespace is "strict".
 MOVED_TAGS = {
     f"{{{namespace}}}{name}"
@@ -167,8 +169,7 @@ def _file_type(path: Path) -> FileType:
 
 
 def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -> None:
-    """Refuse Word formatting that plain text would lose, where the loss changes the terms."""
-    word = root.tag.partition("}")[0] + "}"  # the normal or the "strict" namespace
+    word = root.tag.partition("}")[0] + "}"
     val = f"{word}val"
     if styles is None:
         styles = ElementTree.Element("styles")
@@ -184,7 +185,6 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
     )
 
     def formatting(body_style: str | None, run: ElementTree.Element, name: str) -> str:
-        """Return the value set on the run, or by its style, its paragraph or the document."""
         path = f"{word}rPr/{word}{name}"
         found = run.find(path)
         character = run.find(f"{word}rPr/{word}rStyle")
@@ -209,12 +209,15 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
             elif child.tag not in (f"{word}p", f"{word}del"):
                 yield from runs(child)
 
+    separators = {f"{word}{name}": " " for name in ("tab", "ptab", "cr", "sym")}
+    separators[f"{word}noBreakHyphen"] = "-"
+
     def text_of(part: ElementTree.Element) -> str:
         if part.tag == f"{word}t":
             return part.text or ""
         # Docling keeps a tab and a line break, and drops a page break
         line_break = part.tag == f"{word}br" and part.get(f"{word}type") in (None, "textWrapping")
-        return " " if line_break or part.tag in (f"{word}tab", f"{word}cr") else ""
+        return " " if line_break else separators.get(part.tag, "")
 
     for paragraph in root.iter(f"{word}p"):
         before, height = "", 0
@@ -230,7 +233,7 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
             position = re.match(r"-?[0-9]+", formatting(body_style, run, "position"))
             run_height = int(position[0]) if position else 0
             if formatting(body_style, run, "vertAlign") == "superscript":
-                run_height += 1000  # above any position that is set by hand
+                run_height += SUPERSCRIPT_HEIGHT
             if (
                 run_height > max(height, 0)
                 and re.search(r"[0-9][.,]?$", before)
@@ -240,7 +243,8 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
                     "has a raised digit right after a number, such as a footnote mark:"
                     " put a space before it and upload again"
                 )
-            if text.strip(".,"):  # a full stop does not change the height of the number before it
+            only_punctuation = not text.strip(".,")
+            if not only_punctuation:
                 height = run_height
             before = (before + text)[-2:]
 
@@ -261,7 +265,7 @@ def _check_file(raw: bytes, file_type: FileType) -> None:
         zipfile.BadZipFile,
         zlib.error,
         ElementTree.ParseError,
-        KeyError,  # no word/document.xml
+        LookupError,
         RuntimeError,  # an encrypted or unsupported archive
         ValueError,  # an unsupported text encoding
     ) as error:
@@ -287,12 +291,10 @@ def _import_extra(name: str) -> Any:
 
 
 def list_marker(marker: str) -> str:
-    """Keep a clause number at the start of its line, and mark any other item with a dash."""
     return marker if CLAUSE_MARKER_RE.fullmatch(marker) else f"- {marker}".strip()
 
 
 def _docling_convert(raw: bytes) -> tuple[str, str]:
-    """Return Docling's status and text for a Word file. Tests replace this function."""
     models = _import_extra("docling.datamodel.base_models")
     converter = _import_extra("docling.document_converter")
     types = _import_extra("docling_core.types.doc")
@@ -302,7 +304,6 @@ def _docling_convert(raw: bytes) -> tuple[str, str]:
     plain = _import_extra("docling_core.transforms.serializer.plain_text")
 
     def serialize_rows(self, *, item, doc_serializer, doc, **kwargs):
-        """One line per row, cells separated by a space, as for HTML."""
         rows = []
         for i, row in enumerate(item.data.grid):
             cells = []
@@ -338,15 +339,11 @@ def _docling_convert(raw: bytes) -> tuple[str, str]:
 
 
 def has_raised_digit(text: str, measure: Callable[[int], tuple[float, float]]) -> bool:
-    """Say if a footnote mark would join a number: $5.00 with a raised 1 reads as $5.001.
-
-    `measure` gives the baseline and the size of the character at an index.
-    """
     for match in re.finditer(r"[0-9](?=[.,]?([0-9]))", text):
         baseline, size = measure(match.start())
         next_baseline, _ = measure(match.start(1))
-        # a larger rise is another line, not a footnote mark
-        if 0.1 * size < next_baseline - baseline < size:
+        rise = next_baseline - baseline
+        if FOOTNOTE_MIN_RISE * size < rise < NEXT_LINE_MIN_RISE * size:
             return True
     return False
 
@@ -370,10 +367,9 @@ def _page_has_raised_digit(textpage: Any, api: Any) -> bool:
 
 
 def page_kind(chars: int, objects: int, image_share: float) -> Literal["text", "blank", "scanned"]:
-    """Decide one PDF page from its characters, its drawn objects and its share of image area."""
     if chars == 0:
         return "scanned" if objects else "blank"
-    if chars < SCAN_MAX_CHARS and image_share >= SCAN_MIN_IMAGE_SHARE:
+    if chars < SCAN_FOOTER_MAX_CHARS and image_share >= SCAN_MIN_IMAGE_SHARE:
         return "scanned"
     return "text"
 
@@ -390,7 +386,6 @@ def _image_area(image: Any, page_box: tuple[float, float, float, float]) -> floa
 
 
 def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
-    """Return the kind and the text of every page. Tests replace this function."""
     pdfium = _import_extra("pypdfium2")
     pages: list[tuple[str, str]] = []
     try:
@@ -436,7 +431,7 @@ def _pdf_text(raw: bytes) -> str:
 
 def _docx_text(raw: bytes) -> str:
     status, text = _docling_convert(raw)
-    if status != "success":  # a partial result would make lost text look like missing clauses
+    if status != "success":
         raise DocumentRejected("could not be read completely")
     return text
 
