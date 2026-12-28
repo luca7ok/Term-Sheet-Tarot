@@ -181,13 +181,16 @@ def test_invalid_reply_twice_is_needs_review(reply: object) -> None:
     assert clause.evidence == {}
 
 
+CAPPED = "Pay one times the price, up to three times. It shall not participate."
+
+
 def test_cap_without_participation_drops_both() -> None:
     reply = {
-        "multiple": GOOD,
-        "participating": quoted(False, "prior and in preference"),
-        "participation_cap_multiple": quoted(3, "one times"),
+        "multiple": quoted(1, "one times"),
+        "participating": quoted(False, "shall not participate"),
+        "participation_cap_multiple": quoted(3, "up to three times"),
     }
-    clause, _ = run(reply, reply)
+    clause, _ = run(reply, reply, document=CAPPED, span=whole(CAPPED))
 
     assert clause.status is Status.needs_review
     assert set(clause.evidence) == {"multiple"}
@@ -357,7 +360,7 @@ def test_malformed_url_raises_llm_error(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.parametrize(
     ("name", "first", "second"),
     [
-        ("multiple", quoted(1, "one times"), quoted(2, "one times")),
+        ("multiple", quoted(1, "one times"), quoted(2, "two times")),
         ("series", "Series A", "Common Stock"),
     ],
 )
@@ -365,7 +368,8 @@ def test_value_that_changes_between_attempts_is_dropped_for_review(
     name: str, first: object, second: object
 ) -> None:
     bad = {"participating": quoted(False, "no participation")}
-    clause, _ = run({name: first, **bad}, {name: second})
+    text = "Series A gets one times the price. Common Stock gets two times the price."
+    clause, _ = run({name: first, **bad}, {name: second}, document=text, span=whole(text))
 
     assert clause.status is Status.needs_review
     assert clause.series is None
@@ -436,8 +440,8 @@ def test_request_body_and_schema_are_exactly_what_the_endpoint_needs() -> None:
         ("not json", "reply: not a JSON object"),
         (
             {
-                "participating": quoted(False, "prior and in preference"),
-                "participation_cap_multiple": quoted(3, "one times"),
+                "participating": quoted(False, "shall not participate"),
+                "participation_cap_multiple": quoted(3, "up to three times"),
             },
             "participation_cap_multiple: a cap is not allowed",
         ),
@@ -445,7 +449,7 @@ def test_request_body_and_schema_are_exactly_what_the_endpoint_needs() -> None:
     ],
 )
 def test_retry_keeps_the_history_and_names_each_kind_of_error(reply: object, named: str) -> None:
-    _, requests = run(reply, reply)
+    _, requests = run(reply, reply, document=CAPPED, span=whole(CAPPED))
 
     first, second = (request["messages"] for request in requests)
     assert second[:2] == first

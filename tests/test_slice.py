@@ -33,7 +33,7 @@ ONE_X = "Section 4.1 Liquidation. Series A Preferred Stock receives one times an
 ONE_X_REPLY = {
     "series": "Series A",
     "multiple": quoted(1, "one times"),
-    "participating": quoted(False, "no more"),
+    "participating": quoted(False, "and no more"),
 }
 
 
@@ -105,11 +105,14 @@ def test_a_benchmark_clause_gets_an_upright_card_and_a_verified_paragraph(tmp_pa
     assert filing.steps() == FULL_TRACE
 
 
-TWO_X = "Section 4.2 Liquidation Preference. Series A gets two times, then shares the rest."
+TWO_X = (
+    "Section 4.2 Liquidation Preference. "
+    "Series A gets two times, then participates with the common."
+)
 TWO_X_REPLY = {
     "series": "Series A",
     "multiple": quoted(2, "two times"),
-    "participating": quoted(True, "shares the rest"),
+    "participating": quoted(True, "participates with the common"),
 }
 
 
@@ -338,7 +341,7 @@ def test_the_cli_shows_no_score_or_card_for_a_clause_that_is_not_ok(
 
 
 def test_document_text_cannot_send_control_codes_to_the_terminal(tmp_path, monkeypatch, capsys):
-    hostile = "two\x1b[2J times"
+    hostile = "two times\x1b[2J"
     replies = {
         "one times": ONE_X_REPLY,
         "two": TWO_X_REPLY | {"multiple": quoted(2, hostile)},
@@ -577,19 +580,19 @@ def test_the_cli_prints_the_row_and_card_but_no_paragraph_the_policy_refuses(
 
 
 @pytest.mark.parametrize(
-    ("seniority", "is_simulated"),
+    ("seniority", "phrase", "is_simulated"),
     [
-        ("senior_to_common", True),
-        ("senior_to_prior_preferred", False),
-        ("pari_passu_with_preferred", False),
-        ("junior_to_prior_preferred", False),
+        ("senior_to_common", "senior to the common", True),
+        ("senior_to_prior_preferred", "senior to the Series B Preferred", False),
+        ("pari_passu_with_preferred", "pari passu with the Series B Preferred", False),
+        ("junior_to_prior_preferred", "junior to the Series B Preferred", False),
     ],
 )
 def test_no_payout_is_simulated_when_other_preferred_stock_shares_the_exit(
-    tmp_path, seniority, is_simulated
+    tmp_path, seniority, phrase, is_simulated
 ):
-    reply = ONE_X_REPLY | {"seniority": quoted(seniority, "ranked as agreed")}
-    section = ONE_X + " It is ranked as agreed."
+    reply = ONE_X_REPLY | {"seniority": quoted(seniority, phrase)}
+    section = ONE_X + f" It is {phrase}."
     filing = FilingWithFakeModel(tmp_path, {"one times": reply}, section)
 
     (reading,) = filing.run()
