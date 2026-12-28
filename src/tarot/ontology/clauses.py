@@ -124,6 +124,7 @@ HEADINGS: dict[ClauseType, tuple[str, ...]] = {
     ),
     ClauseType.anti_dilution: (
         "anti-dilution",
+        "anti-dilution provisions",
         "adjustments to conversion price",
         "adjustment for diluting issues",
     ),
