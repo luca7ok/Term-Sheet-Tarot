@@ -12,7 +12,7 @@ from tarot.ingest.chunk import chunk
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
-from tarot.schemas import Span, Status, TarotModel, TraceRecord
+from tarot.schemas import Span, Status, TarotModel, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ExtractedClause, StatedSeniority
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
 from tarot.simulation.payout import simulate_payout
@@ -115,6 +115,7 @@ def run_slice(
     parsed = deps.store.get(document_id)
     if parsed is None:
         raise ValueError(f"unknown document_id {document_id!r}: ingest it with this parser first")
+    text_sha256 = sha256_hex(parsed.text)
     clauses = extract_document(
         parsed.text,
         chunk(parsed, deps.variant, deps.count_tokens),
@@ -142,6 +143,7 @@ def run_slice(
                     input=input,
                     output=output,
                     created_at=datetime.now(UTC),
+                    text_sha256=text_sha256,
                 ),
                 runs,
             )
