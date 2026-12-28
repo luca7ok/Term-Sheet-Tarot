@@ -1,6 +1,6 @@
 # W1-07: Run the liquidation preference slice end to end
 
-**Status:** ready-for-agent
+**Status:** in progress on `feat/w1-07-vertical-slice`
 
 **What to build:** `python -m tarot.slice --document-id <ID> --run-id <ID>` prints a risk table row, the card and a verified paragraph for an indexed filing, and leaves a full trace.
 
@@ -38,7 +38,10 @@ From `docs/arhitecture.md`, read only: ยง3 ("The chain at a glance" table) and ย
 - [W1-06](W1-06-critic.md) Verify a paragraph and fall back after three failures
 - [W1-09](W1-09-injection-screen.md) Screen uploads with Shieldstral and quarantine flagged files
 
-**Blocks:** nothing in Waves 0 to 2
+**Blocks:**
+
+- [W2-24](W2-24-first-web-page.md) Show an upload and its risk table on a web page
+- [W3-04](W3-04-run-e0-ocr-critic.md) Run E0, the OCR check and the critic test
 
 ## Done when
 

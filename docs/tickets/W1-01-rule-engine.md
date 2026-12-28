@@ -1,6 +1,6 @@
 # W1-01: Score a liquidation preference with the restricted rule engine
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A validated liquidation preference gets a 0 to 100 score, the rules that fired and its benchmark deviations. The result depends only on the input and the rules file.
 

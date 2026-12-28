@@ -1,6 +1,6 @@
 # W0-04: Add the score, payout, fact sheet and reading contracts
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** The rule engine, payout simulation, composer and critic share typed models, so they can be built in parallel.
 

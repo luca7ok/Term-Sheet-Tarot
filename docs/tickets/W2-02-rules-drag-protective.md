@@ -24,6 +24,7 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 - `in` and `not in` accept only a constant on the left and an attribute on the right.
 - Pay-to-play as its own clause and founder vesting are not covered: they have no schema and no gold labels.
 - Set `worse_than_benchmark` and `deviations` with the W1-01 code. Do not add a second definition.
+- Add these attributes to the quote check from W1-12.
 
 ## Edge cases and failure states to test
 
@@ -38,6 +39,7 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 - [ ] Each benchmark clause has no deviations and is not worse than the benchmark.
 - [ ] Founder-friendly differences are listed in `deviations` but are not worse: all three holders with carve-outs (10), and an empty veto set with a majority (5).
 - [ ] Worse: preferred-only drag-along with carve-outs (40), and a supermajority with all seven matters (30).
+- [ ] A veto matter or trigger holder that its quote does not name is `needs_review`.
 
 ## Dependencies
 
@@ -50,6 +52,7 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 - [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses`
 - [W2-05](W2-05-draw-spread.md) Draw the three-card spread
 - [W2-15](W2-15-d4-training-export.md) Export D4 extraction training data with a seed guard
+- [W3-16](W3-16-run-e8.md) Run E8: test the ontology and the risk scores
 
 ## Done when
 

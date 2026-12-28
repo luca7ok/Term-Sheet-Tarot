@@ -1,6 +1,6 @@
 # W0-01: Add mypy to the gates and add the project dependencies
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** `bash scripts/verify.sh` and CI also run `mypy src/`, and the current code passes with no suppressions. Later tickets can then use one done rule. It also adds every dependency that later tickets need, so no other ticket has to edit `pyproject.toml`.
 

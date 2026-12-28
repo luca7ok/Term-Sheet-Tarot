@@ -21,6 +21,7 @@ From `docs/arhitecture.md`, read only: §5, "Retrieval pipeline" bullet, and §6
 - Leave out the document the clause came from.
 - Report counts ("6 of the 20 filings searched"). Do not claim a market frequency.
 - Append the new tool names to the expected set in `test_tools_listed`. This is approved. Do not remove or weaken any assertion.
+- The orchestrator uses this tool when the server lists it, so W2-13 does not wait for this ticket. The precedent questions of G2 (W3-08) can be answered only with it.
 
 ## Edge cases and failure states to test
 
@@ -35,11 +36,9 @@ From `docs/arhitecture.md`, read only: §5, "Retrieval pipeline" bullet, and §6
 **Blocked by:**
 
 - [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces
-- [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking
+- [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking, and run E2
 
-**Blocks:**
-
-- [W2-13](W2-13-orchestrator-agent.md) Add the orchestrator agent
+**Blocks:** nothing in Waves 0 to 3
 
 ## Done when
 

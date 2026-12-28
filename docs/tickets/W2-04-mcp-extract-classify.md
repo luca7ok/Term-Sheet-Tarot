@@ -39,6 +39,7 @@ From `docs/arhitecture.md`, read only: §6.2, and the Missing Evidence row of th
 **Blocks:**
 
 - [W2-13](W2-13-orchestrator-agent.md) Add the orchestrator agent
+- [W2-14](W2-14-tutor-agent.md) Answer follow-up questions with the tutor agent
 
 ## Done when
 

@@ -1,6 +1,6 @@
 # W1-06: Verify a paragraph and fall back after three failures
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** No paragraph reaches the user unless it passes every check. After three failed regenerations the user gets the template paragraph, marked as a fallback.
 

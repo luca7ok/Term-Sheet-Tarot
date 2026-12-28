@@ -45,7 +45,16 @@ From `docs/arhitecture.md`, read only: §8.3 only.
 
 **Blocks:**
 
-- [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking
+- [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking, and run E2
+- [W3-03](W3-03-run-e3.md) Run E3: regex, untuned model and LoRA A
+- [W3-04](W3-04-run-e0-ocr-critic.md) Run E0, the OCR check and the critic test
+- [W3-05](W3-05-run-e5-narration.md) Run the E5 narration comparison
+- [W3-07](W3-07-unanswerable-test.md) Test that the system admits when the answer is not there
+- [W3-09](W3-09-llm-judge.md) Grade G2 answers with a judge model that people have checked
+- [W3-11](W3-11-run-e4.md) Run E4: the agent against a fixed pipeline
+- [W3-12](W3-12-run-e7.md) Run E7: set the Shieldstral thresholds
+- [W3-15](W3-15-run-e6.md) Run E6: test the market forecast on past quarters
+- [W3-16](W3-16-run-e8.md) Run E8: test the ontology and the risk scores
 
 ## Done when
 

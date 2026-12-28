@@ -1,6 +1,6 @@
 # W1-02: Simulate the payout for one preferred series
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** Given an exit value and one series' terms, code computes what the series and common receive, next to the 1x non-participating benchmark.
 
@@ -39,7 +39,7 @@ From `docs/arhitecture.md`, read only: §3.3, "Payout simulation" paragraph only
 
 - [W1-05](W1-05-card-and-template.md) Build the fact sheet, card and template paragraph
 - [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces
-- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table and exit uncertainty
+- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table
 
 ## Done when
 
