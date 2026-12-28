@@ -14,6 +14,7 @@ from tarot.schemas.extraction import (
     Evidence,
     ExtractedClause,
     LiquidationPreferenceAttributes,
+    StatedSeniority,
 )
 from tarot.schemas.status import AttributeConflict, Status
 from tarot.slice.extract import extract_span
@@ -23,6 +24,8 @@ _FALLBACK_QUERY = "What liquidation preference do the holders of preferred stock
 _FALLBACK_HITS = 5
 _SECTION_NUMBER = re.compile(r"(?:section )?(\d+(?:\.\d+)*)", re.IGNORECASE)
 _STOCK_SUFFIX = re.compile(r"( (preferred|stock|shares))+$")
+_EQUAL_RANK = StatedSeniority.pari_passu_with_preferred
+_COMPATIBLE_SENIORITY = {StatedSeniority.senior_to_common, _EQUAL_RANK}
 
 
 def _names_the_clause(title: str) -> bool:
@@ -44,6 +47,10 @@ def _series_key(series: str | None) -> str | None:
     return _STOCK_SUFFIX.sub("", " ".join(series.casefold().split()))
 
 
+def _differ(values: set[Any]) -> bool:
+    return len(values) > 1 and values != _COMPATIBLE_SENIORITY
+
+
 def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
     stated: dict[str, list[tuple[Any, Evidence]]] = {}
     for clause in clauses:
@@ -54,11 +61,14 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
     evidence: dict[str, Evidence] = {}
     conflicts: list[AttributeConflict] = []
     for name, found in stated.items():
-        if len({value for value, _ in found}) > 1:
+        if _differ({value for value, _ in found}):
             pairs = tuple((value, item.span) for value, item in found)
             conflicts.append(AttributeConflict(attribute=name, pairs=pairs))
         else:
-            values[name], evidence[name] = found[0]
+            # equal rank is the value that says how the preferred series rank
+            values[name], evidence[name] = next(
+                (pair for pair in found if pair[0] == _EQUAL_RANK), found[0]
+            )
 
     cap, participating = "participation_cap_multiple", "participating"
     cap_contradicted = cap in values and values.get(participating) is False

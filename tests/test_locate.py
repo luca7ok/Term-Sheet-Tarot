@@ -369,29 +369,71 @@ def test_a_cap_or_non_participation_alone_is_kept(
     assert clause.attributes.model_dump(exclude_none=True) == {name: value}
 
 
-def test_only_the_conflicting_attribute_becomes_null(tmp_path: Path) -> None:
-    senior = "Section 4.1 Liquidation. Series A receives one times its price before the common."
-    equal = "Section 4.2 Liquidation Preference. Series A Preferred Stock ranks equally."
-    document = Document(tmp_path, senior, equal)
+SENIOR = "Section 4.1 Liquidation. Series A receives one times its price before the common."
+SENIOR_REPLY = A_1X_REPLY | {"seniority": quoted("senior_to_common", "before the common")}
+EQUAL = "Section 4.2 Liquidation Preference. Series A Preferred Stock ranks equally."
+EQUAL_REPLY = {
+    "series": "Series A",
+    "seniority": quoted("pari_passu_with_preferred", "ranks equally"),
+}
+PRIOR = "Section 4.3 Liquidation Rights. Series A is senior to all prior preferred stock."
+PRIOR_REPLY = {
+    "series": "Series A",
+    "seniority": quoted("senior_to_prior_preferred", "senior to all prior preferred stock"),
+}
+SENIORITY_REPLIES = {
+    "before the common": SENIOR_REPLY,
+    "ranks equally": EQUAL_REPLY,
+    "senior to all prior": PRIOR_REPLY,
+}
 
-    (clause,) = document.extract(
-        {
-            "one times": A_1X_REPLY
-            | {"seniority": quoted("senior_to_common", "before the common")},
-            "ranks equally": {
-                "series": "Series A",
-                "seniority": quoted("pari_passu_with_preferred", "ranks equally"),
-            },
-        }
-    )
+
+@pytest.mark.parametrize("sections", [(SENIOR, EQUAL), (EQUAL, SENIOR)])
+def test_ranking_before_the_common_and_equally_with_preferred_are_compatible(
+    tmp_path: Path, sections: tuple[str, ...]
+) -> None:
+    document = Document(tmp_path, *sections)
+
+    (clause,) = document.extract(SENIORITY_REPLIES)
+
+    assert clause.status is Status.ok
+    assert clause.attributes.model_dump(exclude_none=True) == {
+        "multiple": 1.0,
+        "seniority": "pari_passu_with_preferred",
+    }
+    assert clause.conflicts == ()
+    assert clause.evidence["seniority"].span == document.span_of("ranks equally")
+    assert len(clause.spans) == 2
+
+
+def test_only_the_conflicting_seniority_becomes_null(tmp_path: Path) -> None:
+    equal = EQUAL.replace("ranks equally", "receives one times its price and ranks equally")
+    document = Document(tmp_path, equal, PRIOR)
+
+    (clause,) = document.extract(SENIORITY_REPLIES | {"ranks equally": A_1X_REPLY | EQUAL_REPLY})
 
     assert clause.status is Status.conflict_detected
     assert clause.attributes.model_dump(exclude_none=True) == {"multiple": 1.0}
     (conflict,) = clause.conflicts
     assert conflict.attribute == "seniority"
     assert conflict.pairs == (
+        ("pari_passu_with_preferred", document.span_of("ranks equally")),
+        ("senior_to_prior_preferred", document.span_of("senior to all prior preferred stock")),
+    )
+
+
+def test_a_compatible_pair_does_not_hide_a_third_seniority(tmp_path: Path) -> None:
+    document = Document(tmp_path, SENIOR, EQUAL, PRIOR)
+
+    (clause,) = document.extract(SENIORITY_REPLIES)
+
+    assert clause.status is Status.conflict_detected
+    assert clause.attributes.seniority is None
+    (conflict,) = clause.conflicts
+    assert conflict.pairs == (
         ("senior_to_common", document.span_of("before the common")),
         ("pari_passu_with_preferred", document.span_of("ranks equally")),
+        ("senior_to_prior_preferred", document.span_of("senior to all prior preferred stock")),
     )
 
 
