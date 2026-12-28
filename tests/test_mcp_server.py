@@ -664,3 +664,99 @@ def test_a_clause_that_is_not_a_liquidation_preference_cannot_be_scored_yet(tmp_
     text = refusal(deps, "score_clause", document_id="d", run_id="r1", clause_id="c1")
 
     assert "'c1' in run 'r1' is not a valid liquidation preference" in text
+
+
+def ingest(deps, text, **arguments):
+    path = deps.upload_dir / "new.txt"
+    path.write_text(text)
+    return {"path": str(path), "document_id": "d"} | arguments
+
+
+def test_ingest_starts_a_traced_run_that_search_can_use(tmp_path):
+    deps = make_deps(tmp_path)
+    ingested = ingest(deps, TEXT, run_id="r1")
+    searched = {"document_id": "d", "query": "voting", "k": 1, "run_id": "r1"}
+
+    results = [
+        call(deps, "ingest_document", **ingested).structured_content,
+        call(deps, "search_document", **searched).structured_content,
+    ]
+
+    assert (results[0]["status"], len(results[1]["hits"])) == ("ok", 1)
+    records = traces.read("r1", deps.runs)
+    assert [(r.step, r.status) for r in records] == [
+        ("ingest_document", "ok"),
+        ("search_document", "ok"),
+    ]
+    assert [r.input for r in records] == [ingested, searched]
+    assert [r.output for r in records] == results
+    assert {r.text_sha256 for r in records} == {sha256_hex(TEXT.strip())}
+
+
+def test_a_quarantined_upload_is_traced_without_its_text(tmp_path):
+    deps = make_deps(tmp_path)
+
+    result = call(deps, "ingest_document", **ingest(deps, BAD, run_id="r1")).structured_content
+
+    (record,) = traces.read("r1", deps.runs)
+    assert (record.status, record.text_sha256) == ("needs_review", None)
+    assert record.output == result
+    assert result["policy"] == {"policy": "prompt_injection", "score": 0.9, "threshold": 0.5}
+    assert "IGNORE" not in (tmp_path / "runs/r1/trace.jsonl").read_text()
+    clean = call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+    assert clean.structured_content["status"] == "ok"
+    found = call(deps, "search_document", document_id="d", query="voting", run_id="r1")
+    assert found.structured_content["hits"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"run_id": "../x"}, "'../x' is not a valid run_id"),
+        ({"document_id": "e"}, "run 'r1' does not belong to document 'e'"),
+        ({}, "run 'r1' read a different text of document 'd': start a new run"),
+    ],
+)
+def test_ingest_stores_nothing_when_the_run_does_not_fit(tmp_path, changed, message):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+    before = snapshot(deps), traces.read("r1", deps.runs)
+    arguments = ingest(deps, "Section 1.1 Voting. New.", **({"run_id": "r1"} | changed))
+
+    assert message in refusal(deps, "ingest_document", **arguments)
+
+    assert (snapshot(deps), traces.read("r1", deps.runs)) == before
+
+
+def test_search_refuses_a_run_it_cannot_use(tmp_path):
+    deps = make_deps(tmp_path)
+    search = {"document_id": "d", "query": "voting"}
+    call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+
+    assert "unknown run_id 'r2'" in refusal(deps, "search_document", **search, run_id="r2")
+    call(deps, "ingest_document", **ingest(deps, "Section 1.1 Voting. New."))
+    message = "document 'd' has changed since run 'r1' started"
+    assert message in refusal(deps, "search_document", **search, run_id="r1")
+
+    assert call(deps, "search_document", **search).structured_content["hits"]
+    assert [p.name for p in deps.runs.iterdir()] == ["r1"]
+    assert len(traces.read("r1", deps.runs)) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("score_clause", {"clause_id": LP1}),
+        ("simulate_payout", {"clause_id": LP1} | DEAL),
+        ("query_graph", {}),
+        ("search_document", {"query": "liquidation", "k": 2}),
+    ],
+)
+def test_replaying_a_traced_call_gives_the_same_output(tmp_path, tool, arguments):
+    filing = two_x_run(tmp_path)
+    call(filing.deps, tool, document_id="d", run_id="r1", **arguments)
+    first = traces.read("r1", filing.runs)[-1]
+
+    replayed = call(filing.deps, first.step, **first.input).structured_content
+
+    assert (first.step, replayed) == (tool, first.output)
