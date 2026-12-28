@@ -1,5 +1,4 @@
 import os
-import re
 from enum import StrEnum
 from math import exp
 from typing import Any
@@ -43,7 +42,7 @@ PROMPTS = {  # (instruction, query); "yes" means a violation
     ),
 }
 
-PROMPT_FIELD = re.compile(r"<\s*(instruct|query|document)\s*>", re.IGNORECASE)
+NO_TAGS = str.maketrans("<>", "[]")
 YES = {"yes", "yes.", '"yes"', "'yes'"}
 NO = {"no", "no.", '"no"', "'no'"}
 WINDOW_CHARS = 8000  # about 2k tokens; long documents make the model less reliable
@@ -62,7 +61,7 @@ def violation_score(top_logprobs: list[dict[str, Any]]) -> float:
         raise ValueError(f"not log probabilities: {invalid}")
     yes = [logprob for token, logprob in found if token in YES]
     no = [logprob for token, logprob in found if token in NO]
-    if not yes and not no:
+    if max(yes + no, default=LOGPROB_FLOOR) <= LOGPROB_FLOOR:
         # the model card's helper returns 0.5 here, which would look like a real score
         raise PolicyError("the reply holds neither yes nor no")
     p_yes, p_no = exp(max(yes + [LOGPROB_FLOOR])), exp(max(no + [LOGPROB_FLOOR]))
@@ -97,7 +96,7 @@ def check_policy(text: str, policy: Policy, http: httpx.Client | None = None) ->
 def _score_window(http: httpx.Client, window: str, policy: Policy) -> float:
     url = f"{os.environ.get('TAROT_POLICY_URL', DEFAULT_URL).rstrip('/')}/chat/completions"
     instruct, query = PROMPTS[policy]
-    document = PROMPT_FIELD.sub(r"[\1]", window)  # the text must not forge our prompt fields
+    document = window.translate(NO_TAGS)  # the text must not forge our prompt fields
     body = {
         "model": MODEL,
         "messages": [

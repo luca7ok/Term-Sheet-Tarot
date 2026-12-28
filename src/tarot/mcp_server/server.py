@@ -76,7 +76,7 @@ class GraphResult(TarotModel):
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     deps = cache(deps_factory)  # lazy: query_graph never loads torch
-    # shortcut: async tools keep sqlite on one thread but block the loop while embedding
+    # shortcut: async tools keep sqlite on one thread but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
