@@ -1,6 +1,7 @@
 import hashlib
 import re
 import subprocess
+from decimal import Decimal
 from pathlib import Path
 
 import anyio
@@ -82,6 +83,7 @@ def test_tools_listed(tmp_path):
             "search_document",
             "query_graph",
             "score_clause",
+            "simulate_payout",
         }
 
     session(tmp_path, body)
@@ -497,3 +499,78 @@ def test_interleaved_runs_and_a_repeated_run_use_their_own_newest_clause(tmp_pat
     assert [score("r1"), score("r2"), score("r1")] == [70, 50, 70]
     filing.run(run_id="r1")
     assert score("r1") == 50
+
+
+DEAL = {"exit_value": "10000000", "invested": "2000000", "ownership": "0.2"}
+PAYOUT_CALL = {"document_id": "d", "run_id": "r1", "clause_id": LP1} | DEAL
+
+
+def test_simulate_payout_uses_the_extracted_terms_and_the_callers_deal(tmp_path):
+    filing = two_x_run(tmp_path)
+
+    result = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert (result["status"], result["reason"]) == ("ok", None)
+    paid = {holder: Decimal(value) for holder, value in result["result"]["payouts"].items()}
+    assert paid == {"Series A": 5_200_000, "common": 4_800_000}
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("simulate_payout", LP1, "ok")
+    assert (record.input, record.output) == (PAYOUT_CALL, result)
+
+
+SERIES_B = "Section 4.1 Liquidation. Series B Preferred Stock receives one times and no more."
+SERIES_B_REPLY = ONE_X_REPLY | {"series": "Series B"}
+OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
+
+
+@pytest.mark.parametrize(
+    ("replies", "status", "reason"),
+    [
+        ({"one times": SERIES_B_REPLY, "two times": TWO_X_REPLY}, "needs_review", OTHER_PREFERRED),
+        (
+            {"one times": SERIES_B_REPLY | {"multiple": quoted(1, "no")}, "two times": TWO_X_REPLY},
+            "needs_review",
+            OTHER_PREFERRED,
+        ),
+        (
+            {"two times": TWO_X_REPLY | {"seniority": quoted("pari_passu_with_preferred", "then")}},
+            "needs_review",
+            OTHER_PREFERRED,
+        ),
+        (
+            {"two times": {"participating": TWO_X_REPLY["participating"]}},
+            "needs_review",
+            "multiple is not stated",
+        ),
+        ({}, "missing_evidence", None),
+    ],
+)
+def test_a_payout_that_would_be_wrong_is_not_simulated(tmp_path, replies, status, reason):
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert (result["status"], result["reason"]) == (status, reason)
+    assert result["result"] is None
+    assert traces.read("r1", filing.runs)[-1].status == status
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"exit_value": "ten"}, "exit_value: 'ten' is not a number"),
+        ({"exit_value": "NaN"}, "exit_value: Input should be a finite number"),
+        ({"invested": "-1"}, "invested: Input should be greater than or equal to 0"),
+        ({"ownership": "1.01"}, "ownership: Input should be less than or equal to 1"),
+        ({"exit_value": 10000000.1}, "Input should be a valid string"),
+        ({"run_id": "r2"}, "unknown run_id 'r2'"),
+    ],
+)
+def test_simulate_payout_refuses_a_bad_deal_number(tmp_path, changed, message):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+
+    assert message in refusal(filing.deps, "simulate_payout", **(PAYOUT_CALL | changed))
+
+    assert trace_bytes(filing) == before
