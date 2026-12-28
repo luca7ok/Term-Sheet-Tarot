@@ -9,17 +9,18 @@
 - Create `src/tarot/schemas/forecast.py`: `QuantileForecast`
 - Create `src/tarot/forecasting/__init__.py` and `src/tarot/forecasting/market.py`
 - Modify `src/tarot/mcp_server/server.py`
+- Modify `pyproject.toml` and `uv.lock`: the `forecast` extra (approved)
 - Create `data/market/README.md`: the CSV schema below, for the person who transcribes the real figures
 - Create `tests/fixtures/market_sources.csv`: small synthetic data in the same schema
 - Create `tests/test_forecast_market.py`; modify `tests/test_mcp_server.py`
 
 ## Read
 
-From `docs/arhitecture.md`, read only: §7.1 (Forecasting row), §7.2 (Timestral row) and the D5 row of §1.3.
+From `docs/arhitecture.md`, read only: §7.1 (Forecasting row), §7.2 (CPU row) and the D5 row of §1.3.
 
 ## Rules
 
-- Timestral-209M is `[Unverified]`, and its package comes from the `forecast` extra in W0-01. Read the model card first and confirm the quantile output. If W0-01 left it out, build everything around the injected function and ask before going further. Do not swap models silently.
+- W0-01 left the Timestral package out, so this ticket adds it as a new `forecast` extra. The code is at `github.com/mistralai/timestral`, the weights at `mistralai/Timestral-209M`. Confirm the install command and the quantile output in the repository and model card first. Do not swap models silently.
 - The real file is `data/market/sources.csv`. The user transcribes it by hand from the PitchBook-NVCA and Carta reports. **Do not create it, and never fill it with synthetic or guessed figures.** The path is a parameter, and tests pass the fixture.
 - CSV header, in this exact order: `series_id,quarter,value,unit,source_url`. UTF-8, one row per series and quarter.
 - `series_id`: lowercase letters, digits and underscores, for example `median_pre_money_series_a`, `down_round_share`, `participating_pref_share`, `full_ratchet_share`.
@@ -30,6 +31,7 @@ From `docs/arhitecture.md`, read only: §7.1 (Forecasting row), §7.2 (Timestral
 - Inject the model as a function, like `Embedder`, so tests need no download.
 - Pin the model revision and record it in the result.
 - Append the new tool names to the expected set in `test_tools_listed`. This is approved. Do not remove or weaken any assertion.
+- CI does not install the `forecast` extra. Run the real model once by hand and record the output in the PR.
 
 ## Edge cases and failure states to test
 
@@ -42,6 +44,10 @@ From `docs/arhitecture.md`, read only: §7.1 (Forecasting row), §7.2 (Timestral
 - [ ] The seasonal naive baseline matches a hand-computed example.
 - [ ] The model runs on CPU even when a GPU is present.
 
+## What a person must do
+
+The owner transcribes `data/market/sources.csv`. Without it the Future card says "Insufficient data". The code and tests do not wait for it.
+
 ## Dependencies
 
 **Blocked by:**
@@ -51,8 +57,9 @@ From `docs/arhitecture.md`, read only: §7.1 (Forecasting row), §7.2 (Timestral
 
 **Blocks:**
 
+- [W2-05](W2-05-draw-spread.md) Draw the three-card spread
 - [W2-08](W2-08-forecast-runway.md) Forecast company runway from KPIs
-- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table and exit uncertainty
+- [W3-15](W3-15-run-e6.md) Run E6: test the market forecast on past quarters
 
 ## Done when
 

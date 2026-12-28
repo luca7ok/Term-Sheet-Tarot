@@ -13,7 +13,7 @@
 
 ## Read
 
-From `docs/arhitecture.md`, read only: §1.2, and the Missing Evidence row of the §2.2 table.
+From `docs/arhitecture.md`, read only: §1.2, §3.7, and the Missing Evidence row of the §2.2 table.
 
 ## Rules
 
@@ -22,6 +22,9 @@ From `docs/arhitecture.md`, read only: §1.2, and the Missing Evidence row of th
 - Under 12 months: do not call the model. Return `missing_evidence` with the reason "Market-only forecast (insufficient KPI history)."
 - No covariates argument. Deck covariates were dropped under §9.
 - Append the new tool names to the expected set in `test_tools_listed`. This is approved. Do not remove or weaken any assertion.
+- The horizon is 24 months for the Future card (W2-05).
+- The orchestrator uses this tool when the server lists it, so W2-13 does not wait for this ticket. If W2-13 has merged, add the 12-month test there.
+- This ticket is on the cut list.
 
 ## Edge cases and failure states to test
 
@@ -38,9 +41,7 @@ From `docs/arhitecture.md`, read only: §1.2, and the Missing Evidence row of th
 - [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors
 - [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral
 
-**Blocks:**
-
-- [W2-13](W2-13-orchestrator-agent.md) Add the orchestrator agent
+**Blocks:** nothing in Waves 0 to 3
 
 ## Done when
 

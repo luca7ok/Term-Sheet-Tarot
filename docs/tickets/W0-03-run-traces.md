@@ -1,6 +1,6 @@
 # W0-03: Write and read run traces under `runs/<run_id>/`
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** Any step can record its input, output and status under an explicit `run_id`, and any later step or tool can read it back. There is no hidden session state.
 

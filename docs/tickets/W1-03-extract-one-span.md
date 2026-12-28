@@ -1,6 +1,6 @@
 # W1-03: Extract a liquidation preference from one span with checked evidence
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** Given a clause span, the untuned Qwen model returns attributes with verbatim quotes. Code finds each quote in the source and rejects any that is not there.
 
@@ -43,7 +43,8 @@ From `docs/arhitecture.md`, read only: §3.2, and the Failed Check (Schema / Ext
 **Blocks:**
 
 - [W1-04](W1-04-locate-and-merge.md) Handle a missing clause and conflicting clauses
-- [W2-19](W2-19-serving.md) Serve the base model, adapters and Shieldstral on one GPU
+- [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value
+- [W2-19](W2-19-serving.md) Serve the models on the inference machines
 
 ## Done when
 

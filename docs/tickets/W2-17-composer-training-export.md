@@ -1,8 +1,8 @@
-# W2-17: Export composer training data
+# W2-17: Export narration prompts for LoRA B
 
 **Status:** ready-for-agent
 
-**What to build:** `python -m tarot.synthetic export-composer` writes fact sheets with their correct template paragraphs, for the LoRA B notebook to paraphrase and train on.
+**What to build:** `python -m tarot.synthetic export-composer` writes narration prompts for every card and orientation, for the LoRA B notebook to generate from and train on.
 
 ## Files
 
@@ -16,17 +16,17 @@ From `docs/arhitecture.md`, read only: §3.4 and §1.3 ("Leakage invariant").
 
 ## Rules
 
-- Build fact sheets from synthetic clauses with the real rule engine, payout and card code.
-- Each line holds the W2-12 composer prompt, the template paragraph, the numbers and quotes that must survive paraphrasing, the card name, and the seed.
+- Each line holds the W2-12 composer prompt, the suit, rank and orientation, the deny list version and the seed. Import the prompt; do not copy it.
+- No clause, number, quote or other deal fact appears in any line.
+- There are only 60 combinations (3 suits, 10 ranks, 2 orientations). Write several lines for each, and mark whole combinations as train or validation, so validation tests cards the model has not seen.
 - Use the same seed guard as W2-15.
-- Payout inputs are drawn from the seed and recorded.
+- Export the deny list with the file, because the notebook cannot import `tarot`.
 
 ## Edge cases and failure states to test
 
 - [ ] Seed boundary: 99999 is accepted, 100000 is rejected and writes no file.
-- [ ] Every template paragraph passes checks 1 to 5 of the critic.
-- [ ] Upright and reversed cards both appear, for all three positions.
-- [ ] "Insufficient data" positions are not exported, because no model writes them.
+- [ ] All 60 combinations appear, and none is in both train and validation.
+- [ ] Every prompt equals the one W2-12 builds for that card.
 - [ ] The same seed gives a byte-identical file.
 
 ## Dependencies

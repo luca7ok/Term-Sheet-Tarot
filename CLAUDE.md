@@ -8,23 +8,23 @@
 
 ## Architecture & Pointers
 - Full spec: `docs/arhitecture.md` — **never read the whole file**; read only the section referenced by your ticket.
-- UI design system: `DESIGN.md` (load only for UI work).
-- Scoped rules live in `.claude/rules/` and load automatically by path.
+- Any work on the web page: read `DESIGN.md` first. W2-25 creates it.
 
 ## Hard Architectural Invariants (Never Violate)
-1. **LLM reads, deterministic code judges.** LLMs only extract attributes, extract deck covariates, and narrate grounded prose. Deterministic Python computes `score_clause`, `query_graph`, `draw_spread`, `simulate_payout`, and `verify_reading`. Never let an LLM compute a score, payout, card, or forecast number.
+1. **LLM reads, deterministic code judges.** An LLM extracts attributes, picks tools, words follow-up answers that the critic checks, and writes card narration that carries no facts. Python computes every score, payout, card, forecast input and check, and templates state every fact in a reading.
 2. **No raw `eval()`.** Rule-engine conditions (`rules/*.yaml`) must run through a restricted AST whitelist (`and`/`or`/`not`, comparisons, `is not None`), with explicit guards for nullable attributes.
-3. **Single source of truth for contracts.** Shared Pydantic v2 models in `src/schemas/` govern PydanticAI agents, the stateless MCP server (`2026-07-28` spec), and SQLite/trace storage (`runs/<run_id>/`).
-4. **Stateless tools.** Every MCP tool takes explicit handles (`document_id`, `run_id`). Zero hidden session state.
+3. **Single source of truth for contracts.** Shared Pydantic v2 models in `src/tarot/schemas/` govern the agents, the stateless MCP server, the web API and SQLite/trace storage (`runs/<run_id>/`).
+4. **Stateless tools.** Every MCP tool takes explicit handles (`document_id`, `run_id`) and loads clause values from the run. A caller supplies a value only through `confirm_value` or a deal-number input, and it is recorded as user-supplied.
 5. **Strict failure-path contract (§2.2).** Never fabricate attributes or silently resolve conflicts:
    - Missing clause/term → 1 fallback lookup, then `status="missing_evidence"` (no score/card).
-   - Conflicting spans/values → `status="conflict_detected"`, log both `(value, span)` pairs, halt auto-scoring.
-   - Evidence quote not a verbatim substring of the source span → retry once, then `status="needs_review"`.
-   - Malformed cap table/KPI sheet → reject with explicit row/column errors; never coerce or guess.
+   - Conflicting values → `status="conflict_detected"`, log every `(value, source)` pair, halt scoring until `confirm_value` records the user's choice.
+   - Quote not verbatim in its span, or contradicting its value → retry once, then `status="needs_review"`.
+   - Key number from an OCR page where the second reader disagrees → `status="needs_review"`.
+   - Malformed cap table/KPI sheet → reject with row/column errors. A renamed column may be mapped once the user confirms it; cell values are taken exactly as written.
    - KPI history `< 12` months → explicitly fall back to `forecast_market` only.
    - Critic verifier fails → max 3 targeted regenerations, then deterministic template fallback.
-6. **Data & leakage hygiene.** D4 synthetic training uses `seed < 100000`; G3 evaluation uses `seed >= 100000`. Never tune on locked test sets in `data/golden/`.
-7. **Security & hardware.** Uploaded text is untrusted data (screened by Shieldstral before indexing); educational risk summary only, never legal advice. Serving targets 1× 24 GB GPU with $0 external LLM APIs (Timestral on CPU; card art and eval judge offline).
+6. **Data & leakage hygiene.** D4 training uses `seed < 100000`; G3 uses `seed >= 100000`. The 30 G1 filings and the G3 filings stay out of training data. Locked test sets in `data/golden/` are for final runs only.
+7. **Security & hardware.** Document text is untrusted: Shieldstral screens uploads and crawled filings, including OCR text, before storage. Output is an educational risk summary, never legal advice. The running app calls only self-hosted models; Claude is limited to offline data preparation and never sees an upload. Machine layout: §7.2.
 
 ## Quality Bar
 - Treat this as production legal-fintech software, not a student demo. No TODO stubs, no silent `except Exception`, no `# type: ignore`, `# noqa`, or `pytest.mark.skip` to force green checks.
@@ -33,5 +33,5 @@
 
 ## Protected Paths (Ask Before Editing)
 - `data/golden/**`
-- `pyproject.toml`, `ruff.toml`, `.claude/hooks/**`
+- `pyproject.toml` (a ticket that names a dependency may add it), `ruff.toml`, `.claude/hooks/**`
 - Existing test assertions (unless fixing a verified bug in the test itself)

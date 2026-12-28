@@ -25,6 +25,7 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 - Keep the attribute names from the ontology: `method`, `pay_to_play`; `investor_seats`, `common_seats`, `independent_seats`. All are nullable here.
 - `investor_majority` is a named derived value computed in Python: investor seats outnumber all other seats. It is null if any seat count is null. Do not add arithmetic to the evaluator.
 - Set `worse_than_benchmark` and `deviations` with the W1-01 code. Do not add a second definition.
+- Add these attributes to the quote check from W1-12.
 
 ## Edge cases and failure states to test
 
@@ -38,6 +39,7 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 - [ ] Founder-friendly differences are listed in `deviations` but are not worse: broad-based with pay-to-play (15), and a 1/2/1 board (10).
 - [ ] Worse: narrow-based (35), full ratchet with pay-to-play (40), and a 1/2/0 board (20, because the missing independent seat adds points).
 - [ ] A 3/2/1 board (20) has a deviation but is not worse.
+- [ ] A quote that contradicts its value, such as "broad-based" with `full_ratchet`, or "two directors" with 3, is `needs_review`.
 
 ## Dependencies
 
@@ -45,6 +47,8 @@ From `docs/arhitecture.md`, read only: §3.6 (extension order). Use `src/tarot/o
 
 - [W1-01](W1-01-rule-engine.md) Score a liquidation preference with the restricted rule engine
 - [W1-04](W1-04-locate-and-merge.md) Handle a missing clause and conflicting clauses
+- [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value
+- [W1-13](W1-13-conflict-rules.md) Fix the unnamed-series and seniority conflict rules
 
 **Blocks:**
 

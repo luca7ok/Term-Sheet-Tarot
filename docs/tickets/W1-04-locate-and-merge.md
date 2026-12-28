@@ -1,6 +1,6 @@
 # W1-04: Handle a missing clause and conflicting clauses
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** For a whole document, the slice finds the liquidation preference, tries one fallback lookup if it is not found, and reports a conflict instead of choosing between two values.
 
@@ -39,6 +39,7 @@ From `docs/arhitecture.md`, read only: §2.2, Missing Evidence and Conflicting E
 **Blocks:**
 
 - [W1-07](W1-07-slice-cli.md) Run the liquidation preference slice end to end
+- [W1-13](W1-13-conflict-rules.md) Fix the unnamed-series and seniority conflict rules
 - [W2-01](W2-01-rules-anti-dilution-board.md) Extract and score anti-dilution and board composition
 
 ## Done when

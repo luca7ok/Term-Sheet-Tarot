@@ -43,8 +43,9 @@ From `docs/arhitecture.md`, read only: §1.3, D4 and D2 rows and "Leakage invari
 
 **Blocks:**
 
-- [W2-16](W2-16-notebook-lora-a.md) Write the LoRA A training notebook
-- [W2-17](W2-17-composer-training-export.md) Export composer training data
+- [W2-17](W2-17-composer-training-export.md) Export narration prompts for LoRA B
+- [W2-32](W2-32-varied-training-data.md) Make the training data more varied
+- [W3-02](W3-02-reading-ocr-test-sets.md) Build the readings, planted-error and OCR test sets
 
 ## Done when
 
