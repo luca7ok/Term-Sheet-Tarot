@@ -47,7 +47,7 @@ PROMPTS = {
     ),
 }
 
-ESCAPE_PROMPT_TAGS = str.maketrans("<>", "[]")
+ESCAPE_PROMPT_TAGS = str.maketrans("<>[]", "()()")  # [INST] is Mistral chat syntax
 YES = {"yes", "yes.", '"yes"', "'yes'"}
 NO = {"no", "no.", '"no"', "'no'"}
 WINDOW_CHARS = 8000  # the model is less reliable on very long documents

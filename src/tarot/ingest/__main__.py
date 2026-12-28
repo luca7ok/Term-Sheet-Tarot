@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> None:
         if docs:
             _index(args, docs, edgar)
     except PolicyError as error:
-        raise SystemExit(f"Policy service unavailable: {error}") from error
+        raise SystemExit(f"Policy service unavailable at {i}: {error}") from error
     finally:
         for line in flagged:
             print(line)

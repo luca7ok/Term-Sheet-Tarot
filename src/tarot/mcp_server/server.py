@@ -86,7 +86,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
         IDs of other documents, and any ID starting with "edgar-", are refused.
         If the screen flags the file as a prompt injection, the server moves it to quarantine and
-        stores nothing. The status is then "quarantined", and policy holds the score."""
+        stores nothing. The status is then "quarantined", and policy holds the score.
+        If already_stored is also true, the older copy is still stored and searchable."""
         d = deps()
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
