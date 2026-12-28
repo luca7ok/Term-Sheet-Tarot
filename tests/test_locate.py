@@ -161,9 +161,16 @@ def test_spellings_of_one_series_share_a_group_named_by_the_first(
     assert (clause.status, clause.series) == (Status.conflict_detected, "Series A")
 
 
-@pytest.mark.parametrize("other_series", [None, "Series A-1", "Series A-1 Preferred Stock"])
+@pytest.mark.parametrize(
+    ("other_series", "status"),
+    [
+        (None, Status.needs_review),
+        ("Series A-1", Status.ok),
+        ("Series A-1 Preferred Stock", Status.ok),
+    ],
+)
 def test_an_unnamed_or_different_series_is_never_merged_into_another(
-    tmp_path: Path, other_series: str | None
+    tmp_path: Path, other_series: str | None, status: Status
 ) -> None:
     other = (
         f"Section 4.2 Liquidation Preference. {other_series} holders receive 1.5 times its price."
@@ -175,8 +182,8 @@ def test_an_unnamed_or_different_series_is_never_merged_into_another(
     )
 
     assert [(c.series, c.status) for c in clauses] == [
-        ("Series A", Status.ok),
-        (other_series, Status.ok),
+        ("Series A", status),
+        (other_series, status),
     ]
 
 

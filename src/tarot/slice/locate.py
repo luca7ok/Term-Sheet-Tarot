@@ -94,6 +94,28 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
     )
 
 
+def _contradict(one: ExtractedClause, other: ExtractedClause) -> bool:
+    theirs = other.attributes.model_dump(exclude_none=True)
+    return any(
+        name in theirs and _differ({value, theirs[name]})
+        for name, value in one.attributes.model_dump(exclude_none=True).items()
+    )
+
+
+def _review_unnamed_differences(clauses: list[ExtractedClause]) -> tuple[ExtractedClause, ...]:
+    contradicted: set[str] = set()
+    for unnamed in (c for c in clauses if c.series is None):
+        for named in (c for c in clauses if c.series is not None):
+            if _contradict(unnamed, named):
+                contradicted |= {unnamed.clause_id, named.clause_id}
+    return tuple(
+        c.model_copy(update={"status": Status.needs_review})
+        if c.status is Status.ok and c.clause_id in contradicted
+        else c
+        for c in clauses
+    )
+
+
 def extract_document(
     document_text: str,
     chunks: Sequence[Chunk],
@@ -147,6 +169,6 @@ def extract_document(
     groups: dict[str | None, list[ExtractedClause]] = {}
     for clause in stated:
         groups.setdefault(_series_key(clause.series), []).append(clause)
-    return tuple(
-        _merge(group, f"{base_id}/{number}") for number, group in enumerate(groups.values(), 1)
+    return _review_unnamed_differences(
+        [_merge(group, f"{base_id}/{number}") for number, group in enumerate(groups.values(), 1)]
     )
