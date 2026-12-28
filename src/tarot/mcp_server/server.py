@@ -12,7 +12,7 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, ValidationError
+from pydantic import Field, JsonValue, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
@@ -184,20 +184,46 @@ def _number(name: str, text: str) -> Decimal:
         raise ToolError(f"{name}: {text!r} is not a number") from error
 
 
-def _trace(d: Deps, run: _Run, step: str, arguments: dict[str, str], result: _ClauseResult) -> None:
+def _trace(
+    d: Deps,
+    step: str,
+    arguments: dict[str, JsonValue],
+    result: TarotModel,
+    *,
+    run_id: str,
+    document_id: str,
+    text_sha256: str | None,
+    status: Status = Status.ok,
+    clause_id: str | None = None,
+) -> None:
     traces.append(
         TraceRecord(
-            run_id=result.run_id,
-            document_id=result.document_id,
-            clause_id=result.clause_id,
+            run_id=run_id,
+            document_id=document_id,
+            clause_id=clause_id,
             step=step,
-            status=result.status,
-            input=dict(arguments),
+            status=status,
+            input=arguments,
             output=result.model_dump(mode="json"),
             created_at=datetime.now(UTC),
-            text_sha256=run.text_sha256,
+            text_sha256=text_sha256,
         ),
         d.runs,
+    )
+
+
+def _trace_clause(
+    d: Deps, run: _Run, step: str, result: _ClauseResult, deal: dict[str, str] | None = None
+) -> None:
+    handles = result.model_dump(include={"document_id", "run_id", "clause_id"})
+    _trace(
+        d,
+        step,
+        handles | (deal or {}),
+        result,
+        **handles,
+        text_sha256=run.text_sha256,
+        status=result.status,
     )
 
 
@@ -312,7 +338,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     async def score_clause_tool(document_id: str, run_id: str, clause_id: str) -> ScoreResult:
         """Score the risk of a clause that the run has already extracted."""
         d = deps()
-        arguments = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
         status, reason, scored = clause.status, None, None
@@ -329,7 +354,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             reason=reason,
             result=scored,
         )
-        _trace(d, run, "score_clause", arguments, result)
+        _trace_clause(d, run, "score_clause", result)
         return result
 
     @mcp.tool(name="simulate_payout", annotations=ToolAnnotations(read_only_hint=True))
@@ -359,7 +384,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 raise ToolError("; ".join(problems)) from error
             except ValueError as error:
                 status, reason = Status.needs_review, str(error)
-        handles = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
         result = PayoutToolResult(
             document_id=document_id,
             run_id=run_id,
@@ -368,7 +392,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             reason=reason,
             result=payout,
         )
-        _trace(d, run, "simulate_payout", handles | deal, result)
+        _trace_clause(d, run, "simulate_payout", result, deal)
         return result
 
     return mcp
