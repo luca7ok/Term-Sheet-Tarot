@@ -187,6 +187,73 @@ def test_an_unnamed_or_different_series_is_never_merged_into_another(
     ]
 
 
+ONE_X = {"multiple": quoted(1, "one times its price")}
+TWO_X = {"multiple": quoted(2, "two times its price")}
+THREE_X = {"multiple": quoted(3, "three times its price")}
+NO_SHARE = {"participating": quoted(False, "shall not participate further")}
+SHARE = {"participating": quoted(True, "shall participate with the common")}
+BEFORE_COMMON = {"seniority": quoted("senior_to_common", "before the common")}
+EQUAL_RANK = {"seniority": quoted("pari_passu_with_preferred", "ranks equally")}
+ABOVE_PRIOR = {"seniority": quoted("senior_to_prior_preferred", "senior to all prior preferred")}
+
+Terms = dict[str, dict[str, object]]
+
+
+def extract_statements(
+    tmp_path: Path, *statements: tuple[str | None, Terms]
+) -> tuple[ExtractedClause, ...]:
+    sections, replies = [], {}
+    for number, (series, terms) in enumerate(statements, 1):
+        quotes = " and ".join(str(term["quote"]) for term in terms.values())
+        sections.append(f"Section 4.{number} Liquidation. {series or 'Each holder'} {quotes}.")
+        replies[f"Section 4.{number} "] = {"series": series, **terms}
+    return Document(tmp_path, *sections).extract(replies)
+
+
+@pytest.mark.parametrize(
+    ("named", "unnamed"),
+    [
+        (ONE_X, ONE_X),
+        (ONE_X, NO_SHARE),
+        (ONE_X | BEFORE_COMMON, EQUAL_RANK),
+        (EQUAL_RANK, ONE_X | BEFORE_COMMON),
+    ],
+    ids=["same", "stated once", "compatible", "compatible, other way"],
+)
+def test_an_unnamed_clause_that_agrees_with_a_named_one_leaves_both_ok(
+    tmp_path: Path, named: Terms, unnamed: Terms
+) -> None:
+    clauses = extract_statements(tmp_path, ("Series A", named), (None, unnamed))
+
+    assert [(c.series, c.status) for c in clauses] == [
+        ("Series A", Status.ok),
+        (None, Status.ok),
+    ]
+    assert [c.evidence.keys() for c in clauses] == [named.keys(), unnamed.keys()]
+
+
+@pytest.mark.parametrize("unnamed_first", [False, True])
+def test_only_the_named_clause_that_differs_needs_review(
+    tmp_path: Path, unnamed_first: bool
+) -> None:
+    statements: list[tuple[str | None, Terms]] = [("Series A", ONE_X), ("Series B", TWO_X)]
+    statements.insert(0 if unnamed_first else 2, (None, TWO_X | NO_SHARE))
+
+    clauses = extract_statements(tmp_path, *statements)
+
+    assert {c.series: c.status for c in clauses} == {
+        "Series A": Status.needs_review,
+        "Series B": Status.ok,
+        None: Status.needs_review,
+    }
+    assert {c.series: c.attributes.multiple for c in clauses} == {
+        "Series A": 1.0,
+        "Series B": 2.0,
+        None: 2.0,
+    }
+    assert [c.clause_id[-1] for c in clauses] == ["1", "2", "3"]
+
+
 BAD_QUOTE = {"series": "Series A", "multiple": quoted(1.5, "not in the block")}
 
 
