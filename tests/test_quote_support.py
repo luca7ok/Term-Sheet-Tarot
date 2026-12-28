@@ -2,6 +2,7 @@ import json
 
 import httpx
 import pytest
+from test_slice import FilingWithFakeModel
 
 from tarot.llm import LlmClient
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause
@@ -162,6 +163,7 @@ def test_participation_must_have_the_polarity_of_the_quote(quote: str, stated: b
         ("shall receive the preference", None, True),
         ("shall receive the preference", None, False),
         ("shall participate, but shall not participate further", None, True),
+        ("an aggregate amount and no more than three times the price", None, False),
     ],
 )
 def test_a_cut_silent_or_mixed_participation_quote_needs_review(
@@ -218,3 +220,49 @@ def test_a_choice_with_no_phrase_or_two_kinds_of_phrase_needs_review(
     name: str, quote: str, text: str | None, value: str
 ) -> None:
     assert not supports(name, value, quote, text)
+
+
+UNSUPPORTED = {MULTIPLE: (3.0, UP_TO_3X)}
+SUPPORTED = {MULTIPLE: (1.0, UP_TO_3X)}
+
+
+def test_a_supported_second_reply_is_ok_and_the_retry_gives_a_fixed_reason() -> None:
+    clause, retry = read(UP_TO_3X, UNSUPPORTED, SUPPORTED)
+
+    assert clause.status is Status.ok
+    assert clause.attributes.multiple == 1.0
+    assert "multiple: the quote does not clearly state this number" in retry[-1]
+    assert "3.0" not in retry[-1] and UP_TO_3X not in retry[-1]
+
+
+def test_two_unsupported_replies_need_review_and_keep_no_value() -> None:
+    clause, retry = read(UP_TO_3X, UNSUPPORTED)
+
+    assert clause.status is Status.needs_review
+    assert clause.attributes.multiple is None
+    assert len(retry) == 1
+
+
+def test_evidence_keeps_the_original_characters_and_null_is_not_checked() -> None:
+    quote = "one\u00a0times the\nOriginal Issue Price"
+    clause, _ = read(f"Pay {quote}.", {MULTIPLE: (1.0, quote)})
+
+    assert clause.status is Status.ok
+    assert clause.evidence[MULTIPLE].quote == quote
+    assert clause.attributes.participating is None
+
+
+def test_an_unsupported_value_gets_no_score_and_no_card(tmp_path) -> None:
+    section = f"Section 4.1 Liquidation. Series A receives {UP_TO_3X}, and no more."
+    reply = {
+        "series": "Series A",
+        "multiple": {"value": 3, "quote": UP_TO_3X},
+        "participating": {"value": False, "quote": "and no more"},
+    }
+    filing = FilingWithFakeModel(tmp_path, {"one times": reply}, section)
+
+    (reading,) = filing.run()
+
+    assert reading.status is Status.needs_review
+    assert (reading.sheet, reading.paragraph) == (None, None)
+    assert filing.steps() == ["extract"]

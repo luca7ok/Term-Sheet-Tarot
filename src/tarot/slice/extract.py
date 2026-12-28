@@ -242,7 +242,7 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
         (
             rf"{_NOT}(?!\s+(?:only|limit|prevent|preclude))[^.,;]{{0,60}}?\bparticipat\w+"
             r"|\bno (?:further )?(?:right|claim)\b[^.;]{0,40}\b(?:assets|funds)\b"
-            r"|\band no more\b",
+            r"|\band no more\b(?! than)",
             lambda value: value is False,
         ),
         (
