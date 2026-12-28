@@ -79,3 +79,32 @@ def test_a_number_the_code_cannot_give_to_the_attribute_needs_review(
     name: str, quote: str, text: str | None, values: tuple[float, ...]
 ) -> None:
     assert not any(supports(name, value, quote, text) for value in values)
+
+
+ISSUE_PRICE = "original_issue_price"
+PRICED = f"1.5 times {PRICE} of $2.00"
+C2_FILING = (
+    "an amount equal to $3.00 per share of Series C-2 Preferred Stock, plus dividends divided by "
+    "$1.50 per share, as adjusted for any stock splits (the “Series C-2 Original Cost”)"
+)
+EQUAL = f"an amount equal to {PRICE}"
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "stated", "wrong"),
+    [
+        (MULTIPLE, PRICED, 1.5, 2.0),
+        (ISSUE_PRICE, PRICED, 2.0, 1.5),
+        (ISSUE_PRICE, "“Original Issue Price” shall mean $1.00 per share", 1.0, 2.0),
+        (ISSUE_PRICE, C2_FILING, 1.5, 3.0),
+        (MULTIPLE, f"subject to Section 2.1(a), three times {PRICE}", 3.0, 2.1),
+        (MULTIPLE, f"for each share of Series A-1, one times {PRICE}", 1.0, 2.0),
+        (MULTIPLE, EQUAL, 1.0, 2.0),
+        (MULTIPLE, "equal to the sum of (i) the Series D-1 Original Purchase Price", 1.0, 3.0),
+    ],
+)
+def test_prices_references_and_an_unmultiplied_price(
+    name: str, quote: str, stated: float, wrong: float
+) -> None:
+    assert supports(name, stated, quote)
+    assert not supports(name, wrong, quote)
