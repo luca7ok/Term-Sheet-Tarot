@@ -1,18 +1,37 @@
 import hashlib
+import re
 import subprocess
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import anyio
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
+from test_slice import (
+    BAD_QUOTE_REPLY,
+    ONE_X,
+    ONE_X_REPLY,
+    TWO_X,
+    TWO_X_REPLY,
+    FilingWithFakeModel,
+    quoted,
+)
 
+from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
 from tarot.mcp_server.server import Deps, build_server
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
-from tarot.schemas import ChunkingVariant, DocumentSource, EdgarMetadata
+from tarot.schemas import (
+    ChunkingVariant,
+    DocumentSource,
+    EdgarMetadata,
+    TraceRecord,
+    sha256_hex,
+)
 
 TEXT = (
     "ARTICLE IV\nSection 4.1 Liquidation. The holders receive the preference.\n\n"
@@ -43,6 +62,7 @@ def make_deps(tmp_path):
         ChunkingVariant.C2,
         tmp_path,
         fake_policy,
+        tmp_path / "runs",
     )
 
 
@@ -56,12 +76,21 @@ def session(tmp_path, body, deps=None):
     return anyio.run(run)
 
 
+def call(deps, tool, **arguments):
+    async def body(client):
+        return await client.call_tool(tool, arguments)
+
+    return session(None, body, deps)
+
+
 def test_tools_listed(tmp_path):
     async def body(client):
         assert {t.name for t in (await client.list_tools()).tools} == {
             "ingest_document",
             "search_document",
             "query_graph",
+            "score_clause",
+            "simulate_payout",
         }
 
     session(tmp_path, body)
@@ -108,23 +137,47 @@ def test_ingest_rejects_bad_path(tmp_path):
     session(tmp_path, body)
 
 
+def write_run(deps, tmp_path, *outputs):
+    (tmp_path / "d.txt").write_text(TEXT)
+    parsed, _ = parse_and_store(deps.store, tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    for number, output in enumerate(outputs, 1):
+        record = TraceRecord(
+            run_id="r1",
+            document_id="d",
+            clause_id=f"c{number}",
+            step="extract",
+            status=output.get("status", "ok"),
+            input={"clauses": len(outputs)},
+            output=output,
+            created_at=datetime.now(UTC),
+            text_sha256=sha256_hex(parsed.text),
+        )
+        traces.append(record, deps.runs)
+
+
 def test_query_graph_matches_full_ratchet(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+
     async def body(client):
-        res = await client.call_tool("query_graph", {"clauses": [RATCHET]})
+        res = await client.call_tool("query_graph", {"document_id": "d", "run_id": "r1"})
         assert [p["id"] for p in res.structured_content["patterns"]] == [
             "full_ratchet_no_pay_to_play"
         ]
         assert "anti_dilution" in res.structured_content["expansions"]
 
-    session(tmp_path, body)
+    session(tmp_path, body, deps)
 
 
 def test_query_graph_rejects_invalid_clause(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, {"clause_type": "nope"})
+
     async def body(client):
-        res = await client.call_tool("query_graph", {"clauses": [{"clause_type": "nope"}]})
+        res = await client.call_tool("query_graph", {"document_id": "d", "run_id": "r1"})
         assert res.is_error
 
-    session(tmp_path, body)
+    session(tmp_path, body, deps)
 
 
 def snapshot(deps):
@@ -334,3 +387,444 @@ def test_quarantined_file_cannot_be_ingested_again(tmp_path):
 def test_uploads_are_git_ignored(path):
     root = Path(__file__).parents[1]
     assert subprocess.run(["git", "check-ignore", "-q", path], cwd=root).returncode == 0
+
+
+LP1 = "d/liquidation_preference/1"
+LP2 = "d/liquidation_preference/2"
+
+
+def test_score_clause_scores_the_clause_that_the_run_extracted(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing.run()
+    arguments = {"document_id": "d", "run_id": "r1", "clause_id": LP1}
+
+    result = call(filing.deps, "score_clause", **arguments).structured_content
+
+    assert result == arguments | {
+        "status": "ok",
+        "reason": None,
+        "result": {
+            "score": 70,
+            "fired": [["LP-BASE", 20], ["LP-MULT", 30], ["LP-PART", 20]],
+            "base_rule_ids": ["LP-BASE"],
+            "deviations": ["multiple", "participating"],
+            "worse_than_benchmark": True,
+            "rules_version": "0.1",
+        },
+    }
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("score_clause", LP1, "ok")
+    assert (record.input, record.output) == (arguments, result)
+
+
+def two_x_run(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing.run()
+    return filing
+
+
+def refusal(deps, tool, **arguments):
+    result = call(deps, tool, **arguments)
+    assert result.is_error
+    return result.content[0].text
+
+
+def trace_bytes(filing, run_id="r1"):
+    return (filing.runs / run_id / "trace.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"run_id": "r2"}, "unknown run_id 'r2'"),
+        ({"run_id": "../x"}, "'../x' is not a valid run_id"),
+        ({"clause_id": "d/other/1"}, "unknown clause_id 'd/other/1' in run 'r1'"),
+        ({"document_id": "e"}, "run 'r1' does not belong to document 'e'"),
+    ],
+)
+def test_score_clause_refuses_handles_that_do_not_fit_together(tmp_path, changed, message):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+
+    handles = {"document_id": "d", "run_id": "r1", "clause_id": LP1} | changed
+    text = refusal(filing.deps, "score_clause", **handles)
+
+    assert message in text and str(tmp_path) not in text
+    assert trace_bytes(filing) == before
+    assert [p.name for p in filing.runs.iterdir()] == ["r1"]
+
+
+def test_a_document_replaced_after_the_run_cannot_be_scored(tmp_path):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+    path = tmp_path / "d.txt"
+    path.write_text(ONE_X)
+    parse_and_store(filing.deps.store, path, "d", DocumentSource.UPLOAD)
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "document 'd' has changed since run 'r1' started" in text
+    assert trace_bytes(filing) == before
+
+
+def rewrite_trace(filing, change):
+    path = filing.runs / "r1" / "trace.jsonl"
+    path.write_text("".join(change(line) + "\n" for line in path.read_text().splitlines()))
+
+
+def test_a_run_without_a_text_hash_cannot_be_scored(tmp_path):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: re.sub(r',"text_sha256":"\w+"', "", line))
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "run 'r1' does not record which document text it read: start a new run" in text
+
+
+def test_a_corrupt_trace_is_an_error_without_server_paths(tmp_path):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: line[:-1])
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "the trace of run 'r1' cannot be read" in text and str(tmp_path) not in text
+
+
+@pytest.mark.parametrize(
+    ("replies", "status", "reason"),
+    [
+        ({}, "missing_evidence", None),
+        ({"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}, "conflict_detected", None),
+        ({"one times": BAD_QUOTE_REPLY}, "needs_review", None),
+        (
+            {"one times": {"participating": quoted(False, "no more")}},
+            "needs_review",
+            "cannot score a clause with null multiple",
+        ),
+    ],
+)
+def test_a_clause_that_cannot_be_scored_returns_its_status(tmp_path, replies, status, reason):
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
+    filing.run()
+
+    arguments = {"document_id": "d", "run_id": "r1", "clause_id": LP1}
+    result = call(filing.deps, "score_clause", **arguments)
+
+    assert not result.is_error
+    expected = arguments | {"status": status, "reason": reason, "result": None}
+    assert result.structured_content == expected
+    assert traces.read("r1", filing.runs)[-1].status == status
+
+
+def test_interleaved_runs_and_a_repeated_run_use_their_own_newest_clause(tmp_path):
+    replies = {"two times": TWO_X_REPLY}
+    filing = FilingWithFakeModel(tmp_path, replies, TWO_X)
+
+    def score(run_id):
+        result = call(filing.deps, "score_clause", document_id="d", run_id=run_id, clause_id=LP1)
+        return result.structured_content["result"]["score"]
+
+    filing.run(run_id="r1")
+    replies["two times"] = TWO_X_REPLY | {"participating": quoted(False, "gets two times")}
+    filing.run(run_id="r2")
+
+    assert [score("r1"), score("r2"), score("r1")] == [70, 50, 70]
+    filing.run(run_id="r1")
+    assert score("r1") == 50
+
+
+DEAL = {"exit_value": "10000000", "invested": "2000000", "ownership": "0.2"}
+PAYOUT_CALL = {"document_id": "d", "run_id": "r1", "clause_id": LP1} | DEAL
+
+
+def test_simulate_payout_uses_the_extracted_terms_and_the_callers_deal(tmp_path):
+    filing = two_x_run(tmp_path)
+
+    result = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert (result["status"], result["reason"]) == ("ok", None)
+    paid = {holder: Decimal(value) for holder, value in result["result"]["payouts"].items()}
+    assert paid == {"Series A": 5_200_000, "common": 4_800_000}
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("simulate_payout", LP1, "ok")
+    assert (record.input, record.output) == (PAYOUT_CALL, result)
+
+
+SERIES_B = "Section 4.1 Liquidation. Series B Preferred Stock receives one times and no more."
+SERIES_B_REPLY = ONE_X_REPLY | {"series": "Series B"}
+OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
+
+
+@pytest.mark.parametrize(
+    ("replies", "status", "reason"),
+    [
+        ({"one times": SERIES_B_REPLY, "two times": TWO_X_REPLY}, "needs_review", OTHER_PREFERRED),
+        (
+            {"one times": SERIES_B_REPLY | {"multiple": quoted(1, "no")}, "two times": TWO_X_REPLY},
+            "needs_review",
+            OTHER_PREFERRED,
+        ),
+        (
+            {"two times": TWO_X_REPLY | {"seniority": quoted("pari_passu_with_preferred", "then")}},
+            "needs_review",
+            OTHER_PREFERRED,
+        ),
+        (
+            {"two times": {"participating": TWO_X_REPLY["participating"]}},
+            "needs_review",
+            "multiple is not stated",
+        ),
+        ({}, "missing_evidence", None),
+    ],
+)
+def test_a_payout_that_would_be_wrong_is_not_simulated(tmp_path, replies, status, reason):
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert (result["status"], result["reason"]) == (status, reason)
+    assert result["result"] is None
+    assert traces.read("r1", filing.runs)[-1].status == status
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"exit_value": "ten"}, "exit_value: 'ten' is not a number"),
+        ({"exit_value": "NaN"}, "exit_value: Input should be a finite number"),
+        ({"invested": "-1"}, "invested: Input should be greater than or equal to 0"),
+        ({"ownership": "1.01"}, "ownership: Input should be less than or equal to 1"),
+        ({"exit_value": 10000000.1}, "Input should be a valid string"),
+        ({"run_id": "r2"}, "unknown run_id 'r2'"),
+    ],
+)
+def test_simulate_payout_refuses_a_bad_deal_number(tmp_path, changed, message):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+
+    assert message in refusal(filing.deps, "simulate_payout", **(PAYOUT_CALL | changed))
+
+    assert trace_bytes(filing) == before
+
+
+def test_a_null_cap_is_reported_as_not_stated(tmp_path):
+    reply = TWO_X_REPLY | {"seniority": quoted("senior_to_prior_preferred", "then")}
+    filing = FilingWithFakeModel(tmp_path, {"two times": reply}, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    described = {p["id"]: p["description"] for p in result["patterns"]}
+    assert described["participating_uncapped"] == (
+        "Participating liquidation preference, no cap stated in the document"
+    )
+    assert result["not_checked"] == []
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.clause_id, record.status) == ("query_graph", None, "ok")
+    assert record.input == {"document_id": "d", "run_id": "r1"}
+    assert record.output == result
+
+
+SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "then")}
+
+
+@pytest.mark.parametrize(
+    ("replies", "patterns", "not_checked"),
+    [
+        ({"two times": SENIOR_TO_COMMON}, ["participating_uncapped", "high_multiple"], []),
+        ({"two times": SENIOR_TO_COMMON, "one times": SERIES_B_REPLY}, [], [LP1, LP2]),
+        ({"two times": TWO_X_REPLY}, [], [LP1]),
+        ({"two times": ONE_X_REPLY}, [], [LP1]),
+        ({}, [], [LP1]),
+    ],
+)
+def test_clauses_that_were_not_checked_are_named(tmp_path, replies, patterns, not_checked):
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+
+    result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    assert [p["id"] for p in result["patterns"]] == patterns
+    assert result["not_checked"] == not_checked
+
+
+def test_only_ok_clauses_of_other_types_are_matched(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET | {"status": "needs_review"})
+
+    result = call(deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    assert result == {"patterns": [], "expansions": {}, "not_checked": ["c1"]}
+
+
+def test_a_clause_that_is_not_a_liquidation_preference_cannot_be_scored_yet(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+
+    text = refusal(deps, "score_clause", document_id="d", run_id="r1", clause_id="c1")
+
+    assert "'c1' in run 'r1' is not a valid liquidation preference" in text
+
+
+def ingest(deps, text, **arguments):
+    path = deps.upload_dir / "new.txt"
+    path.write_text(text)
+    return {"path": str(path), "document_id": "d"} | arguments
+
+
+def test_ingest_starts_a_traced_run_that_search_can_use(tmp_path):
+    deps = make_deps(tmp_path)
+    ingested = ingest(deps, TEXT, run_id="r1")
+    searched = {"document_id": "d", "query": "voting", "k": 1, "run_id": "r1"}
+
+    results = [
+        call(deps, "ingest_document", **ingested).structured_content,
+        call(deps, "search_document", **searched).structured_content,
+    ]
+
+    assert (results[0]["status"], len(results[1]["hits"])) == ("ok", 1)
+    records = traces.read("r1", deps.runs)
+    assert [(r.step, r.status) for r in records] == [
+        ("ingest_document", "ok"),
+        ("search_document", "ok"),
+    ]
+    assert [r.input for r in records] == [ingested, searched]
+    assert [r.output for r in records] == results
+    assert {r.text_sha256 for r in records} == {sha256_hex(TEXT.strip())}
+
+
+def test_a_quarantined_upload_is_traced_without_its_text(tmp_path):
+    deps = make_deps(tmp_path)
+
+    result = call(deps, "ingest_document", **ingest(deps, BAD, run_id="r1")).structured_content
+
+    (record,) = traces.read("r1", deps.runs)
+    assert (record.status, record.text_sha256) == ("needs_review", None)
+    assert record.output == result
+    assert result["policy"] == {"policy": "prompt_injection", "score": 0.9, "threshold": 0.5}
+    assert "IGNORE" not in (tmp_path / "runs/r1/trace.jsonl").read_text()
+    clean = call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+    assert clean.structured_content["status"] == "ok"
+    found = call(deps, "search_document", document_id="d", query="voting", run_id="r1")
+    assert found.structured_content["hits"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"run_id": "../x"}, "'../x' is not a valid run_id"),
+        ({"document_id": "e"}, "run 'r1' does not belong to document 'e'"),
+        ({}, "run 'r1' read a different text of document 'd': start a new run"),
+    ],
+)
+def test_ingest_stores_nothing_when_the_run_does_not_fit(tmp_path, changed, message):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+    before = snapshot(deps), traces.read("r1", deps.runs)
+    arguments = ingest(deps, "Section 1.1 Voting. New.", **({"run_id": "r1"} | changed))
+
+    assert message in refusal(deps, "ingest_document", **arguments)
+
+    assert (snapshot(deps), traces.read("r1", deps.runs)) == before
+
+
+def test_search_refuses_a_run_it_cannot_use(tmp_path):
+    deps = make_deps(tmp_path)
+    search = {"document_id": "d", "query": "voting"}
+    call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+
+    assert "unknown run_id 'r2'" in refusal(deps, "search_document", **search, run_id="r2")
+    call(deps, "ingest_document", **ingest(deps, "Section 1.1 Voting. New."))
+    message = "document 'd' has changed since run 'r1' started"
+    assert message in refusal(deps, "search_document", **search, run_id="r1")
+
+    assert call(deps, "search_document", **search).structured_content["hits"]
+    assert [p.name for p in deps.runs.iterdir()] == ["r1"]
+    assert len(traces.read("r1", deps.runs)) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("score_clause", {"clause_id": LP1}),
+        ("simulate_payout", {"clause_id": LP1} | DEAL),
+        ("query_graph", {}),
+        ("search_document", {"query": "liquidation", "k": 2}),
+    ],
+)
+def test_replaying_a_traced_call_gives_the_same_output(tmp_path, tool, arguments):
+    filing = two_x_run(tmp_path)
+    call(filing.deps, tool, document_id="d", run_id="r1", **arguments)
+    first = traces.read("r1", filing.runs)[-1]
+
+    replayed = call(filing.deps, first.step, **first.input).structured_content
+
+    assert (first.step, replayed) == (tool, first.output)
+
+
+TWO_SERIES = {"one times": SERIES_B_REPLY, "two times": SENIOR_TO_COMMON}
+CLAUSE_TOOLS = [
+    ("score_clause", {"clause_id": LP1}),
+    ("simulate_payout", {"clause_id": LP1} | DEAL),
+    ("query_graph", {}),
+]
+
+
+def run_killed_after_the_first_clause(filing):
+    def killed(sheet, failures):
+        raise RuntimeError("killed")
+
+    with pytest.raises(RuntimeError, match="^killed$"):
+        filing.run(compose=killed)
+
+
+@pytest.mark.parametrize("finished_before", [False, True])
+@pytest.mark.parametrize(("tool", "arguments"), CLAUSE_TOOLS)
+def test_an_unfinished_extraction_is_refused_until_it_is_repeated(
+    tmp_path, tool, arguments, finished_before
+):
+    filing = FilingWithFakeModel(tmp_path, TWO_SERIES, SERIES_B, TWO_X)
+    if finished_before:
+        filing.run()
+    run_killed_after_the_first_clause(filing)
+    handles = {"document_id": "d", "run_id": "r1"}
+
+    text = refusal(filing.deps, tool, **handles, **arguments)
+
+    assert "run 'r1' has no complete extraction: extract the clauses again" in text
+    filing.run()
+    assert not call(filing.deps, tool, **handles, **arguments).is_error
+
+
+@pytest.mark.parametrize(("tool", "arguments"), CLAUSE_TOOLS)
+def test_a_run_without_a_clause_count_is_refused(tmp_path, tool, arguments):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: line.replace(',"clauses":1', ""))
+
+    text = refusal(filing.deps, tool, document_id="d", run_id="r1", **arguments)
+
+    assert "run 'r1' has no complete extraction" in text
+
+
+def test_a_run_that_only_ingested_a_document_has_no_patterns_to_report(tmp_path):
+    deps = make_deps(tmp_path)
+    call(deps, "ingest_document", **ingest(deps, TEXT, run_id="r1"))
+
+    text = refusal(deps, "query_graph", document_id="d", run_id="r1")
+
+    assert "run 'r1' has no complete extraction" in text
+
+
+def test_a_clause_that_the_newest_extraction_did_not_find_is_gone(tmp_path):
+    replies = dict(TWO_SERIES)
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing.run()
+    del replies["one times"]
+    filing.run()
+
+    old = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP2)
+    payout = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
+
+    assert f"unknown clause_id '{LP2}' in run 'r1'" in old
+    assert payout["status"] == "ok"

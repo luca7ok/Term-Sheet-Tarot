@@ -15,6 +15,9 @@ class TraceRecord(TarotModel):
     input: dict[str, JsonValue]
     output: dict[str, JsonValue]
     created_at: AwareDatetime
+    text_sha256: str | None = Field(
+        default=None, description="Hash of the stored document text that this step used"
+    )
 
     @field_validator("input", "output")
     @classmethod

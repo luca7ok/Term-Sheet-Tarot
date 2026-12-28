@@ -55,6 +55,7 @@ class FilingWithFakeModel:
             variant=ChunkingVariant.C1,
             upload_dir=tmp_path,
             check_policy=allow_all,
+            runs=self.runs,
         )
         parsed, _ = parse_and_store(self.deps.store, path, "d", DocumentSource.UPLOAD)
         chunks = chunk(parsed, self.deps.variant, self.deps.count_tokens)

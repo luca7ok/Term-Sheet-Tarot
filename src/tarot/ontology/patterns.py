@@ -39,7 +39,7 @@ PATTERNS = (
     ),
     Pattern(
         "participating_uncapped",
-        "Participating liquidation preference with no cap",
+        "Participating liquidation preference, no cap stated in the document",
         (T.liquidation_preference,),
         lambda c: (
             cast(LiquidationPreference, c[T.liquidation_preference]).participating

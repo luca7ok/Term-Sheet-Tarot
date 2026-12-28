@@ -1,0 +1,3 @@
+variant: c0
+k: 10
+qdrant_path: data/interim/e1/qdrant

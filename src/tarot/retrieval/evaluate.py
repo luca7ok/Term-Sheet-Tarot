@@ -48,9 +48,10 @@ def chunk_spans(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str
             return spans
 
 
-def evaluate(
+def score_questions(
     qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
-) -> dict[str, float]:
+) -> tuple[dict[str, float], dict[str, list[float]]]:
+    """Return the mean report and, under the same metric names, one score per row in row order."""
     chunks = {d: chunk_spans(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
     if missing := [d for d, spans in chunks.items() if not spans]:
         raise ValueError(f"chunks_{variant} has no chunks for {missing}")
@@ -62,13 +63,20 @@ def evaluate(
         recall.append(recall_at_k(gold, ranked, k))
         ndcg.append(ndcg_at_k(gold, ranked, chunks[r["document_id"]], k))
         n_relevant.append(sum(relevant(c, gold) for c in chunks[r["document_id"]]))
-    return {
+    summary = {
         "questions": len(rows),
         f"recall@{k}": mean(recall),
         f"ndcg@{k}": mean(ndcg),
         "chunks_per_document": mean(len(spans) for spans in chunks.values()),
         "relevant_chunks_per_question": mean(n_relevant),
     }
+    return summary, {f"recall@{k}": recall, f"ndcg@{k}": ndcg}
+
+
+def evaluate(
+    qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
+) -> dict[str, float]:
+    return score_questions(qdrant, embed, rows, variant, k)[0]
 
 
 def main(argv: list[str] | None = None) -> None:
