@@ -50,10 +50,9 @@ def main(argv: list[str] | None = None) -> None:
                 edgar[i],
                 kind=r.get("kind") or None,
             )
-            # a cached filing may have been stored before filings were screened
             screened = check_policy(parsed.text, Policy.prompt_injection)
             if screened.flagged:
-                del edgar[i]  # index_chunks deletes the chunks of any ID it is given without chunks
+                del edgar[i]
                 stored = store.has_content(i, parsed.document.content_hash)
                 flagged.append(
                     f"flagged: {i} policy={screened.policy} score={screened.score}"

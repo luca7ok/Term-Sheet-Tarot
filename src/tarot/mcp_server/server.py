@@ -9,7 +9,7 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
@@ -55,7 +55,9 @@ class IngestResult(TarotModel):
     skipped: int
     status: Literal["ok", "quarantined"]
     policy: PolicyResult
-    already_stored: bool  # this exact content was stored under this ID before the call
+    already_stored: bool = Field(
+        description="True if this ID already held exactly this content before the call"
+    )
 
 
 class SearchResult(TarotModel):
@@ -76,15 +78,15 @@ class GraphResult(TarotModel):
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     deps = cache(deps_factory)  # lazy: query_graph never loads torch
-    # shortcut: async tools keep sqlite on one thread but screening and embedding block the loop
+    # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
     async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
         """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
         IDs of other documents, and any ID starting with "edgar-", are refused.
-        A file flagged as a prompt injection is quarantined: status is "quarantined", policy says
-        why, and nothing is stored."""
+        If the screen flags the file as a prompt injection, the server moves it to quarantine and
+        stores nothing. The status is then "quarantined", and policy holds the score."""
         d = deps()
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
@@ -109,7 +111,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
         try:
-            # a cached document may have been stored before uploads were screened
             screened = d.check_policy(parsed.text, Policy.prompt_injection)
         except PolicyError as error:
             log.error("upload refused: %s", error)
@@ -128,7 +129,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             if sha256_hex(p.read_bytes()) != content_hash:
                 raise ToolError(f"{p.name} changed while it was being screened: upload it again")
             quarantine.mkdir(exist_ok=True)
-            # the ID comes from the user, so only its hash may be part of a path
             p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
             return IngestResult(
                 document_id=document_id,

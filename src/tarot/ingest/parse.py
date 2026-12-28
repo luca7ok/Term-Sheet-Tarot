@@ -167,7 +167,7 @@ class Store:
         )
 
     def has_content(self, document_id: str, content_hash: str) -> bool:
-        """Whether this exact content is stored under this ID, by any parser version."""
+        """True if this ID holds exactly this content, whichever parser version stored it."""
         return (
             self.db.execute(
                 "SELECT 1 FROM documents WHERE document_id = ? AND content_hash = ?",
@@ -200,7 +200,7 @@ def load_or_parse(
     *,
     kind: str | None = None,
 ) -> tuple[ParsedDocument, bool]:
-    """Returns (parsed, cached) and stores nothing, so the caller can screen the text first."""
+    """Returns (parsed, cached) and stores nothing."""
     cached = store.get(document_id)
     if (
         cached
@@ -220,7 +220,7 @@ def parse_and_store(
     *,
     kind: str | None = None,
 ) -> tuple[ParsedDocument, bool]:
-    """Returns (parsed, skipped). Does not screen the text: uploads and filings must not use it."""
+    """Returns (parsed, skipped)."""
     parsed, cached = load_or_parse(store, path, document_id, source, edgar, kind=kind)
     if not cached:
         store.put(parsed)
