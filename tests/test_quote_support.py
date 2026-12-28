@@ -88,6 +88,7 @@ C2_FILING = (
     "an amount equal to $3.00 per share of Series C-2 Preferred Stock, plus dividends divided by "
     "$1.50 per share, as adjusted for any stock splits (the “Series C-2 Original Cost”)"
 )
+ON_CHANGE_OF_CONTROL = f"(A) otherwise, 100%, or (B) on a Change of Control, 110%, of {PRICE}"
 EQUAL = f"an amount equal to {PRICE}"
 
 
@@ -125,6 +126,7 @@ def test_prices_references_and_an_unmultiplied_price(
         (MULTIPLE, PRICE, f"110% of {PRICE}", 1.0),
         (MULTIPLE, f"an amount equal to 110% of {PRICE}", None, 1.0),
         (MULTIPLE, "Section 2.1", None, 2.1),
+        (MULTIPLE, "110%, of the Original Issue Price", ON_CHANGE_OF_CONTROL, 1.1),
     ],
 )
 def test_an_unnamed_price_or_a_price_with_another_multiplier_needs_review(
@@ -179,6 +181,10 @@ COMMON, PRIOR, PARI, JUNIOR = (
     "junior_to_prior_preferred",
 )
 BEFORE = "prior and in preference to any distribution of any assets to the holders of"
+SERIES_A_HOLDERS_NEXT = (
+    "After payment of all amounts to be paid to the Series B Holders under ARTICLE IVC.4.1.1, "
+    "the Series A Holders shall be entitled to be paid"
+)
 AFTER_B = "After payment in full of the Series B Preferred Stock, the holders of Series A Preferred"
 
 
@@ -191,6 +197,7 @@ AFTER_B = "After payment in full of the Series B Preferred Stock, the holders of
         (SENIORITY, f"{BEFORE} Common Stock, Series A Preferred Stock", PRIOR, COMMON),
         (SENIORITY, "on a pari passu basis with each other", PARI, PRIOR),
         (SENIORITY, f"{AFTER_B} shall be entitled to receive", JUNIOR, COMMON),
+        (SENIORITY, SERIES_A_HOLDERS_NEXT, JUNIOR, PRIOR),
         (DIVIDENDS, "plus any declared but unpaid dividends", "declared_unpaid_only", "cumulative"),
         (DIVIDENDS, "all accrued and unpaid dividends", "cumulative", "declared_unpaid_only"),
         (DIVIDENDS, "all accumulated but unpaid dividends", "cumulative", "none"),
@@ -211,6 +218,16 @@ def test_a_choice_needs_a_phrase_of_its_own_list(
         (SENIORITY, f"{BEFORE} Common Stock", f"{BEFORE} Common Stock or Series A Stock", COMMON),
         (SENIORITY, "prior and in preference", None, COMMON),
         (SENIORITY, "any other security ranking junior to the Series C Preferred", None, JUNIOR),
+        (
+            SENIORITY,
+            "before any payment on Junior Stock ranking junior to the Series Z",
+            None,
+            PRIOR,
+        ),
+        (SENIORITY, "holders of stock ranking on a parity with the Series A", None, PARI),
+        (SENIORITY, "the Holders and holders of Pari Passu Securities", None, PARI),
+        (SENIORITY, "no distribution shall be made on Parity Stock", None, PARI),
+        (SENIORITY, "all other series, which rank on a parity with the Series A", None, PARI),
         (SENIORITY, "After payment in full of the Series A Preferred Stock", None, JUNIOR),
         (DIVIDENDS, "non-cumulative dividends", None, "none"),
         (DIVIDENDS, "declared but unpaid dividends and accrued dividends", None, "cumulative"),

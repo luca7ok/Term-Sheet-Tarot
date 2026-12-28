@@ -167,13 +167,12 @@ _MULTIPLIED = re.compile(
     rf"|\b(?:multiplied by|product of)\b[^.;]{{0,80}}{_PRICE}",
     re.IGNORECASE,
 )
+_ALTERNATIVES = re.compile(r"(?:%|\bx|\btimes)\)?,? or\b[^;]*(?:%|\btimes\b|\dx\b)", re.IGNORECASE)
 _FRACTION = re.compile(r"half|third|quarter|/", re.IGNORECASE)
 
 
-def _without_references(text: str) -> str:
-    for pattern in (_REFERENCE, _SERIES):
-        text = pattern.sub(lambda match: " " * len(match[0]), text)
-    return text
+def _blank(pattern: re.Pattern[str], text: str) -> str:
+    return pattern.sub(lambda match: " " * len(match[0]), text)
 
 
 def _number_groups(text: str) -> Iterator[tuple[int, int, Fraction | None]]:
@@ -228,7 +227,8 @@ _COMMON_AND_PREFERRED = (
 )
 _OTHER_SERIES = r"(?:preferred|series(?! [\w-]+ junior))\b"
 _UP_TO_A_CLASS = (
-    r"(?:(?!\b(?:common|preferred|series|liquidation|conversion|date|time)\b)[^.;]){0,200}?"
+    r"(?:(?!\b(?:common|preferred|series|junior|ranking|liquidation|conversion|date|time)\b)"
+    r"[^.;]){0,200}?"
 )
 _CLASS_LIST = r"(?:(?:and/or|(?:and|or)(?: the)?|class|[a-z]|stock|shares|any|other|common)[\s,]+)*"
 _BEFORE = (
@@ -252,11 +252,17 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
         (rf"{_REMAINING_TO}[^.;]{{0,30}}\bcommon\b", lambda value: value is False),
     ),
     "seniority": (
+        (
+            r"\b(?:security|securities|stock|shares)\b[^.;]{0,30}\branking\b[^.;]{0,60}?\bparity\b"
+            r"|\b(?:on )?(?:pari passu|parity) (?:securities|stock)\b"
+            r"|\bwhich ranks? [^.;]{0,20}?\bparity\b",
+            lambda value: True,
+        ),
         (rf"{_NOT}(?:\s+\w+){{0,3}}\s+{_BEFORE}", lambda value: False),
         (
             rf"\b(?:after|following)\b[^.;]{{0,60}}?\bpa(?:id|y\w*)\b{_UP_TO_A_CLASS}\b{_OTHER_SERIES}"
-            r"[^.;]{0,300}?\bholders of [^.;]{0,80}?\bshall (?:then |first )?"
-            r"(?:be entitled to (?:be paid|receive)|receive|be paid)\b"
+            r"[^.;]{0,300}?\b(?:holders of [^.;]{0,80}?|series [\w-]+ holders )\bshall "
+            r"(?:then |first )?(?:be entitled to (?:be paid|receive)|receive|be paid)\b"
             r"|\bsubject to the rights of [^.;]{0,160}?\branking (?:prior|senior)\b",
             lambda value: value == StatedSeniority.junior_to_prior_preferred,
         ),
@@ -299,15 +305,16 @@ def _unsupported(
     name: str, value: AttributeValue, quote: str, before: str, after: str
 ) -> str | None:
     """Returns why the quote does not support the value. The words around it can only reject."""
-    alone = _without_references(_normalize(quote))
-    sentence = _without_references(_normalize(before + quote + after))
+    alone = _blank(_REFERENCE, _normalize(quote))
+    sentence = _blank(_REFERENCE, _normalize(before + quote + after))
     start, stop = len(_normalize(before)), len(sentence) - len(_normalize(after))
     if name in ("multiple", "participation_cap_multiple", "original_issue_price"):
+        alone, sentence = _blank(_SERIES, alone), _blank(_SERIES, sentence)
         in_quote = _numbers_by_attribute(alone, 0, len(alone))
         in_sentence = _numbers_by_attribute(sentence, start, stop)
         if name == "multiple":
-            if _MULTIPLIED.search(sentence):
-                return "the price in the quote is multiplied by another number"
+            if _MULTIPLIED.search(sentence) or _ALTERNATIVES.search(sentence):
+                return "the sentence gives the price another multiplier"
             if name not in in_quote and _UNMULTIPLIED_PRICE.search(alone):
                 in_quote[name] = {Fraction(1)}
                 everywhere = _numbers_by_attribute(sentence, 0, len(sentence))
@@ -317,8 +324,7 @@ def _unsupported(
             if unclear or found.get(name) != {Fraction(str(value))}:
                 return "the quote does not clearly state this number for this attribute"
     if name in _CHOICES:
-        in_quote_only = _choices_left(name, _normalize(quote), 0, len(_normalize(quote)))
-        sentence = _normalize(before + quote + after)
+        in_quote_only = _choices_left(name, alone, 0, len(alone))
         if in_quote_only != {value} or value not in _choices_left(name, sentence, start, stop):
             return "the quote has no phrase for this value, or a phrase for a different value"
     return None
