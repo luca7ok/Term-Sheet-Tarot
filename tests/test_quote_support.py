@@ -399,6 +399,7 @@ AFTER_SECTION = "After payment of the amounts in Section 3(a), the holders shall
         (SENIORITY, "The Common Stock shall rank junior to the Series A Preferred", None, JUNIOR),
         (SENIORITY, "junior to the Series A", "Common Stock is junior to the Series A", JUNIOR),
         (SENIORITY, f"{BEFORE} Common Stock", f"{AFTER_SECTION}, {BEFORE} Common Stock", COMMON),
+        (SENIORITY, f"{BEFORE} Common Stock other than Series H Preferred", None, COMMON),
         (SENIORITY, "prior to the Series A Original Issue Date", None, PRIOR),
         (SENIORITY, "before the Series A Preferred Stock is converted", None, PRIOR),
         (SENIORITY, "before the Common Stock is delisted", None, COMMON),

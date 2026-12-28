@@ -322,6 +322,7 @@ _RULED_OUT: dict[tuple[str, Any], str] = {
     ("seniority", StatedSeniority.senior_to_prior_preferred): _EVENT_BEFORE,
     ("seniority", StatedSeniority.senior_to_common): (
         rf"{_EVENT_BEFORE}|\b(?:after|following|completion of)\b[^;]{{0,60}}?\bpa(?:id|y\w*)\b[^;]*"
+        r"|[^;]*\bother than (?:the )?(?:series|preferred)\b"
     ),
     ("dividends_included", DividendsIncluded.none): (
         r"\bno dividends?\b[^;]{0,80}?\b(?:common|junior|unless|until)\b"
