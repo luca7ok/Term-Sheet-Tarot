@@ -4,6 +4,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
 from typing import Literal
@@ -29,8 +30,9 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
-from tarot.schemas.extraction import ExtractedClause
-from tarot.schemas.scoring import RuleResult
+from tarot.schemas.extraction import ExtractedClause, StatedSeniority
+from tarot.schemas.scoring import PayoutResult, RuleResult
+from tarot.simulation.payout import simulate_payout
 from tarot.slice.rules import RuleError, load_rules, score_clause
 
 log = logging.getLogger(__name__)
@@ -38,6 +40,8 @@ log = logging.getLogger(__name__)
 SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
 # shortcut: same path as slice/run.py, which imports this module; share it when rules/ is packaged
 _RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
+
+_OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
 
 
 @dataclass
@@ -93,13 +97,20 @@ class GraphResult(TarotModel):
     expansions: dict[ClauseType, list[ClauseType]]
 
 
-class ScoreResult(TarotModel):
+class _ClauseResult(TarotModel):
     document_id: str
     run_id: str
     clause_id: str
     status: Status
     reason: str | None = Field(default=None, description="Why an extracted clause has no result")
+
+
+class ScoreResult(_ClauseResult):
     result: RuleResult | None = None
+
+
+class PayoutToolResult(_ClauseResult):
+    result: PayoutResult | None = None
 
 
 @dataclass(frozen=True)
@@ -153,7 +164,27 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
     return ExtractedClause.model_validate_json(json.dumps(record.output))
 
 
-def _trace(d: Deps, run: _Run, step: str, arguments: dict[str, str], result: ScoreResult) -> None:
+def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
+    """simulate_payout knows one preferred series, so any other one makes its figures wrong."""
+    preferences = [
+        record
+        for record in _newest_extracts(run.records).values()
+        if record.output.get("clause_type") == ClauseType.liquidation_preference
+    ]
+    return len(preferences) > 1 or clause.attributes.seniority not in (
+        None,
+        StatedSeniority.senior_to_common,
+    )
+
+
+def _number(name: str, text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation as error:
+        raise ToolError(f"{name}: {text!r} is not a number") from error
+
+
+def _trace(d: Deps, run: _Run, step: str, arguments: dict[str, str], result: _ClauseResult) -> None:
     traces.append(
         TraceRecord(
             run_id=result.run_id,
@@ -299,6 +330,45 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             result=scored,
         )
         _trace(d, run, "score_clause", arguments, result)
+        return result
+
+    @mcp.tool(name="simulate_payout", annotations=ToolAnnotations(read_only_hint=True))
+    async def simulate_payout_tool(
+        document_id: str,
+        run_id: str,
+        clause_id: str,
+        exit_value: str,
+        invested: str,
+        ownership: str,
+    ) -> PayoutToolResult:
+        """Split an exit between the preferred holder and common, for an extracted clause.
+        Send the deal numbers as strings, such as "10000000"; ownership is a share from 0 to 1."""
+        d = deps()
+        deal = {"exit_value": exit_value, "invested": invested, "ownership": ownership}
+        amounts = {name: _number(name, text) for name, text in deal.items()}
+        run = _open_run(d, document_id, run_id)
+        clause = _stored_clause(run, clause_id)
+        status, reason, payout = clause.status, None, None
+        if status is Status.ok and _shares_the_exit(run, clause):
+            status, reason = Status.needs_review, _OTHER_PREFERRED
+        elif status is Status.ok:
+            try:
+                payout = simulate_payout(clause, **amounts)
+            except ValidationError as error:
+                problems = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()]
+                raise ToolError("; ".join(problems)) from error
+            except ValueError as error:
+                status, reason = Status.needs_review, str(error)
+        handles = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
+        result = PayoutToolResult(
+            document_id=document_id,
+            run_id=run_id,
+            clause_id=clause_id,
+            status=status,
+            reason=reason,
+            result=payout,
+        )
+        _trace(d, run, "simulate_payout", handles | deal, result)
         return result
 
     return mcp
