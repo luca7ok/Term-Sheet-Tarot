@@ -5,6 +5,7 @@ from functools import cache
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 from qdrant_client import QdrantClient
@@ -70,7 +71,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
     async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
-        """Parse, chunk and index an upload, replacing its prior chunks for the same document ID."""
+        """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
+        IDs of other documents, and any ID starting with "edgar-", are refused."""
         d = deps()
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
@@ -79,6 +81,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if not p.is_file() or p.suffix.lower() not in SUFFIXES:
             raise ValueError(f"{path}: not an existing .htm/.html/.txt file")
         document_id = document_id or f"upload-{sha256_hex(p.read_bytes())[:12]}"
+        if document_id.lower().startswith("edgar-"):
+            raise ToolError(f"{document_id!r} uses the reserved prefix 'edgar-'")
+        # Store.get hides rows from older parsers, which put() would overwrite
+        row = d.store.db.execute(
+            "SELECT json_extract(document_json, '$.source') FROM documents WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()
+        if row is not None and row[0] != DocumentSource.UPLOAD:
+            # ToolError because the MCP SDK hides the text of any other exception from the client
+            raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         parsed, _ = parse_and_store(d.store, p, document_id, DocumentSource.UPLOAD)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
