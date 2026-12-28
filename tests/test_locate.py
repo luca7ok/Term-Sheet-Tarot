@@ -358,7 +358,8 @@ def test_a_cap_and_non_participation_in_two_spans_need_review_without_either(
 
     (clause,) = document.extract(
         {
-            "one times": A_1X_REPLY | {"participation_cap_multiple": quoted(3, "three times")},
+            "one times": A_1X_REPLY
+            | {"participation_cap_multiple": quoted(3, "up to three times")},
             "not participate": {
                 "series": "Series A",
                 "participating": quoted(False, "shall not participate"),
@@ -470,7 +471,10 @@ def test_chunks_that_do_not_match_the_document_are_rejected(tmp_path: Path, sect
 
 @pytest.mark.parametrize(
     ("name", "value", "quote"),
-    [("participation_cap_multiple", 3.0, "three times"), ("participating", False, "no share")],
+    [
+        ("participation_cap_multiple", 3.0, "up to three times"),
+        ("participating", False, "shall not participate"),
+    ],
 )
 def test_a_cap_or_non_participation_alone_is_kept(
     tmp_path: Path, name: str, value: object, quote: str
