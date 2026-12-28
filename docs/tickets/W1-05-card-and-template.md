@@ -1,6 +1,6 @@
 # W1-05: Build the fact sheet, card and template paragraph
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A scored clause becomes a card and a plain paragraph that is correct by construction. This paragraph is also the critic's fallback.
 

@@ -6,7 +6,8 @@
 
 ## Files
 
-- Modify `src/tarot/mcp_server/server.py`
+- Modify `src/tarot/mcp_server/server.py`: the two new tools, and `query_graph`
+- Modify `src/tarot/schemas/trace.py` or the run record: the document hash
 - Modify `tests/test_mcp_server.py`
 
 ## Read
@@ -20,6 +21,10 @@ From `docs/arhitecture.md`, read only: §6.2.
 - Tool functions stay thin: load, call the existing function, trace, return the shared model.
 - Add the runs folder to `Deps`.
 - Append the new tool names to the expected set in `test_tools_listed`. This is approved. Do not remove or weaken any assertion.
+- `query_graph` takes `document_id` and `run_id` and loads the clauses from the run. It no longer accepts clauses from the caller.
+- Only `ok` clauses take part in pattern matching.
+- A null cap means "not stated". The result says "no cap stated in the document", never "no cap".
+- Each run stores the SHA-256 of the document text. If the stored document has changed since, every tool that uses the run returns an error that says so.
 
 ## Edge cases and failure states to test
 
@@ -28,6 +33,17 @@ From `docs/arhitecture.md`, read only: §6.2.
 - [ ] Two interleaved runs do not affect each other.
 - [ ] Replaying a call from its logged input gives the same output.
 - [ ] Existing calls without `run_id` still work.
+- [ ] A document replaced after the run started: scoring that run is an error, and the old trace is unchanged.
+- [ ] A participating clause with a null cap: the pattern text says the cap is not stated.
+
+## Existing assertions that change (approved by the owner)
+
+`query_graph` no longer takes `clauses`, so two tests in `tests/test_mcp_server.py` must call it differently. Only these two changes are approved.
+
+| Test | Old | New |
+| --- | --- | --- |
+| `test_query_graph_matches_full_ratchet` | passes the clause in the call | writes the same clause to a run and passes `document_id` and `run_id`; the expected patterns and expansions stay the same |
+| `test_query_graph_rejects_invalid_clause` | an invalid clause in the call is an error | an invalid clause in the run is an error |
 
 ## Dependencies
 
@@ -43,13 +59,16 @@ From `docs/arhitecture.md`, read only: §6.2.
 - [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses`
 - [W2-05](W2-05-draw-spread.md) Draw the three-card spread
 - [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral
-- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table and exit uncertainty
+- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table
 - [W2-11](W2-11-search-precedents.md) Expose `search_precedents`
+- [W2-20](W2-20-confirm-value.md) Let the user confirm or correct a value
+- [W2-21](W2-21-deal-numbers.md) Extract deal numbers and list what is missing
+- [W2-22](W2-22-delete-document.md) Delete a user's document and everything made from it
 
 ## Done when
 
 - [ ] Every test above exists and passes: `pytest`
 - [ ] `ruff check .` and `ruff format --check .` pass
 - [ ] `mypy src/` passes
-- [ ] No `# noqa`, `# type: ignore` or skipped test was added, and no existing assertion was weakened
+- [ ] No `# noqa`, `# type: ignore` or skipped test was added, and no existing assertion was weakened beyond the approved changes above
 - [ ] `bash scripts/verify.sh` prints `==> ALL GATES GREEN`

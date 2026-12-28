@@ -8,13 +8,14 @@ from qdrant_client import QdrantClient, models
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import EMBEDDING_MODEL, index_chunks, qwen_embedder
-from tarot.ingest.parse import DB_PATH, PARSER_VERSION, Store, parse_and_store
+from tarot.ingest.parse import DB_PATH, PARSER_VERSION, ParsedDocument, Store, load_or_parse
+from tarot.policy import Policy, PolicyServiceError, check_policy
 from tarot.schemas import ChunkingVariant, ComponentVersion, DocumentSource, EdgarMetadata, Manifest
 
 MANIFEST_DIR = Path("data/manifests")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.ingest")
     p.add_argument("raw_dir", type=Path)
     p.add_argument("--variants", nargs="+", default=["c0", "c1", "c2"])
@@ -24,10 +25,12 @@ def main() -> None:
     p.add_argument("--db", type=Path, default=DB_PATH)
     p.add_argument("--limit", type=int)
     p.add_argument("--allow-cpu", action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     with (args.raw_dir / "index.csv").open(newline="") as f:
         rows = list(csv.DictReader(f))[: args.limit]
+    if not rows:
+        raise SystemExit(f"{args.raw_dir / 'index.csv'}: no filings to ingest")
     edgar = {
         r["document_id"]: EdgarMetadata.model_validate(
             {k: r[k] for k in EdgarMetadata.model_fields}
@@ -35,17 +38,42 @@ def main() -> None:
         for r in rows
     }
     store = Store(args.db)
-    docs = [
-        parse_and_store(
-            store,
-            args.raw_dir / r["path"],
-            r["document_id"],
-            DocumentSource.EDGAR,
-            edgar[r["document_id"]],
-            kind=r.get("kind") or None,
-        )[0]
-        for r in rows
-    ]
+    docs, flagged = [], []
+    try:
+        for r in rows:
+            i = r["document_id"]
+            parsed, cached = load_or_parse(
+                store,
+                args.raw_dir / r["path"],
+                i,
+                DocumentSource.EDGAR,
+                edgar[i],
+                kind=r.get("kind") or None,
+            )
+            screened = check_policy(parsed.text, Policy.prompt_injection)
+            if screened.flagged:
+                del edgar[i]
+                stored = store.has_content(i, parsed.document.content_hash)
+                flagged.append(
+                    f"flagged: {i} policy={screened.policy} score={screened.score}"
+                    f" threshold={screened.threshold}{' already stored' if stored else ''}"
+                )
+                continue
+            if not cached:
+                store.put(parsed)
+            docs.append(parsed)
+        if docs:
+            _index(args, docs, edgar)
+    except PolicyServiceError as error:
+        raise SystemExit(f"Policy service unavailable at {i}: {error}") from error
+    finally:
+        for line in flagged:
+            print(line)
+
+
+def _index(
+    args: argparse.Namespace, docs: list[ParsedDocument], edgar: dict[str, EdgarMetadata]
+) -> None:
     client = (
         QdrantClient(path=args.qdrant_path) if args.qdrant_path else QdrantClient(args.qdrant_url)
     )

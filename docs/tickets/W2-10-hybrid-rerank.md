@@ -1,8 +1,8 @@
-# W2-10: Add hybrid search and reranking
+# W2-10: Add hybrid search and reranking, and run E2
 
 **Status:** ready-for-agent
 
-**What to build:** Search can combine dense and sparse results and rerank them, chosen by config, so E2 can compare R0, R1 and R2 on the harness.
+**What to build:** Search can combine dense and sparse results and rerank them, chosen by config, and E2 compares R0, R1 and R2 on the harness.
 
 ## Files
 
@@ -10,6 +10,7 @@
 - Modify `src/tarot/retrieval/search.py`: add a `mode` of `dense`, `hybrid` or `hybrid_rerank`
 - Create `configs/e2_r0.yaml`, `configs/e2_r1.yaml` and `configs/e2_r2.yaml`
 - Modify `eval/run.py`: register E2
+- Create `experiments/e2/`: results and a short report
 - Create `tests/test_hybrid.py`
 
 ## Read
@@ -23,6 +24,8 @@ From `docs/arhitecture.md`, read only: §5, "Retrieval pipeline" and "RAG ablati
 - The default stays `dense` until E2 shows a gain.
 - Existing collections have no sparse vector. Fail with "re-index needed" instead of quietly using dense search.
 - Inject the reranker like the embedder. `Qwen3-Reranker-0.6B` is `[Unverified]`; read its model card first.
+- Run E2 on the G2 dev split and choose the default from it. Then run R0 and the chosen one once on the locked test split.
+- E2 is on the cut list. If it is cut, dense search stays.
 
 ## Edge cases and failure states to test
 

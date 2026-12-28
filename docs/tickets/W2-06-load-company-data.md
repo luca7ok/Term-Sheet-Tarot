@@ -25,6 +25,8 @@ From `docs/arhitecture.md`, read only: §1.2, and the Failed Check (Schema / Ext
 - Store in SQLite under an explicit `company_id`. Reuse the upload folder check from `ingest_document`.
 - Read XLSX values, not formulas; a formula without a stored value is an error.
 - Append the new tool names to the expected set in `test_tools_listed`. This is approved. Do not remove or weaken any assertion.
+- If column names differ from the template, return a suggested mapping with the errors and store nothing. Load only when the caller sends the mapping back. Only names can be mapped; cell values are never changed.
+- Once W2-22 has merged, add this data to its deletion function.
 
 ## Edge cases and failure states to test
 
@@ -33,6 +35,9 @@ From `docs/arhitecture.md`, read only: §1.2, and the Failed Check (Schema / Ext
 - [ ] KPI length boundary: 11 months loads and is flagged; 12 months loads and is not.
 - [ ] The same data as CSV and XLSX gives equal models.
 - [ ] Path outside the upload folder is rejected.
+- [ ] "Shareholder" instead of `holder`: rejected with a suggestion. With the confirmed mapping the same file loads.
+- [ ] A mapping that sends two columns to one name, or names a column that is not in the file, is refused.
+- [ ] A confirmed mapping does not make `"$5"` or `"n/a"` valid.
 
 ## Dependencies
 
@@ -44,7 +49,7 @@ From `docs/arhitecture.md`, read only: §1.2, and the Failed Check (Schema / Ext
 **Blocks:**
 
 - [W2-08](W2-08-forecast-runway.md) Forecast company runway from KPIs
-- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table and exit uncertainty
+- [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table
 
 ## Done when
 

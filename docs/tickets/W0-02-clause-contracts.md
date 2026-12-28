@@ -1,6 +1,6 @@
 # W0-02: Add the extracted-clause and failure-state contracts
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** One Pydantic model describes what the reader extracted, what evidence supports it, and which §2.2 state it is in. Partial and conflicting extractions can be represented without inventing a value.
 

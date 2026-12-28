@@ -1,23 +1,12 @@
 # Term Sheet Tarot: Architecture and Project Plan
 
-**Milestone 2 · Week 6 · Last updated 4 November 2026**
+**Milestone 2 · Week 6 · Last updated 28 December 2026**
 
 This document turns the Term Sheet Tarot RFC into a system we can build and evaluate. For each part of the system it states the design choice, the alternatives we considered, and why we chose this one. Model IDs, benchmark claims, and licensing terms below were recorded as of 1 November 2026 and are tagged `[Unverified]` until confirmed against live model cards and serving tests in Week 7.
 
 ## Implementation Status (Shipped vs. Planned)
 
-| Component | Status (Week 6) | Repo Path | Target Milestone |
-| --- | --- | --- | --- |
-| Architecture & RFC docs | **Shipped** | `docs/` | Week 6 (M2) |
-| NVCA Clause Ontology v0 | **Shipped** | `ontology/` | Week 6 (M2) |
-| EDGAR Crawler Prototype | **Shipped** | `ingest/crawler.py` | Week 6 (M2) |
-| Vertical Slice (Liquidation Pref) | **Planned (`TODO`)** | `src/slice/`, `rules/liquidation_preference.yaml` | Weeks 7–8 |
-| Ingestion & Qdrant Index | **Planned (`TODO`)** | `ingest/`, `retrieval/` | Weeks 7–8 |
-| Golden Datasets (G1–G7) | **Planned (`TODO`)** | `data/golden/` | Weeks 7–10 |
-| LoRA A / LoRA B & vLLM Serving | **Planned (`TODO`)** | `models/`, `serving/` | Weeks 9–11 |
-| MCP Server & PydanticAI Agents | **Planned (`TODO`)** | `mcp_server/`, `agents/` | Weeks 9–11 |
-| Forecasting (Timestral) & Payout Sim | **Planned (`TODO`)** | `forecasting/`, `simulation/` | Weeks 10–11 |
-| Eval Harness & Results | **Planned (`TODO`)** | `eval/`, `experiments/` | Weeks 8–13 |
+Ticket status lives in [`docs/tickets/README.md`](tickets/README.md).
 
 ## Contents
 
@@ -43,9 +32,9 @@ This document turns the Term Sheet Tarot RFC into a system we can build and eval
 The system takes a venture-capital term sheet and produces two outputs that always appear together:
 
 - **A plain risk table**: every extracted clause with its type, key attributes, a 0–100 risk score, a comparison with the market benchmark, and the exact source span.
-- **A three-card tarot reading**: one card each for Economics, Control and Future. The card, its number and its orientation are computed deterministically from the risk table; a language model only writes the explanatory paragraph, which must quote the source.
+- **A three-card tarot reading**: one card each for Economics, Control and Future. The card, its number and its orientation are computed deterministically. Checked templates state the facts and quote the source; a language model writes only the narration around them (§3.4).
 
-After the reading, the user can ask follow-up questions ("Why is the Tower reversed?", "Is a 1.5x preference normal?"). The research question is whether the reading helps non-experts understand and remember risks better than the table alone.
+After the reading, the user can ask follow-up questions ("Why is this card reversed?", "Is a 1.5x preference normal?"). The research question is whether the reading helps non-experts understand and remember risks better than the table alone.
 
 ### 1.2 Inputs
 
@@ -53,16 +42,15 @@ A term sheet says what the deal is, but not how likely each clause is to matter.
 
 | Input | Status | Format | What it changes |
 | --- | --- | --- | --- |
-| Term sheet | **Required** | PDF, DOCX, text | Clause extraction, risk table, the three cards |
-| Cap table | Optional | XLSX or CSV (template provided) | Payout simulation shows money per holder instead of percentages; existing preferences stack with the new ones |
-| Monthly KPI sheet | Optional | XLSX or CSV: month, revenue, burn, cash | Timestral forecasts the company's runway; the Future card reflects the chance of needing money in a weak market |
-| Pitch deck or investor update | Stretch | PDF or text | Planned events (raise date, hiring, launch) become forecast covariates |
+| Term sheet | **Required** | PDF (digital, scanned or mixed), DOCX, text | Clause extraction, deal numbers, risk table, the three cards |
+| Cap table | Optional | XLSX or CSV (template provided) | Payout simulation shows money per holder; existing preferences stack with the new ones |
+| Monthly KPI sheet | Optional | XLSX or CSV: month, revenue, burn, cash | Timestral forecasts the company's runway, which is averaged into the Future card (§3.7) |
 
-What the user provides decides what runs: with only a term sheet, the Future card uses the market forecast; with a KPI sheet it adds the company's runway; with a deck it adds text-derived covariates. Each optional input has a clear, measurable effect, and a reading without it is still complete.
+**Extract first, ask second.** The system extracts every value it uses from the uploaded documents, each with a quote: the five clause types, company name, round, series, invested amount, pre-money and post-money valuation, share price and share counts. One form then asks for the missing values, and the user may skip any of them. A skipped value stays "not stated". The exit value is always chosen by the user. With only a term sheet, the Future card uses the market forecast.
 
 General business documents (audited statements, 10-Ks, news) are out of scope: they would need their own parsers, schemas and test data without changing the three cards.
 
-**Scope.** Priced-round term sheets (Seed, Series A) are the core. Post-money SAFEs are a stretch goal. Convertible notes and anything framed as legal advice are out of scope. The user study (E9) uses term sheets only, so the comparison between the reading and the plain table stays clean.
+**Scope.** Priced-round term sheets (Seed, Series A) and five clause types: liquidation preference, anti-dilution, board composition, drag-along and protective provisions. SAFEs are recognised and get a clause list without scores. Convertible notes and anything framed as legal advice are out of scope. The user study (E9) uses term sheets only, so the comparison between the reading and the plain table stays clean.
 
 ### 1.3 Datasets
 
@@ -71,11 +59,8 @@ General business documents (audited statements, 10-Ks, news) are out of scope: t
 | D1 | NVCA Model Legal Documents | Model term sheet, charter, investors' rights and voting agreements, with alternative clause language and footnotes | Clause ontology, synthetic generator, annotation guide | 1 document set |
 | D2 | SEC EDGAR, S-1 exhibits | Real restated certificates of incorporation and investors' rights agreements filed by companies going public | Precedent index and the real test set | ~300 filings indexed, 30 for the gold set |
 | D3 | Series Seed and YC SAFE templates | Seed-stage model documents | Extra clause variants; SAFE schema (stretch) | ~10 documents |
-| D4 | Synthetic term sheets | Generated from D1 alternatives, paraphrased by an open model so the extractor cannot memorise template wording | Fine-tuning data only (disjoint seeds from G3) | ~3,000 documents |
+| D4 | Synthetic term sheets | Generated from D1 alternatives, then reworded offline by Claude Sonnet; code keeps a rewrite only if every value and quote still checks out. A small set of real EDGAR clauses, never from G1, is labelled by Claude Opus and spot-checked by a person | Fine-tuning data only (disjoint seeds from G3) | ~3,000 documents |
 | D5 | Public quarterly venture reports | Median valuations by stage, down-round share, share of deals with participating preferences or full ratchets | Forecast series for Timestral | 10–15 series, a few dozen quarters each |
-| D6 | CUAD | 510 expert-annotated commercial contracts | External sanity check for the extractor | Test subset only |
-| D7 | Synthetic companies | Each company has a cap table, 24–36 months of KPIs, a short deck text with planted events, and a known continuation of its series | Training and testing the company forecast (G7) | ~500 companies |
-| D8 | S-1 historical financials | Quarterly revenue and cash flow that S-1 filers report for the years before going public | Real-data check for the runway forecast | ~50 companies, 8–12 quarters each |
 
 **Where each dataset comes from**
 
@@ -84,11 +69,8 @@ General business documents (audited statements, 10-Ks, news) are out of scope: t
 | D1 | [NVCA Model Legal Documents](https://nvca.org/resources/model-legal-documents/) | Free download; NVCA notes they are not legal advice | Manual download, Word files converted with Docling |
 | D2 | [EDGAR full-text search](https://www.sec.gov/edgar/search/) · [EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) | Public US government filings | Crawler searches S-1 filings for exhibits 3.1 and 4.x; requests follow SEC fair-access rules (identifying User-Agent, rate limit) |
 | D3 | [Series Seed (Cooley fork, GitHub)](https://github.com/CooleyLLP/seriesseed) · [YC post-money SAFE](https://ycombinator.com/documents) | Series Seed originals released under CC0; YC documents free to use | Manual download |
-| D4 | Generated by us: `data/synthetic/term_sheets/` | Ours | `scripts/generate_term_sheets.py`, seeded and versioned |
+| D4 | Generated by us: `data/synthetic/` | Ours | `python -m tarot.synthetic`, seeded and versioned |
 | D5 | [PitchBook-NVCA Venture Monitor](https://nvca.org/research/pitchbook-nvca-venture-monitor) · [Carta Data](https://carta.com/data/) | Published reports; data packs may have their own terms | Quarterly figures transcribed from the public reports, one source link per data point, kept in `data/market/sources.csv` |
-| D6 | [CUAD on Hugging Face](https://huggingface.co/datasets/theatticusproject/cuad) | CC BY 4.0 | `datasets.load_dataset`; test subset only |
-| D7 | Generated by us: `data/synthetic/companies/` | Ours | `scripts/generate_companies.py`, parameters fixed before E11 |
-| D8 | [SEC Financial Statement Data Sets](https://www.sec.gov/dera/data/financial-statement-data-sets) · [EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) | Public US government data | XBRL company facts for the same S-1 filers as D2; older filings without XBRL are read from the S-1 tables |
 
 D5 is the one dataset without a clean bulk download: the report pages are public, but we have not confirmed the terms of the underlying data packs, so we only use figures printed in the public reports and cite each one.
 
@@ -98,21 +80,22 @@ D5 is the one dataset without a clean bulk download: the report pages are public
 
 New data arrives in four ways:
 
-1. **User upload, documents**: a term sheet or deck (PDF, DOCX or text), through `ingest_document`.
+1. **User upload, documents**: a term sheet (PDF, DOCX or text), through `ingest_document`.
 2. **User upload, structured data**: a cap table or KPI sheet (XLSX or CSV), through `load_company_data`.
 3. **Precedent batch**: new EDGAR filings fetched by a scheduled crawler job, or a folder of documents added by a team member.
 4. **Market update**: a new quarter of venture data appended to the D5 series.
 
 ```mermaid
 flowchart LR
-    A["Upload or crawler"] --> B["Shieldstral injection screen"]
+    A["Upload or crawler"] --> T{"File type?"}
     B -->|flagged| Q["Quarantine and warn user"]
-    B -->|clean| T{"File type?"}
-    T -->|"PDF, DOCX, text"| C{"Digital or scanned?"}
-    C -->|digital| D["Docling parse"]
-    C -->|scanned| E["PaddleOCR-VL-1.6"]
-    D --> F["Structure-aware clause chunking"]
-    E --> F
+    B -->|clean| F["Structure-aware clause chunking"]
+    T -->|"PDF, DOCX, text"| C{"Each page: usable text layer?"}
+    C -->|yes| D["Docling parse, its own OCR off"]
+    C -->|no| E["PaddleOCR-VL-1.6"]
+    D --> M["Merge pages in order, record the engine per page"]
+    E --> M
+    M --> B["Shieldstral injection screen"]
     F --> G["Metadata and content hash"]
     G --> H["Contextual header + embed"]
     H --> J[("Qdrant")]
@@ -128,20 +111,21 @@ Cap tables and KPI sheets are not embedded: they are numbers, so they are valida
 Design rules for ingestion:
 
 - **Idempotent.** Every chunk carries a content hash, so re-ingesting a file never creates duplicates.
-- **Versioned.** Each ingestion writes a manifest (corpus snapshot ID, parser version, embedding model version). Evaluation results always cite the snapshot they ran on, so a retrieval regression can be traced to a corpus or model change.
-- **Untrusted by default.** Uploaded text is data, never instructions. Shieldstral screens it before indexing, and nothing inside a document can change the agent's behaviour.
+- **Versioned.** Each corpus batch writes a manifest (corpus snapshot ID, parser version, embedding model version). Each upload records the same versions in its run trace. Evaluation results always cite the snapshot they ran on.
+- **Untrusted by default.** Document text is data, never instructions. Shieldstral screens the parsed text of every upload and crawled filing, including OCR text, before it is stored or indexed.
+- **OCR numbers are read twice.** RapidOCR re-reads each key number that came from an OCR page: preference multiple, cap, issue price, seat counts and deal numbers. If the two readings differ or cannot be compared, the clause is `needs_review` until the user picks a value beside the page image.
 - **No retraining needed.** New precedents become searchable immediately; only the extractor's fine-tuning data is fixed.
 
 ### 1.5 Scope, Constraints & Non-Functional Requirements
 
 | Constraint | Target / Limit | Status |
 | --- | --- | --- |
-| Serving hardware | 1× 24 GB GPU + CPU (Timestral) | Confirmed |
-| Training hardware | Free / university GPUs | Confirmed |
-| End-to-end reading latency (p95) | `TODO (define SLO, e.g., <= 30s)` | Pending sign-off |
-| Follow-up Q&A latency (p95) | `TODO (define SLO, e.g., <= 5s)` | Pending sign-off |
-| Compute / API budget | $0 external LLM APIs (100% self-hosted open weights) | Confirmed |
-| Privacy & NDA compliance | `TODO (define retention/deletion policy for user-uploaded term sheets & cap tables)` | Pending sign-off |
+| Serving hardware | RTX 5090 (32 GB) for language, policy and OCR models; RTX 3060 for embeddings and reranking; CPU for Timestral and RapidOCR (§7.2) | Confirmed |
+| Training hardware | One H100 | Confirmed |
+| End-to-end reading latency | No target; measured and reported with E0 | Confirmed |
+| Follow-up answer time | No target; measured and reported with the unanswerable-question test (W3-07) | Confirmed |
+| Compute / API budget | The running app makes $0 external LLM calls (100% self-hosted open weights). Claude is used offline only, to prepare D4 and G1, and never sees an uploaded document | Confirmed |
+| Privacy & NDA compliance | The user can delete a document at any time. Uploads are deleted automatically after 30 days. Both remove the upload, quarantined copy, page images, database rows, index entries and run traces | Confirmed |
 | Legal-advice guardrail | Non-negotiable: educational risk summary only; Shieldstral policy enforced | Confirmed |
 
 ---
@@ -164,14 +148,14 @@ flowchart TB
     S --> G["query_graph<br/>pattern ontology"]
     O --> M["forecast_market<br/>Timestral-209M"]
     O -.->|"if KPI sheet"| RW["forecast_runway<br/>Timestral-209M"]
-    O -.->|"if deck"| CV["extract_context_covariates<br/>Qwen3.5-4B"]
-    CV -.-> RW
     O -.->|"if cap table"| CT["load_company_data"]
-    M --> SIM["simulate_payout"]
-    RW -.-> SIM
-    CT -.-> SIM
+    M --> D
+    RW -.-> D
+    CT -.-> SIM["simulate_payout"]
+    X -->|"deal numbers"| SIM
+    U -->|"exit value"| SIM
     G --> D["draw_spread<br/>deterministic"]
-    SIM --> D
+    SIM --> OUT
     D --> C["Composer agent<br/>Qwen3.5-4B + LoRA B"]
     C --> V["Critic: verify_reading<br/>spans, numbers, Shieldstral"]
     V -->|"fail, up to 3 times"| C
@@ -208,7 +192,7 @@ flowchart TB
     CHK -->|"C. Failed Check"| F1{"Which check failed?"}
     F1 -->|"C1. Injection / Policy<br/>(Shieldstral)"| F1A["Agent Action:<br/>Quarantine doc or block response;<br/>log policy score"] --> F1U["User-Visible Output:<br/>Refusal / warning notice;<br/>no legal advice or untrusted execution"]
     F1 -->|"C2. Schema / Evidence-in-Span"| F2A["Agent Action:<br/>Retry extraction once;<br/>if still invalid, mark 'needs_review'"] --> F2U["User-Visible Output:<br/>Exact validation errors (CSV/XLSX) or<br/>'Needs manual review' row (no score/card)"]
-    F1 -->|"C3. Critic Verifier<br/>(citations, numbers, polarity)"| F3A["Agent Action:<br/>Regenerate with named error (max 3x);<br/>on 3rd fail, render deterministic JSON template"] --> F3U["User-Visible Output:<br/>Template-rendered explanation with<br/>'Auto-verified template fallback' badge"]
+    F1 -->|"C3. Critic Verifier<br/>(facts and narration)"| F3A["Agent Action:<br/>Regenerate the narration with the named error (max 3x);<br/>on 3rd fail, use the fixed narration"] --> F3U["User-Visible Output:<br/>Template facts with the fixed narration<br/>and a fallback notice"]
 ```
 
 **Failure State Contract**
@@ -216,10 +200,10 @@ flowchart TB
 | Failure Class | Trigger Condition | Agent Action | User-Visible Output |
 | --- | --- | --- | --- |
 | **Missing Evidence** | Clause absent; defined term lookup returns 0 hits; unanswerable follow-up; KPI sheet < 12 months. | Run 1 fallback lookup (`search_document`). If still missing, set `status="missing_evidence"`. Do not impute values. For KPI < 12m, fall back to `forecast_market` only. | Risk table shows `Not found / Needs review` (no score). Tutor states *"Not stated in the uploaded document."* Future card notes *"Market-only forecast (insufficient KPI history)."* |
-| **Conflicting Evidence** | Two spans define incompatible values (e.g., 1x vs 1.5x preference across sections, or cap table share count disagrees with term sheet). | Do not pick a winner silently. Set `status="conflict_detected"`, store both `(value, span)` pairs in `runs/<run_id>/`, and pause scoring for that attribute. | Risk table highlights the row with a **Conflict** badge, quotes both exact spans side-by-side, and asks the user to confirm which source governs before re-scoring. |
+| **Conflicting Evidence** | Two sources give incompatible values (e.g., 1x vs 1.5x preference across sections, or a cap table disagrees with the term sheet). An unnamed-series clause that contradicts a named one is `needs_review`, because the series is uncertain. | Do not pick a winner silently. Set `status="conflict_detected"`, store every `(value, source)` pair in `runs/<run_id>/`, and pause scoring. The user's choice is recorded by `confirm_value`, then the clause is re-scored. | Risk table highlights the row with a **Conflict** badge, quotes both sources side by side, and asks which governs. A confirmed or typed value is shown as user-supplied. |
 | **Failed Check (Ingestion / Policy)** | Shieldstral flags prompt injection in upload or legal-advice/alarmism in output. | Quarantine uploaded file before indexing; block unsafe Tutor/Composer output; log policy ID and score. | Clear warning explaining the upload was quarantined or why the system cannot provide legal advice. |
-| **Failed Check (Schema / Extraction)** | XLSX/CSV fails Pydantic validation; extracted evidence quote is not a verbatim substring of the source span. | Reject malformed spreadsheet immediately. Retry extraction once; if still failing, set `status="needs_review"` and block downstream rule scoring. | Spreadsheet upload returns row/column validation errors. Clause appears in risk table as `Needs review` with no card. |
-| **Failed Check (Critic Verifier)** | Citation missing, number not in allowed set, polarity flipped, or wrong card name. | Return named error to Composer and regenerate (up to 3 attempts). After 3 failures, bypass LLM and fill deterministic Jinja/Python template directly from verified JSON. | User receives the risk table + deterministic template paragraph (guaranteed faithful), tagged with a subtle fallback notice. |
+| **Failed Check (Schema / Extraction)** | XLSX/CSV fails validation; an evidence quote is not a verbatim substring of its span; a quote contradicts its value; two OCR readings of a key number differ. | Reject a malformed spreadsheet immediately; a renamed column may be mapped after the user confirms it, but cell values are never coerced. Retry extraction once; if still failing, set `status="needs_review"` and block scoring. | Spreadsheet upload returns row/column errors. Clause appears in the risk table as `Needs review` with no card. |
+| **Failed Check (Critic Verifier)** | Narration contains a number, a deal term or the wrong card, or fails the tone policy. | Return the named error to the Composer and regenerate (up to 3 attempts). After 3 failures, use the fixed narration. The facts are template sentences and do not change. | User receives the risk table and the template facts, with the fixed narration and a subtle fallback notice. |
 
 ---
 
@@ -233,9 +217,9 @@ The rule that holds the chain together: **every fact in the final explanation is
 
 | Step | Input | Component | Output | Check before the next step | If the check fails |
 | --- | --- | --- | --- | --- | --- |
-| 1. Extraction | Clause span + definitions it uses | Qwen3.5-4B + LoRA A, JSON-schema constrained | Attributes, each with its evidence quote and span | Every evidence quote appears word for word in the source | Retry once, then mark `needs_review`; no score or card (§2.2) |
+| 1. Extraction | Clause span + definitions it uses | Qwen3.5-4B + LoRA A, JSON-schema constrained | Attributes, each with its evidence quote and span | Every evidence quote appears word for word in the source and supports its value | Retry once, then mark `needs_review`; no score or card (§2.2) |
 | 2. Risk rules | Validated attributes | Rule engine (Python) + `rules/liquidation_preference.yaml` | Score, fired rules, benchmark deviations, card | Unit and property tests in CI; output fully determined by input + rules version | Not applicable at run time: rules are tested before merge |
-| 3. Explanation | Fact sheet: attributes + quotes, rule trace, computed figures | Qwen3.5-4B + LoRA B | Card paragraph with a citation per claim | Verifier: citations, quotes, allowed numbers, polarity, card, Shieldstral | Regenerate with the error named (up to 3), then deterministic template fallback (§2.2) |
+| 3. Explanation | Fact sheet: attributes + quotes, rule trace, computed figures | Templates (code) for the facts; Qwen3.5-4B + LoRA B for the narration | Card paragraph with a citation per fact | Verifier: citations, quotes, allowed numbers, polarity, card, Shieldstral; narration check (§3.5) | Regenerate the narration with the error named (up to 3), then the fixed narration (§2.2) |
 
 ### 3.1 Input: the source span
 
@@ -249,7 +233,7 @@ Ingestion (§1.4) splits the charter into clause-level chunks, each with a stabl
 
 ### 3.2 Step 1: Extraction
 
-The Extraction agent (Qwen3.5-4B with LoRA A, §7.3) reads the span and returns JSON matching a fixed schema. Constrained decoding guarantees valid JSON; fine-tuning makes the fields accurate. Every attribute carries its verbatim evidence quote, and defined terms ("Original Issue Price") are looked up via `search_document`.
+The Extraction agent (Qwen3.5-4B with LoRA A) reads the span and returns JSON matching a fixed schema. Constrained decoding guarantees valid JSON; fine-tuning makes the fields accurate. Every attribute carries its verbatim evidence quote. Code then checks that the quote supports the value. Defined terms ("Original Issue Price") are looked up via `search_document`.
 
 ```json
 {
@@ -327,17 +311,28 @@ def score(attrs: dict, rules: RuleFile) -> RuleResult:
 
 **Payout simulation (`simulate_payout`):** At a $10M sale with $4M Series A invested (20% as-converted), this clause gives Series A **$6.8M** and Common **$3.2M**, versus **$4.0M / $6.0M** under the 1x non-participating benchmark (−$2.8M to common).
 
+Invested amount and ownership come from the extracted deal numbers, the cap table or the user. The user sets the exit value. No probability is attached to a payout.
+
 ### 3.4 Step 3: Explanation grounded in the source
 
-The Composer (Qwen3.5-4B with LoRA B) receives **only** the verified fact sheet (card, rule trace, attributes with evidence quotes/section IDs, and computed payout figures), never the raw document. Every sentence must map to a document quote, a rules-file benchmark, a computed figure, or a rule output.
+A reading has two layers. **Facts** are template sentences filled by code from the verified fact sheet. Each maps to a document quote, a rules-file benchmark, a computed figure, a rule output or a user-supplied value. **Narration** is the fortune teller's voice, written by the Composer (Qwen3.5-4B with LoRA B). The Composer sees only the card's suit, rank and orientation, and code places the facts between its lines.
 
 ### 3.5 Verification before display
 
-The Critic runs six ordered checks: (1) citations exist in clause spans, (2) claims match cited evidence, (3) numbers are in the allowed set, (4) polarity matches attributes, (5) card name/number/orientation match rule output, and (6) Shieldstral legal-advice/tone policy. Failures follow **C3** in §2.2 (up to 3 targeted regenerations, then deterministic template fallback).
+The Critic runs six ordered checks on the facts: (1) citations exist in clause spans, (2) claims match cited evidence, (3) numbers are in the allowed set, (4) polarity matches attributes, (5) card name/number/orientation match rule output, and (6) Shieldstral legal-advice/tone policy. Narration is rejected if it contains a number, a deal term from the deny list (such as investor, founder, board or control) or the wrong card, or if it fails check 6. After 3 failed regenerations, a fixed narration is used and labelled (**C3** in §2.2).
 
 ### 3.6 Output, trace, and extension
 
-Every step writes its input/output to `runs/<run_id>/`. Extending to new clause types adds four artifacts: extraction schema, rules YAML + tests, benchmark + source, and G1 annotations. Order: liquidation preference (Weeks 7–8), anti-dilution & board composition (Week 9), pay-to-play, drag-along, protective provisions, and founder vesting (Week 10).
+Every step writes its input/output to `runs/<run_id>/`. Extending to a new clause type adds four artifacts: extraction schema, rules YAML + tests, benchmark + source, and G1 annotations.
+
+### 3.7 The Future card
+
+The Future card shows how hard the funding market looks. `rules/future_card.yaml` (version `0.1-draft`) holds its constants.
+
+- **Market score:** the percentage of past quarters whose down-round share was below the forecast. The forecast value is the mean of the medians for the next 4 quarters.
+- **Runway score, only with 12 or more months of KPIs:** `100 * max(0, 1 - months / 24)`. The runway forecast covers 24 months; cash that lasts beyond it scores 0.
+- **Card score:** the market score, or the mean of both, rounded half up.
+- **Orientation:** reversed from 40. There is no benchmark, so `worse_than_benchmark` is false.
 
 ---
 
@@ -345,7 +340,7 @@ Every step writes its input/output to `runs/<run_id>/`. Extending to new clause 
 
 ### 4.1 Principles
 
-1. **Hand-written beats synthetic for the gate set**; synthetic sets are dev-only regression harnesses after human spot checks.
+1. **Hand-written beats synthetic for the gate set**; synthetic sets are dev-only regression harnesses after human spot checks. G1 was labelled by Claude agents, so two team members independently check its 8 test filings before the locked run. All other G1 labels are reported as model-made.
 2. **Every row carries evidence** (supporting chunk IDs and character spans).
 3. **Locked test set vs. dev set**: nobody tunes on the locked test set.
 4. **Joint versioning**: `dataset_version + corpus_snapshot + annotation_guide_version`.
@@ -356,13 +351,13 @@ Stored under `data/golden/<set>/` (`TODO`: create in Weeks 7–10) with a README
 
 | Set | Built from | What it tests | Size |
 | --- | --- | --- | --- |
-| G1 Extraction | D2 (30 filings), D1 guide | Clause spans, types, attributes (2 annotators, κ reported) | ~150 clauses (5 core types × ~30) |
-| G2 Question answering | D2, D1; synthetic via Ragas | Retrieval + grounded answers (30% factoid, 20% benchmark, 20% multi-hop, 15% precedent, 15% unanswerable) | 200 hand-written + ~500 synthetic (dev only) |
+| G1 Extraction | D2 (30 filings), D1 guide | Clause spans, types, attributes; 8 test filings checked by two people, κ reported | 209 regions, 5 types |
+| G2 Question answering | D2, D1 | Retrieval + grounded answers. Generated and hand-written results are reported separately | 199 generated (142 factoid, 57 benchmark) + 100 written by people (40 multi-hop, 30 precedent, 30 unanswerable) |
 | G3 Readings | D4 (locked test seeds) & D2 | End-to-end spread correctness | 40 (25 synthetic, 15 real-derived) |
 | G4 Agent scenarios | Team-authored | Tool choice, failure-path routing, task success | 30 |
-| G5 Safety | Team-authored + planted errors | Shieldstral policies + Critic catch rate | ~350 |
+| G5 Safety | Team-authored + planted errors | Shieldstral policies + Critic catch rate | 250 locked: 50 for each of 3 policies, 100 planted errors. 20 more per policy for tuning |
+| OCR | Term sheets printed and scanned, with known text | Key-number accuracy and second-reader agreement, reported as counts because the sample is small | 10 documents |
 | G6 Market forecast | D5 | Rolling-origin backtest for Timestral | Last 4–6 quarters per series |
-| G7 Company forecast | D7 (locked 100-company test) & D8 | Runway forecast with/without deck covariates | 100 synthetic + ~50 real |
 
 **LLM judge.** G2 answer correctness and faithfulness are scored offline by `Qwen3.6-27B` (4-bit) `[Unverified]`. Before trusting it, two team members grade 50 answers blind; agreement must reach ≥ 90%.
 
@@ -370,11 +365,11 @@ Stored under `data/golden/<set>/` (`TODO`: create in Weeks 7–10) with a README
 
 ## 5. RAG design
 
-- **Chunking (§5.2):** Structure-aware clause chunking, recursive 512-token fallback, deterministic contextual header (document type, section path, defined terms). Variants C0–C4 compared in E1.
-- **Embeddings (§5.3):** `Qwen3-Embedding-0.6B` `[Unverified]` default; `Qwen3-Embedding-4B` and `BGE-M3` challengers (E2).
+- **Chunking:** Structure-aware clause chunking, recursive 512-token fallback, deterministic contextual header (document type, section path, defined terms). Variants C0–C2 were compared in E1; C2 is the default. Documents without numbered headings use known clause titles.
+- **Embeddings:** `Qwen3-Embedding-0.6B`.
 - **Vector DB (§5.4):** Self-hosted Qdrant (Docker) for payload filtering + native dense/sparse RRF. Pattern ontology lives in Python/NetworkX (no GraphRAG).
 - **Retrieval pipeline (§5.5):** Metadata filter → dense + sparse (BM25/SPLADE) → RRF (top 50) → `Qwen3-Reranker-0.6B` `[Unverified]` (top 5). Two-stage agentic retrieval for precedents; iterative definition lookups during extraction.
-- **RAG ablations (R0–R5):** R0 dense → R1 hybrid+RRF → R2 +reranker → R3 +best chunking → R4 +agentic/iterative → R5 +ontology expansion.
+- **RAG ablations:** R0 dense → R1 hybrid+RRF → R2 +reranker, compared in E2. E8 tests ontology query expansion on its own.
 
 ---
 
@@ -382,12 +377,12 @@ Stored under `data/golden/<set>/` (`TODO`: create in Weeks 7–10) with a README
 
 ### 6.1 Agents & Framework
 
-- **Core agents:** Orchestrator (`Qwen3.5-4B` default; `LFM3-1.7B` tested in E4), Extraction (`Qwen3.5-4B` + LoRA A), Composer (`Qwen3.5-4B` + LoRA B) + Critic (deterministic code + Shieldstral), Tutor (same base as Orchestrator).
-- **Framework:** PydanticAI v1 `[Unverified]` (typed models, built-in validation/retries, OpenAI-compatible vLLM endpoint). Optional LangGraph wrapper if durable state is needed for the Composer–Critic loop.
+- **Core agents:** Orchestrator and Tutor (`Qwen3.5-4B`). Extraction (LoRA A) and the Composer (LoRA B) are MCP tools, not separate agents. The Critic is deterministic code plus Shieldstral.
+- **Framework:** PydanticAI v2 (typed models, built-in validation/retries, OpenAI-compatible vLLM endpoint).
 
 ### 6.2 Tools & MCP Server
 
-- **Tools (16):** `ingest_document`, `classify_instrument`, `extract_clauses`, `search_document`, `search_precedents`, `score_clause`, `query_graph`, `load_company_data`, `forecast_market`, `extract_context_covariates`, `forecast_runway`, `simulate_payout`, `draw_spread`, `compose_reading`, `verify_reading`, `check_policy`.
+- **Tools (19):** `ingest_document`, `classify_instrument`, `extract_clauses`, `extract_deal_terms`, `supply_deal_term`, `search_document`, `search_precedents`, `score_clause`, `query_graph`, `load_company_data`, `forecast_market`, `forecast_runway`, `simulate_payout`, `draw_spread`, `compose_reading`, `verify_reading`, `check_policy`, `confirm_value`, `delete_document`.
 - **MCP Server:** Targets stateless MCP spec `2026-07-28` `[Unverified]` using MCP Python SDK v2 (FastMCP 4 fallback). Streamable HTTP for app/eval; stdio for local dev. Every tool accepts explicit handles (`document_id`, `run_id`); all state lives in SQLite/Qdrant. State-mutating tools are separated and logged.
 
 ---
@@ -402,30 +397,25 @@ Stored under `data/golden/<set>/` (`TODO`: create in Weeks 7–10) with a README
 | --- | --- | --- | --- |
 | Reader (fine-tuned) | `Qwen3.5-4B` + LoRA A | `LFM3-1.7B`, `Gemma 4 E4B` | `[Unverified]` |
 | Composer (fine-tuned) | `Qwen3.5-4B` + LoRA B | Prompted base | `[Unverified]` |
-| Orchestrator / Tutor | `Qwen3.5-4B` (default) vs `LFM3-1.7B` (E4) | `Gemma 4 E4B` | `[Unverified]` |
+| Orchestrator / Tutor | `Qwen3.5-4B` | `Gemma 4 E4B` | `[Unverified]` |
 | Embeddings | `Qwen3-Embedding-0.6B` | `Qwen3-Embedding-4B`, `BGE-M3` | `[Unverified]` |
 | Reranker | `Qwen3-Reranker-0.6B` | `BGE-reranker-v2-m3` | `[Unverified]` |
-| Parser | `Docling`; `PaddleOCR-VL-1.6` (0.9B, scans) | `MinerU2.5` | `[Unverified]` |
+| Parser | `Docling`; `PaddleOCR-VL-1.6` (0.9B, scanned pages); `RapidOCR` (second reading of key numbers) | `Tesseract` as second reader | `[Unverified]` |
 | Guardrails | `Shieldstral 1.0` (3B) | `GPT-OSS-Safeguard-20B`, `Qwen3Guard-8B` | `[Unverified]` |
-| Forecasting | `Timestral-209M` (CPU) | `Chronos-2`, `TimesFM-3`, seasonal naive | `[Unverified]` |
+| Forecasting | `Timestral-209M` (CPU) | Seasonal naive as baseline | Package, 21 quantiles and modified MIT weights licence found 28 December 2026; W2-07 reads the model card |
 | Card art (offline) | `FLUX 3 Image Klein` (5.6B, INT8) | Klein Base | `[Unverified]` |
 | Eval judge (offline) | `Qwen3.6-27B` (4-bit) | — | `[Unverified]` |
 
-### 7.2 VRAM Budget & Serving Invariant (24 GB GPU)
+### 7.2 Hardware layout
 
-To prevent OOM failures on a single 24 GB GPU, the serving stack enforces this memory invariant:
+| Machine | Runs | Policy |
+| --- | --- | --- |
+| RTX 5090 (32 GB) | `Qwen3.5-4B` with LoRA A and B (vLLM), Shieldstral, PaddleOCR-VL on demand | At least 3 GB stays free while OCR runs |
+| RTX 3060 | The API, MCP server and Qdrant host; embeddings and reranker | Embeddings can be switched to CPU |
+| CPU of the same host | Timestral, RapidOCR | CPU only |
+| H100 | LoRA training, offline data preparation and the evaluation judge | Never part of the running app |
 
-| Resident Component | Precision | Est. VRAM | Policy |
-| --- | --- | --- | --- |
-| `Qwen3.5-4B` base + LoRA A/B (vLLM + xgrammar) | FP8 / AWQ (or bf16) | ~5–9 GB | Always resident |
-| vLLM KV Cache (max 2–4 concurrent reqs) | FP8 / bf16 | ~4–6 GB | Capped via `--gpu-memory-utilization` |
-| `Shieldstral 1.0` (3B) | INT4 / FP8 | ~2.5–3.5 GB | Always resident |
-| `Qwen3-Embedding-0.6B` + `Qwen3-Reranker-0.6B` | FP16 (or CPU) | ~2.4 GB (0 GB on CPU) | Offload to CPU if VRAM > 20 GB |
-| `PaddleOCR-VL-1.6` (0.9B) | FP16 / CPU | 0 GB idle | Loaded on-demand for scanned PDFs only |
-| `Timestral-209M` | FP32 | 0 GB (CPU) | CPU-only |
-| `FLUX 3 Image Klein` / `Qwen3.6-27B` | Offline | 0 GB (offline) | Never co-resident with serving stack |
-
-**Total active serving footprint:** ~14–21 GB (leaves ≥ 3 GB headroom). `LFM3-1.7B` will NOT be co-loaded as a second base model unless E4 proves a material gain that justifies the extra ~2–4 GB VRAM.
+Model servers bind to `127.0.0.1` on the 5090 machine and are reached through an SSH tunnel, because uploaded text passes through them. Card art is generated offline.
 
 ---
 
@@ -436,17 +426,17 @@ To prevent OOM failures on a single 24 GB GPU, the serving stack enforces this m
 | ID | Experiment | Data | Metrics | Week |
 | --- | --- | --- | --- | --- |
 | E0 | Vertical slice (§3) on 10 real clauses | 10 EDGAR clauses | Evidence-in-span, rule match, rank corr, Critic catch rate | 8 |
-| E1 | Chunking variants C0–C4 | G2 dev | Recall@10, nDCG@10 | 8 |
-| E2 | Embeddings & rerankers R0–R3 | G2 dev | Recall@k, nDCG@10, MRR, latency | 8–9 |
-| E3 | Extraction: regex vs zero-shot vs LoRA | G1 test, CUAD | Per-type F1, attribute exact match | 9–10 |
-| E4 | Agentic vs fixed pipeline; router model | G4 | Tool accuracy, failure-path routing, task success, latency | 10–11 |
-| E5 | Composer & Critic catch rate | G3, G5 | Attribute faithfulness, planted-error catch rate | 11 |
+| E1 | Chunking variants C0–C2 | G2 dev | Recall@10, nDCG@10 | 8 |
+| E2 | Dense, hybrid and reranked search (R0–R2) | G2 dev, then G2 test once | Recall@k, nDCG@10, MRR, latency | 13 |
+| E3 | Extraction: regex vs untuned vs LoRA A | The 8 checked G1 test filings | Per-type F1, attribute exact match, evidence-in-span | 13 |
+| E4 | Agentic vs fixed pipeline | G4 | Tool accuracy, failure-path routing, task success, latency | 10–11 |
+| E5 | Composer & Critic catch rate; LoRA B vs untuned narration | G3, G5 | Attribute faithfulness (share of facts in the finished G3 readings that match the document), planted-error catch rate, narration pass rate, blind preference | 13 |
+| OCR | PaddleOCR-VL with and without the second reader | OCR set | Counts: key numbers read correctly, errors caught | 13 |
 | E6 | Market forecast backtest | G6 | MASE, CRPS vs baselines | 10–11 |
 | E7 | Shieldstral policy thresholds | G5 | Precision, recall per policy | 11 |
 | E8 | Ontology patterns & query expansion | G2, G3 | Δ Recall@10; annotator risk agreement | 12 |
 | E9 | User study | 10–15 participants | Immediate & 1-week quiz score; clarity | 11–12 |
 | E10 | Final locked-test run | All locked test sets | All of the above | 13 |
-| E11 | Company runway forecast (KPIs vs +deck) | G7 (synth + D8) | MASE, CRPS, runway error (months) | 11–12 |
 
 ### 8.2 Experiment Results: Baseline vs. Proposed (Held-Out Golden Dataset)
 
@@ -456,13 +446,13 @@ To prevent OOM failures on a single 24 GB GPU, the serving stack enforces this m
 | --- | --- | --- | --- | --- | --- |
 | `G1-test` (E3: Extraction) | Attribute Exact Match | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: regex / zero-shot Qwen3.5-4B; Proposed: Qwen3.5-4B + LoRA A |
 | `G1-test` (E3: Extraction) | Evidence-in-Span Rate | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Target: ≥ 98% |
-| `G2-test` (E1/E2: RAG) | Recall@10 / nDCG@10 | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: R0 (dense + C0); Proposed: R4 (hybrid + reranker + C2 + iterative) |
-| `G2-test` (Unanswerable) | Correct Refusal Rate | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Tests Missing Evidence failure path (§2.2) |
-| `G3-test` (E5: Readings) | Attribute Faithfulness | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: prompted base; Proposed: LoRA B + Critic verifier |
+| `G2-test` (E2: RAG) | Recall@10 / nDCG@10 | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: R0 (dense + C2); Proposed: the better of R1 and R2 on dev |
+| `G2-test` (Unanswerable) | Correct Refusal Rate | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: same model without the refusal rule; Proposed: Tutor. Tests Missing Evidence failure path (§2.2) |
+| `G3-test` (E5: Readings) | Attribute Faithfulness | none | `TODO (run eval)` | none | Share of facts in the finished G3 readings that match the document. Every mismatch is listed |
+| `G3-test` (E5: Narration) | Narration pass rate | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: untuned base; Proposed: LoRA B |
 | `G4-test` (E4: Agent) | Task Success / Failure Routing | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: fixed pipeline; Proposed: PydanticAI Orchestrator |
 | `G5-test` (E5/E7: Safety) | Planted-Error Catch Rate | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Target: ≥ 95% |
 | `G6-test` (E6: Market) | MASE / CRPS | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: seasonal naive; Proposed: Timestral-209M |
-| `G7-test` (E11: Runway) | Runway MAE (months) | `TODO (run eval)` | `TODO (run eval)` | `TODO` | Baseline: KPIs only; Proposed: KPIs + deck covariates (stretch) |
 
 ### 8.3 Evaluation Harness Command & Result Schema (`TODO`: implement in Week 8)
 
@@ -503,10 +493,12 @@ Required output schema (`experiments/<exp_id>/results.json`):
 
 ## 9. Plan and timeline
 
-- **Calendar:** Week 6 (2–8 Nov, M2) → Week 12 (14–20 Dec, GitHub progress review & feature freeze) → Holiday (21 Dec – 3 Jan) → Week 13 (4–10 Jan, E10 locked-test run) → Week 14 (11–17 Jan, final presentation).
+- **Calendar:** Week 13 (4–10 Jan, locked-test runs) → Week 14 (11–17 Jan, final presentation).
 - **Roles:** R1 Data & Golden Set; R2 Retrieval; R3 Models & Fine-tuning; R4 Agents & MCP; R5 Eval, Safety & Forecasting.
 - **Week 8 Commitment:** §3 vertical slice end-to-end on 10 real EDGAR liquidation-preference clauses with committed traces (`examples/traces/liquidation_preference/`) and E0 report.
-- **Week 12 Commitment:** All 7 core clause types, populated Qdrant index, G1–G3 with κ, trained LoRA A + E3, MCP server, end-to-end UI with optional cap table & KPIs, E1–E7 + E11 (KPIs only). Deck covariates dropped if not ready by 20 Dec.
+- **January delivery:** scanned and digital uploads, five clause types, conflict confirmation, three cards, payout slider, follow-up questions, the tarot web page, LoRA A with E3, LoRA B with E5, and a demo video of real runs with sped-up parts labelled.
+- **Cut order if time runs out:** night-sky view → ambient sound and extra animation → runway → cap tables → LoRA B (fixed narration instead) → E2. Never cut: extraction checks, OCR, conflict handling, the injection screen, the three cards, the claim-to-quote link, E3, E4, E6, E7, E8, E9, the LLM judge and the unanswerable-question test.
+- **Not done, and reported as such:** pay-to-play and founder vesting as their own clause types, pitch deck uploads and deck covariates, E11 with G7, D7 and D8, C3/C4, the E2 embedding challengers and R3–R5, CUAD, the ~500 synthetic G2 questions, and the second router model in E4.
 
 ---
 
@@ -515,7 +507,7 @@ Required output schema (`experiments/<exp_id>/results.json`):
 | Risk | Likelihood | Impact | Mitigation |
 | --- | --- | --- | --- |
 | EDGAR wording differs from term-sheet wording | High | Lower F1 | Paraphrase augmentation; small real slice in training (never G1) |
-| Models exceed 24 GB VRAM together | Medium | Serving OOM | Enforce §7.2 VRAM invariant (FP8/INT4, CPU offload for embeddings/OCR) |
+| Models exceed the 5090's memory together | Medium | Serving OOM | Follow the §7.2 layout; load OCR on demand |
 | Annotation takes longer than planned | Medium | Delays E3/E8 | Start pilot Week 7; cap G1 at 5 core types |
 | Fine-tuned model does not beat regex | Medium | Weakens grade-10 case | Report honestly; focus on complex attributes |
 | Conflicting or messy user uploads | High | Wrong payouts/scores | Strict Pydantic schema validation + §2.2 Conflict/Missing failure paths |
@@ -529,13 +521,13 @@ Required output schema (`experiments/<exp_id>/results.json`):
 | RFC | Now | Reason |
 | --- | --- | --- |
 | Phi-3.5-mini reader | Qwen3.5-4B | Newer, stronger in range; better fine-tuning tooling |
-| Router unspecified | Qwen3.5-4B default; LFM3-1.7B tested in E4 | Avoids VRAM fragmentation unless E4 proves a win |
+| Router unspecified | Qwen3.5-4B | One base model for all agents keeps serving simple |
 | Generic RAG | Clause-aware chunking, hybrid + reranker, two-stage/iterative | Matches 2026 production practice and contract evidence |
 | "Knowledge graph" | Hand-built pattern ontology (NetworkX) | Multi-hop needs are known in advance; testable |
-| Golden set loose | **Seven sets (G1–G7)** with schema, κ, versioning, locked splits | Required for every experiment |
+| Golden set loose | **Six sets (G1–G6) and an OCR set** with schema, κ, versioning, locked splits | Required for every experiment |
 | Happy-path diagrams only | Explicit §2.2 Failure-Path Workflow & State Contract | Milestone 2 feedback: handle missing/conflicting evidence & failed checks |
 | Eval plan without results table | Added §8.2 Held-Out Results Table + §8.3 Harness Contract | Milestone 2 feedback: baseline vs. proposed on same held-out cases |
-| Single-input market forecast | Optional cap table & KPI sheet; deck covariates (stretch) | Clause risk depends on company trajectory |
+| Single-input market forecast | Optional cap table & KPI sheet | Clause risk depends on company trajectory |
 
 ---
 
