@@ -70,12 +70,10 @@ HEADING_RE = re.compile(
     re.M,
 )
 _TITLES = "|".join(re.escape(title) for titles in HEADINGS.values() for title in titles)
-# A known title alone on its line. The span covers the colon; the title does not.
-KNOWN_TITLE_RE = re.compile(
+KNOWN_TITLE_LINE_RE = re.compile(
     rf"^[ \t]*(?P<span>(?P<title>(?:{_TITLES})\.?)(?:[ \t]*:)?)[ \t]*$", re.M | re.I
 )
-# A line that ends like this runs on, so a title below it is the end of a sentence.
-UNFINISHED_LINE_RE = re.compile(
+SENTENCE_RUNS_ON_RE = re.compile(
     r"(?:,|\b(?:the|a|an|of|by|to|or|and|any|each|such|its|for|in|on|under|upon|from|with))$"
 )
 _NUMBER = r"(?:(?:SECTION|Section)[ \t]+)?\d+(?:\.\d+)*\.?"
@@ -176,9 +174,9 @@ def find_headings(text: str) -> tuple[Heading, ...]:
         out.append(Heading(level=level, title=title, span=Span(start=start, end=m.end())))
     if out:
         return tuple(out)
-    for m in KNOWN_TITLE_RE.finditer(text):
+    for m in KNOWN_TITLE_LINE_RE.finditer(text):
         above = text[: m.start()].removesuffix("\n").rpartition("\n")[2].rstrip()
-        if UNFINISHED_LINE_RE.search(above):
+        if SENTENCE_RUNS_ON_RE.search(above):
             continue
         span = Span(start=m.start("span"), end=m.end("span"))
         out.append(Heading(level=2, title=m["title"], span=span))
