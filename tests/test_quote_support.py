@@ -168,3 +168,53 @@ def test_a_cut_silent_or_mixed_participation_quote_needs_review(
     quote: str, text: str | None, value: bool
 ) -> None:
     assert not supports(PARTICIPATING, value, quote, text)
+
+
+COMMON, PRIOR, PARI, JUNIOR = (
+    "senior_to_common",
+    "senior_to_prior_preferred",
+    "pari_passu_with_preferred",
+    "junior_to_prior_preferred",
+)
+BEFORE = "prior and in preference to any distribution of any assets to the holders of"
+AFTER_B = "After payment in full of the Series B Preferred Stock, the holders of Series A Preferred"
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "stated", "wrong"),
+    [
+        (SENIORITY, f"{BEFORE} Common Stock", COMMON, PRIOR),
+        (SENIORITY, f"{BEFORE} the Common Stock, for each share of Series A", COMMON, PRIOR),
+        (SENIORITY, f"{BEFORE} Series A Preferred Stock or Common Stock", PRIOR, COMMON),
+        (SENIORITY, f"{BEFORE} Common Stock, Series A Preferred Stock", PRIOR, COMMON),
+        (SENIORITY, "on a pari passu basis with each other", PARI, PRIOR),
+        (SENIORITY, f"{AFTER_B} shall be entitled to receive", JUNIOR, COMMON),
+        (DIVIDENDS, "plus any declared but unpaid dividends", "declared_unpaid_only", "cumulative"),
+        (DIVIDENDS, "all accrued and unpaid dividends", "cumulative", "declared_unpaid_only"),
+        (DIVIDENDS, "all accumulated but unpaid dividends", "cumulative", "none"),
+        (DIVIDENDS, "without any declared dividends", "none", "declared_unpaid_only"),
+    ],
+)
+def test_a_choice_needs_a_phrase_of_its_own_list(
+    name: str, quote: str, stated: str, wrong: str
+) -> None:
+    assert supports(name, stated, quote)
+    assert not supports(name, wrong, quote)
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "text", "value"),
+    [
+        (SENIORITY, f"{AFTER_B} shall be entitled to receive, {BEFORE} Common Stock", None, JUNIOR),
+        (SENIORITY, f"{BEFORE} Common Stock", f"{BEFORE} Common Stock or Series A Stock", COMMON),
+        (SENIORITY, "prior and in preference", None, COMMON),
+        (SENIORITY, "any other security ranking junior to the Series C Preferred", None, JUNIOR),
+        (SENIORITY, "After payment in full of the Series A Preferred Stock", None, JUNIOR),
+        (DIVIDENDS, "non-cumulative dividends", None, "none"),
+        (DIVIDENDS, "declared but unpaid dividends and accrued dividends", None, "cumulative"),
+    ],
+)
+def test_a_choice_with_no_phrase_or_two_kinds_of_phrase_needs_review(
+    name: str, quote: str, text: str | None, value: str
+) -> None:
+    assert not supports(name, value, quote, text)

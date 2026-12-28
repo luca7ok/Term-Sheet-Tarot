@@ -11,9 +11,11 @@ from tarot.llm import LlmClient
 from tarot.schemas.base import TarotModel, sha256_hex
 from tarot.schemas.extraction import (
     ClauseSpan,
+    DividendsIncluded,
     Evidence,
     ExtractedClause,
     LiquidationPreferenceAttributes,
+    StatedSeniority,
 )
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeValue, Status
@@ -224,6 +226,15 @@ _REMAINING_TO = r"\bremaining (?:assets|funds)\b[^.;]{0,160}?\b(?:to|among) the 
 _COMMON_AND_PREFERRED = (
     r"(?=[^.;]{0,120}\bcommon\b)(?=[^.;]{0,120}\b(?:preferred|series|as-converted)\b)"
 )
+_OTHER_SERIES = r"(?:preferred|series(?! [\w-]+ junior))\b"
+_UP_TO_A_CLASS = (
+    r"(?:(?!\b(?:common|preferred|series|liquidation|conversion|date|time)\b)[^.;]){0,200}?"
+)
+_CLASS_LIST = r"(?:(?:and/or|(?:and|or)(?: the)?|class|[a-z]|stock|shares|any|other|common)[\s,]+)*"
+_BEFORE = (
+    r"(?<!immediately )\b(?:prior (?:and in preference )?to|in preference to|before|ahead of"
+    rf"|senior to)\b{_UP_TO_A_CLASS}"
+)
 # shortcut: lists only the wording of the G1 filings and of section 3.2, so any other wording
 # needs review. Add phrases when real filings are sent to review for wording that is clear.
 _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
@@ -240,16 +251,43 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
         ),
         (rf"{_REMAINING_TO}[^.;]{{0,30}}\bcommon\b", lambda value: value is False),
     ),
+    "seniority": (
+        (rf"{_NOT}(?:\s+\w+){{0,3}}\s+{_BEFORE}", lambda value: False),
+        (
+            rf"\b(?:after|following)\b[^.;]{{0,60}}?\bpa(?:id|y\w*)\b{_UP_TO_A_CLASS}\b{_OTHER_SERIES}"
+            r"[^.;]{0,300}?\bholders of [^.;]{0,80}?\bshall (?:then |first )?"
+            r"(?:be entitled to (?:be paid|receive)|receive|be paid)\b"
+            r"|\bsubject to the rights of [^.;]{0,160}?\branking (?:prior|senior)\b",
+            lambda value: value == StatedSeniority.junior_to_prior_preferred,
+        ),
+        (
+            rf"{_BEFORE}\b{_CLASS_LIST}{_OTHER_SERIES}",
+            lambda value: value == StatedSeniority.senior_to_prior_preferred,
+        ),
+        (rf"{_BEFORE}\bcommon\b", lambda value: value == StatedSeniority.senior_to_common),
+        (
+            r"\b(?:security|securities|stock|shares)\b[^.;]{0,30}\branking\b[^.;]{0,60}?\bjunior\b",
+            lambda value: value != StatedSeniority.junior_to_prior_preferred,
+        ),
+    ),
+    "dividends_included": (
+        (
+            r"\baccumulated\b|\bwhether or not (?:earned or )?declared\b",
+            lambda value: value == DividendsIncluded.cumulative,
+        ),
+    ),
 }
 _CHOICES: dict[str, set[Any]] = {
     "participating": {True, False},
+    "seniority": set(StatedSeniority),
+    "dividends_included": set(DividendsIncluded),
 }
 
 
 def _choices_left(name: str, text: str, start: int, stop: int) -> set[Any]:
     """Returns the values that agree with every phrase that touches text[start:stop]."""
     left = set(_CHOICES[name])
-    for pattern, holds in _FILING_WORDINGS.get(name, ()) + _WORDINGS[name]:
+    for pattern, holds in _FILING_WORDINGS[name] + _WORDINGS[name]:
         for match in re.finditer(pattern, text, re.IGNORECASE):
             if match.start() < stop and match.end() > start:
                 left = {choice for choice in left if holds(choice)}
