@@ -91,7 +91,7 @@ flowchart LR
     B -->|flagged| Q["Quarantine and warn user"]
     B -->|clean| F["Structure-aware clause chunking"]
     T -->|"PDF, DOCX, text"| C{"Each page: usable text layer?"}
-    C -->|yes| D["Docling parse, its own OCR off"]
+    C -->|yes| D["PDFium reads PDF pages, Docling reads DOCX"]
     C -->|no| E["PaddleOCR-VL-1.6"]
     D --> M["Merge pages in order, record the engine per page"]
     E --> M

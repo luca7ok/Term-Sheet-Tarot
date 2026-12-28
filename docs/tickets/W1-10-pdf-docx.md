@@ -16,14 +16,14 @@ From `docs/arhitecture.md`, read only: §1.4, diagram only.
 
 ## Rules
 
-- The Docling text goes through the existing `_normalize` and `find_headings`, so spans index the stored text as they do for HTML.
+- PDFium reads the text of digital PDF pages and Docling reads DOCX. Docling merged short numbered PDF lines into one paragraph and lost their headings.
+- The text from both goes through the existing `_normalize` and `find_headings`, so spans index the stored text as they do for HTML.
 - HTML and TXT parsing must not change: G1 offsets depend on it. Do not bump `PARSER_VERSION` for those types.
 - Decide page by page whether a PDF page has a usable text layer, in one function that W1-15 reuses. A blank page is not a scanned page.
 - Until W1-15 merges, reject a PDF that has any scanned page, and name the pages: "pages 3, 4 are scanned and are not supported yet". OCR is in W1-15.
-- Turn Docling's own OCR off explicitly. Do not rely on its default.
 - PDF and DOCX get their own parser version.
-- Docling comes from the `documents` extra added in W0-01. Import it only when a PDF or DOCX arrives. If it is not installed, the error says which extra to install.
-- CI does not install that extra, so tests inject a fake converter. Run the real fixtures by hand and record the result in the PR.
+- Docling and pypdfium2 come from the `documents` extra added in W0-01. Import them only when a PDF or DOCX arrives. If one is not installed, the error says which extra to install.
+- CI does not install that extra, so tests inject fake readers. Run the real fixtures by hand and record the result in the PR.
 
 ## Edge cases and failure states to test
 
