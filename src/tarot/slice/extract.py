@@ -269,6 +269,12 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
             lambda value: value is True,
         ),
         (rf"{_REMAINING_TO}[^.;]{{0,30}}\bcommon\b", lambda value: value is False),
+        (
+            r"\bbalance of (?:any|the) (?:proceeds|assets|funds)\b[^.;]{0,80}?"
+            r"\b(?:to|among) (?:the )?holders of (?:the )?common\b"
+            r"(?![^.;]*\b(?:preferred|series|as[- ]converted)\b)",
+            lambda value: value is False,
+        ),
     ),
     "seniority": (
         (

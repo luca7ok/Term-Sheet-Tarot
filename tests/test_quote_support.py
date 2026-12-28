@@ -141,6 +141,7 @@ def test_an_unnamed_price_or_a_price_with_another_multiplier_needs_review(
 
 
 PARTICIPATING, SENIORITY, DIVIDENDS = "participating", "seniority", "dividends_included"
+BALANCE = "The balance of any proceeds shall be distributed pro rata to holders of"
 COMMON_ONLY = "the remaining assets shall be distributed among the holders of Common Stock"
 
 
@@ -152,6 +153,7 @@ COMMON_ONLY = "the remaining assets shall be distributed among the holders of Co
         ("shall have no right or claim to any of the remaining assets", False),
         ("the “Series H Liquidation Preference”, and no more", False),
         (COMMON_ONLY, False),
+        (f"{BALANCE} Common Stock", False),
         (f"{COMMON_ONLY} and Series A Preferred Stock", True),
         ("distributed ratably among the holders of Common Stock and Series A Preferred", True),
         ("shall participate with the Common Stock", True),
@@ -167,6 +169,10 @@ def test_participation_must_have_the_polarity_of_the_quote(quote: str, stated: b
     [
         ("participate further", "The holders shall not participate further.", True),
         (COMMON_ONLY, f"{COMMON_ONLY} and Series A Preferred Stock.", False),
+        (f"{BALANCE} Common Stock and Series A Preferred Stock", None, False),
+        (f"{BALANCE} Series A Preferred Stock and Common Stock", None, False),
+        (f"{BALANCE} Common Stock", f"{BALANCE} Common Stock and Series A Preferred", False),
+        (f"{BALANCE} Common Stock", f"{BALANCE} Common Stock, as converted", False),
         ("shall receive the preference", None, True),
         ("shall receive the preference", None, False),
         ("shall participate, but shall not participate further", None, True),
