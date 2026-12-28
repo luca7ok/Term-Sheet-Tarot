@@ -166,6 +166,16 @@ class Store:
             headings=tuple(Heading.model_validate(h) for h in json.loads(row[2])),
         )
 
+    def has_content(self, document_id: str, content_hash: str) -> bool:
+        """Whether this exact content is stored under this ID, by any parser version."""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM documents WHERE document_id = ? AND content_hash = ?",
+                (document_id, content_hash),
+            ).fetchone()
+            is not None
+        )
+
     def put(self, parsed: ParsedDocument) -> None:
         with self.db:
             self.db.execute(
@@ -181,6 +191,26 @@ class Store:
             )
 
 
+def load_or_parse(
+    store: Store,
+    path: Path,
+    document_id: str,
+    source: DocumentSource,
+    edgar: EdgarMetadata | None = None,
+    *,
+    kind: str | None = None,
+) -> tuple[ParsedDocument, bool]:
+    """Returns (parsed, cached) and stores nothing, so the caller can screen the text first."""
+    cached = store.get(document_id)
+    if (
+        cached
+        and cached.document.kind == kind
+        and cached.document.content_hash == sha256_hex(Path(path).read_bytes())
+    ):
+        return cached, True
+    return parse_file(path, document_id, source, edgar, kind=kind), False
+
+
 def parse_and_store(
     store: Store,
     path: Path,
@@ -190,14 +220,8 @@ def parse_and_store(
     *,
     kind: str | None = None,
 ) -> tuple[ParsedDocument, bool]:
-    """Returns (parsed, skipped)."""
-    cached = store.get(document_id)
-    if (
-        cached
-        and cached.document.kind == kind
-        and cached.document.content_hash == sha256_hex(Path(path).read_bytes())
-    ):
-        return cached, True
-    parsed = parse_file(path, document_id, source, edgar, kind=kind)
-    store.put(parsed)
-    return parsed, False
+    """Returns (parsed, skipped). Does not screen the text: uploads and filings must not use it."""
+    parsed, cached = load_or_parse(store, path, document_id, source, edgar, kind=kind)
+    if not cached:
+        store.put(parsed)
+    return parsed, cached
