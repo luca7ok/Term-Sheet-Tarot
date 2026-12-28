@@ -327,13 +327,10 @@ def test_fake_readers_same_bytes_with_a_new_suffix_are_parsed_again(tmp_path, mo
     assert (parsed.document.file_type, parsed.text) == (FileType.PDF, TEXT.strip())
 
 
-@pytest.mark.parametrize(
-    "text", ["\x01\x03\x04 \x02" * 100, "The original issue price is $\x01\x02\x03 per share. " * 9]
-)
-def test_fake_pdfium_page_with_unmapped_characters_is_not_text(tmp_path, monkeypatch, text):
+def fake_pdfium(monkeypatch, text, objects):
     page = SimpleNamespace(
         get_textpage=lambda: SimpleNamespace(get_text_bounded=lambda: text),
-        get_objects=lambda: [SimpleNamespace(type=1)],
+        get_objects=lambda: objects,
         get_bbox=lambda: (0, 0, 100, 100),
     )
     module = SimpleNamespace(
@@ -343,6 +340,13 @@ def test_fake_pdfium_page_with_unmapped_characters_is_not_text(tmp_path, monkeyp
     )
     monkeypatch.setattr("tarot.ingest.parse._page_has_raised_digit", lambda *_: False)
     monkeypatch.setitem(sys.modules, "pypdfium2", module)
+
+
+@pytest.mark.parametrize(
+    "text", ["\x01\x03\x04 \x02" * 100, "The original issue price is $\x01\x02\x03 per share. " * 9]
+)
+def test_fake_pdfium_page_with_unmapped_characters_is_not_text(tmp_path, monkeypatch, text):
+    fake_pdfium(monkeypatch, text, [SimpleNamespace(type=1)])
     message = "a.pdf page 1 is scanned and is not supported yet"
     assert_rejected(tmp_path, "a.pdf", b"%PDF-1.7 invented", message)
 
@@ -427,6 +431,10 @@ def run(text, properties=""):
     return f"<w:r><w:rPr>{properties}</w:rPr><w:t>{text}</w:t></w:r>"
 
 
+def symbol(code, properties=""):
+    return f'<w:r><w:rPr>{properties}</w:rPr><w:sym w:font="Symbol" w:char="{code}"/></w:r>'
+
+
 def upload_word(tmp_path, runs, paragraph_style="", namespace=WORD):
     style = f'<w:pPr><w:pStyle w:val="{paragraph_style}"/></w:pPr>' if paragraph_style else ""
     xml = f'<w:document xmlns:w="{WORD}"><w:p>{style}{runs}</w:p></w:document>'
@@ -471,7 +479,13 @@ def test_fake_readers_raised_digit_in_word(tmp_path, monkeypatch, marked, refuse
         (run("5") + "<w:r><w:br/></w:r>" + run("1", UP), "", "ok"),
         (run("5") + "<w:r><w:noBreakHyphen/></w:r>" + run("1", UP), "", "ok"),
         (run("5") + "<w:r><w:ptab/></w:r>" + run("1", UP), "", "ok"),
-        (run("5") + "<w:r><w:sym/></w:r>" + run("1", UP), "", "ok"),
+        (run("5") + symbol("F0B7") + run("1", UP), "", "ok"),
+        (run("5") + symbol("0031", UP), "", RAISED_WORD),
+        (run("5") + symbol("F031", UP), "", RAISED_WORD),
+        (run("5") + run("\uf031", UP), "", RAISED_WORD),
+        (run("5") + symbol("F0B7", UP), "", "ok"),
+        (run("5") + symbol("zz") + run("1", UP), "", RAISED_WORD),
+        (symbol("0031", "<w:strike/>"), "", STRUCK),
         (run("5", '<w:position w:val="2"/>') + run("1", UP), "", RAISED_WORD),
         (
             run("5") + f"<w:r><w:pict><w:p>{run('Note')}</w:p></w:pict></w:r>" + run("1", UP),
@@ -500,3 +514,48 @@ def test_word_text_struck_out_by_default_is_refused(tmp_path, styles):
     xml = f'<w:document xmlns:w="{WORD}"><w:p>{run("x")}</w:p></w:document>'
     raw = make_docx(xml=xml, styles=f'<w:styles xmlns:w="{WORD}">{styles}</w:styles>')
     assert_rejected(tmp_path, "a.docx", raw, STRUCK)
+
+
+@pytest.mark.parametrize(
+    ("limit", "size", "accepted"),
+    [
+        ("DOCX_MAX_BYTES", 0, True),
+        ("DOCX_MAX_BYTES", -1, False),
+        ("WORD_XML_MAX_BYTES", 0, True),
+        ("WORD_XML_MAX_BYTES", -1, False),
+    ],
+)
+def test_fake_readers_word_file_that_unpacks_too_large_is_refused(
+    tmp_path, monkeypatch, limit, size, accepted
+):
+    fake_readers(monkeypatch, TEXT)
+    xml, styles = word_xml(), STYLES
+    unpacked = len(xml) + len(styles) if limit == "DOCX_MAX_BYTES" else max(len(xml), len(styles))
+    monkeypatch.setattr(f"tarot.ingest.parse.{limit}", unpacked + size)
+    raw = make_docx(xml=xml, styles=styles)
+    if accepted:
+        result = ingest(tmp_path, make_deps(tmp_path), "a.docx", raw)
+        assert result.structured_content["status"] == "ok"
+    else:
+        assert_rejected(tmp_path, "a.docx", raw, "a.docx is too large when unpacked")
+
+
+@pytest.mark.parametrize(
+    ("boxes", "accepted"),
+    [
+        ([(0, 0, 100, 30), (0, 0, 100, 30)], True),
+        ([(0, 0, 100, 30), (0, 10, 100, 45)], True),
+        ([(0, 0, 100, 30), (0, 30, 100, 60)], False),
+        ([(0, 0, 40, 100), (30, 0, 60, 100)], False),
+        ([(0, 0, 100, 30), (0, 200, 100, 300)], True),
+    ],
+)
+def test_fake_pdfium_overlapping_images_are_counted_once(tmp_path, monkeypatch, boxes, accepted):
+    images = [SimpleNamespace(type=3, get_bounds=lambda b=b: b, container=None) for b in boxes]
+    fake_pdfium(monkeypatch, "1.1 Dividends. Six percent.", images)
+    if accepted:
+        result = ingest(tmp_path, make_deps(tmp_path), "a.pdf", b"%PDF-1.7 invented")
+        assert result.structured_content["status"] == "ok"
+    else:
+        message = "a.pdf page 1 is scanned and is not supported yet"
+        assert_rejected(tmp_path, "a.pdf", b"%PDF-1.7 invented", message)

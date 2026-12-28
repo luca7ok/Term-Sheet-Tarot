@@ -1,6 +1,7 @@
 import ctypes
 import importlib
 import io
+import itertools
 import json
 import math
 import re
@@ -37,6 +38,8 @@ FILE_TYPES = {
     ".docx": FileType.DOCX,
 }
 SCAN_FOOTER_MAX_CHARS = 300
+DOCX_MAX_BYTES = 100_000_000
+WORD_XML_MAX_BYTES = 20_000_000
 SCAN_MIN_IMAGE_SHARE = 0.5
 FOOTNOTE_MIN_RISE = 0.1
 NEXT_LINE_MIN_RISE = 1.0
@@ -168,6 +171,11 @@ def _file_type(path: Path) -> FileType:
     return FILE_TYPES.get(Path(path).suffix.lower(), FileType.TXT)
 
 
+def _shift_symbols(text: str) -> str:
+    # Word can store a Symbol font character shifted by F000, and Docling shifts it back.
+    return re.sub(r"[\uf020-\uf07e]", lambda match: chr(ord(match[0]) - 0xF000), text)
+
+
 def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -> None:
     word = root.tag.partition("}")[0] + "}"
     val = f"{word}val"
@@ -209,12 +217,17 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
             elif child.tag not in (f"{word}p", f"{word}del"):
                 yield from runs(child)
 
-    separators = {f"{word}{name}": " " for name in ("tab", "ptab", "cr", "sym")}
+    separators = {f"{word}{name}": " " for name in ("tab", "ptab", "cr")}
     separators[f"{word}noBreakHyphen"] = "-"
 
     def text_of(part: ElementTree.Element) -> str:
         if part.tag == f"{word}t":
-            return part.text or ""
+            return _shift_symbols(part.text or "")
+        if part.tag == f"{word}sym":
+            try:
+                return _shift_symbols(chr(int(part.get(f"{word}char", ""), 16)))
+            except (ValueError, OverflowError):
+                return ""
         # Docling keeps a tab and a line break, and drops a page break
         line_break = part.tag == f"{word}br" and part.get(f"{word}type") in (None, "textWrapping")
         return " " if line_break else separators.get(part.tag, "")
@@ -249,6 +262,14 @@ def _check_runs(root: ElementTree.Element, styles: ElementTree.Element | None) -
             before = (before + text)[-2:]
 
 
+def _read_word_xml(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:
+    with archive.open(name) as member:
+        xml = member.read(WORD_XML_MAX_BYTES + 1)
+    if len(xml) > WORD_XML_MAX_BYTES:
+        raise DocumentRejected("is too large when unpacked")
+    return ElementTree.fromstring(xml)
+
+
 def _check_file(raw: bytes, file_type: FileType) -> None:
     if not raw:
         raise DocumentRejected("is empty")
@@ -258,9 +279,13 @@ def _check_file(raw: bytes, file_type: FileType) -> None:
         return
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            root = ElementTree.fromstring(archive.read("word/document.xml"))
+            if sum(member.file_size for member in archive.infolist()) > DOCX_MAX_BYTES:
+                raise DocumentRejected("is too large when unpacked")
+            root = _read_word_xml(archive, "word/document.xml")
             has_styles = "word/styles.xml" in archive.namelist()
-            styles = ElementTree.fromstring(archive.read("word/styles.xml")) if has_styles else None
+            styles = _read_word_xml(archive, "word/styles.xml") if has_styles else None
+    except DocumentRejected:
+        raise
     except (
         zipfile.BadZipFile,
         zlib.error,
@@ -374,15 +399,31 @@ def page_kind(chars: int, objects: int, image_share: float) -> Literal["text", "
     return "text"
 
 
-def _image_area(image: Any, page_box: tuple[float, float, float, float]) -> float:
+def _image_box(
+    image: Any, page_box: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
     box = image.get_bounds()
     form = image.container
     while form:  # a nested image is placed in the coordinates of the form around it
         box = form.get_matrix().on_rect(*box)
         form = form.container
-    width = min(box[2], page_box[2]) - max(box[0], page_box[0])
-    height = min(box[3], page_box[3]) - max(box[1], page_box[1])
-    return max(width, 0) * max(height, 0)
+    return (
+        max(box[0], page_box[0]),
+        max(box[1], page_box[1]),
+        min(box[2], page_box[2]),
+        min(box[3], page_box[3]),
+    )
+
+
+def _covered_area(boxes: list[tuple[float, float, float, float]]) -> float:
+    area = 0.0
+    edges = sorted({edge for left, _, right, _ in boxes for edge in (left, right)})
+    for left, right in itertools.pairwise(edges):
+        covered_to = -math.inf
+        for bottom, top in sorted((b[1], b[3]) for b in boxes if b[0] <= left and right <= b[2]):
+            area += (right - left) * max(top - max(bottom, covered_to), 0)
+            covered_to = max(covered_to, top)
+    return area
 
 
 def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
@@ -405,7 +446,7 @@ def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
                 objects = list(page.get_objects())
                 left, bottom, right, top = box = page.get_bbox()
                 images = [o for o in objects if o.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE]
-                area = sum(_image_area(image, box) for image in images)
+                area = _covered_area([_image_box(image, box) for image in images])
                 page_area = (right - left) * (top - bottom)
                 share = area / page_area if page_area else 0
                 pages.append((page_kind(chars, len(objects), share), text))
