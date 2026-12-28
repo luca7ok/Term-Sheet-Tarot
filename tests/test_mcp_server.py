@@ -6,7 +6,7 @@ import anyio
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
-from test_slice import TWO_X, TWO_X_REPLY, FilingWithFakeModel
+from test_slice import ONE_X, TWO_X, TWO_X_REPLY, FilingWithFakeModel
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
@@ -372,3 +372,53 @@ def test_score_clause_scores_the_clause_that_the_run_extracted(tmp_path):
     record = traces.read("r1", filing.runs)[-1]
     assert (record.step, record.clause_id, record.status) == ("score_clause", LP1, "ok")
     assert (record.input, record.output) == (arguments, result)
+
+
+def two_x_run(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing.run()
+    return filing
+
+
+def refusal(deps, tool, **arguments):
+    result = call(deps, tool, **arguments)
+    assert result.is_error
+    return result.content[0].text
+
+
+def trace_bytes(filing, run_id="r1"):
+    return (filing.runs / run_id / "trace.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"run_id": "r2"}, "unknown run_id 'r2'"),
+        ({"run_id": "../x"}, "'../x' is not a valid run_id"),
+        ({"clause_id": "d/other/1"}, "unknown clause_id 'd/other/1' in run 'r1'"),
+        ({"document_id": "e"}, "run 'r1' does not belong to document 'e'"),
+    ],
+)
+def test_score_clause_refuses_handles_that_do_not_fit_together(tmp_path, changed, message):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+
+    handles = {"document_id": "d", "run_id": "r1", "clause_id": LP1} | changed
+    text = refusal(filing.deps, "score_clause", **handles)
+
+    assert message in text and str(tmp_path) not in text
+    assert trace_bytes(filing) == before
+    assert [p.name for p in filing.runs.iterdir()] == ["r1"]
+
+
+def test_a_document_replaced_after_the_run_cannot_be_scored(tmp_path):
+    filing = two_x_run(tmp_path)
+    before = trace_bytes(filing)
+    path = tmp_path / "d.txt"
+    path.write_text(ONE_X)
+    parse_and_store(filing.deps.store, path, "d", DocumentSource.UPLOAD)
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "document 'd' has changed since run 'r1' started" in text
+    assert trace_bytes(filing) == before

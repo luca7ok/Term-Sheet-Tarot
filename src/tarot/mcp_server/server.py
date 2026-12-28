@@ -102,17 +102,50 @@ class ScoreResult(TarotModel):
     result: RuleResult | None = None
 
 
+@dataclass(frozen=True)
+class _Run:
+    records: list[TraceRecord]
+    text_sha256: str
+
+
+def _read_run(d: Deps, document_id: str, run_id: str) -> list[TraceRecord]:
+    # the messages of these errors hold server paths, so the client gets new ones
+    try:
+        records = traces.read(run_id, d.runs)
+    except ValidationError as error:
+        raise ToolError(f"{run_id!r} is not a valid run_id") from error
+    except FileNotFoundError as error:
+        raise ToolError(f"unknown run_id {run_id!r}") from error
+    if any(record.document_id != document_id for record in records):
+        raise ToolError(f"run {run_id!r} does not belong to document {document_id!r}")
+    return records
+
+
+def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
+    records = _read_run(d, document_id, run_id)
+    parsed = d.store.get(document_id)
+    text_sha256 = sha256_hex(parsed.text) if parsed else None
+    if text_sha256 is None or any(r.text_sha256 != text_sha256 for r in records):
+        raise ToolError(
+            f"document {document_id!r} has changed since run {run_id!r} started: start a new run"
+        )
+    return _Run(records, text_sha256)
+
+
 def _newest_extracts(records: list[TraceRecord]) -> dict[str, TraceRecord]:
     # shortcut: a re-used run_id keeps clauses that only its older extraction found,
     # group the records by extraction when runs are re-extracted on purpose
     return {r.clause_id: r for r in records if r.step == "extract" and r.clause_id is not None}
 
 
-def _stored_clause(record: TraceRecord) -> ExtractedClause:
+def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
+    record = _newest_extracts(run.records).get(clause_id)
+    if record is None:
+        raise ToolError(f"unknown clause_id {clause_id!r} in run {run.records[0].run_id!r}")
     return ExtractedClause.model_validate_json(json.dumps(record.output))
 
 
-def _trace(d: Deps, step: str, arguments: dict[str, str], result: ScoreResult) -> None:
+def _trace(d: Deps, run: _Run, step: str, arguments: dict[str, str], result: ScoreResult) -> None:
     traces.append(
         TraceRecord(
             run_id=result.run_id,
@@ -123,6 +156,7 @@ def _trace(d: Deps, step: str, arguments: dict[str, str], result: ScoreResult) -
             input=dict(arguments),
             output=result.model_dump(mode="json"),
             created_at=datetime.now(UTC),
+            text_sha256=run.text_sha256,
         ),
         d.runs,
     )
@@ -240,10 +274,11 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Score the risk of a clause that the run has already extracted."""
         d = deps()
         arguments = {"document_id": document_id, "run_id": run_id, "clause_id": clause_id}
-        clause = _stored_clause(_newest_extracts(traces.read(run_id, d.runs))[clause_id])
+        run = _open_run(d, document_id, run_id)
+        clause = _stored_clause(run, clause_id)
         scored = score_clause(clause, _RULES)
         result = ScoreResult(**arguments, status=clause.status, result=scored)
-        _trace(d, "score_clause", arguments, result)
+        _trace(d, run, "score_clause", arguments, result)
         return result
 
     return mcp
