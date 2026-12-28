@@ -28,7 +28,7 @@ _DIVIDENDS = {
     DividendsIncluded.cumulative: "includes cumulative dividends",
 }
 # a series name is copied from the untrusted document, so only a plain one may enter a sentence
-_PLAIN_SERIES = re.compile(
+PLAIN_SERIES = re.compile(
     r"Series (Seed|[A-Z]{1,2})(-?\d{1,2})?( Preferred( Stock)?)?", re.IGNORECASE
 )
 
@@ -132,7 +132,7 @@ def _payout_claims(payout: PayoutResult) -> list[Claim]:
 
 
 def _holder_name(holder: str) -> str:
-    is_plain = holder == COMMON or _PLAIN_SERIES.fullmatch(holder)
+    is_plain = holder == COMMON or PLAIN_SERIES.fullmatch(holder)
     return holder if is_plain else "the preferred stock"
 
 
