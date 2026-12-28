@@ -158,14 +158,24 @@ def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
     return _Run(records, text_sha256)
 
 
-def _newest_extracts(records: list[TraceRecord]) -> dict[str, TraceRecord]:
-    # shortcut: a re-used run_id keeps clauses that only its older extraction found,
-    # group the records by extraction when runs are re-extracted on purpose
-    return {r.clause_id: r for r in records if r.step == "extract" and r.clause_id is not None}
+def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
+    newest: dict[str, TraceRecord] = {}
+    for record in run.records:
+        if record.step == "extract" and record.clause_id is not None:
+            # every extraction starts with the same clause_id, so a repeated one starts a new one
+            if record.clause_id in newest:
+                newest = {}
+            newest[record.clause_id] = record
+    expected = [record.input.get("clauses") for record in newest.values()][-1:]
+    if expected != [len(newest)]:
+        raise ToolError(
+            f"run {run.records[0].run_id!r} has no complete extraction: extract the clauses again"
+        )
+    return newest
 
 
 def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
-    record = _newest_extracts(run.records).get(clause_id)
+    record = _newest_extraction(run).get(clause_id)
     if record is None:
         raise ToolError(f"unknown clause_id {clause_id!r} in run {run.records[0].run_id!r}")
     try:
@@ -181,7 +191,7 @@ def _is_preference(record: TraceRecord) -> bool:
 
 
 def _is_sole_series(run: _Run) -> bool:
-    return sum(map(_is_preference, _newest_extracts(run.records).values())) == 1
+    return sum(map(_is_preference, _newest_extraction(run).values())) == 1
 
 
 def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
@@ -406,7 +416,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         run = _open_run(d, document_id, run_id)
         clauses = {
             clause_id: _ontology_clause(run, clause_id, record)
-            for clause_id, record in _newest_extracts(run.records).items()
+            for clause_id, record in _newest_extraction(run).items()
         }
         checked = [clause for clause in clauses.values() if clause is not None]
         result = GraphResult(
