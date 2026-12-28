@@ -130,3 +130,41 @@ def test_an_unnamed_price_or_a_price_with_another_multiplier_needs_review(
     name: str, quote: str, text: str | None, value: float
 ) -> None:
     assert not supports(name, value, quote, text)
+
+
+PARTICIPATING, SENIORITY, DIVIDENDS = "participating", "seniority", "dividends_included"
+COMMON_ONLY = "the remaining assets shall be distributed among the holders of Common Stock"
+
+
+@pytest.mark.parametrize(
+    ("quote", "stated"),
+    [
+        ("shall not participate further", False),
+        ("shall not be entitled to any further participation in any distribution", False),
+        ("shall have no right or claim to any of the remaining assets", False),
+        ("the “Series H Liquidation Preference”, and no more", False),
+        (COMMON_ONLY, False),
+        (f"{COMMON_ONLY} and Series A Preferred Stock", True),
+        ("distributed ratably among the holders of Common Stock and Series A Preferred", True),
+        ("shall participate with the Common Stock", True),
+    ],
+)
+def test_participation_must_have_the_polarity_of_the_quote(quote: str, stated: bool) -> None:
+    assert supports(PARTICIPATING, stated, quote)
+    assert not supports(PARTICIPATING, not stated, quote)
+
+
+@pytest.mark.parametrize(
+    ("quote", "text", "value"),
+    [
+        ("participate further", "The holders shall not participate further.", True),
+        (COMMON_ONLY, f"{COMMON_ONLY} and Series A Preferred Stock.", False),
+        ("shall receive the preference", None, True),
+        ("shall receive the preference", None, False),
+        ("shall participate, but shall not participate further", None, True),
+    ],
+)
+def test_a_cut_silent_or_mixed_participation_quote_needs_review(
+    quote: str, text: str | None, value: bool
+) -> None:
+    assert not supports(PARTICIPATING, value, quote, text)
