@@ -1,0 +1,61 @@
+import json
+
+import httpx
+import pytest
+
+from tarot.llm import LlmClient
+from tarot.schemas.extraction import ClauseSpan, ExtractedClause
+from tarot.schemas.status import Status
+from tarot.slice.extract import extract_span
+
+
+def read(text: str, *replies: dict[str, tuple[object, str]]) -> tuple[ExtractedClause, list[str]]:
+    retry_messages: list[str] = []
+    answers = iter(replies if len(replies) > 1 else replies * 2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        retry_messages.extend(m["content"] for m in messages[3:])
+        reply = {name: {"value": v, "quote": quote} for name, (v, quote) in next(answers).items()}
+        content = json.dumps(reply)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    client = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    span = ClauseSpan(start=0, end=len(text), chunk_id="c-1")
+    clause = extract_span(text, span, document_id="d", clause_id="d/lp", client=client)
+    return clause, retry_messages
+
+
+def supports(name: str, value: object, quote: str, text: str | None = None) -> bool:
+    clause, _ = read(text or quote, {name: (value, quote)})
+    assert clause.status in (Status.ok, Status.needs_review)
+    assert (clause.status is Status.ok) == (name in clause.evidence)
+    return clause.status is Status.ok
+
+
+MULTIPLE, CAP = "multiple", "participation_cap_multiple"
+PRICE = "the Original Issue Price"
+UP_TO_3X = f"one times {PRICE}, up to three times"
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "stated", "wrong"),
+    [
+        (MULTIPLE, f"one times {PRICE}", 1.0, 3.0),
+        (MULTIPLE, f"1.5x {PRICE}", 1.5, 1.0),
+        (MULTIPLE, f"1.5 times {PRICE}", 1.5, 5.0),
+        (MULTIPLE, f"one and one-half times {PRICE}", 1.5, 1.0),
+        (MULTIPLE, f"one (1) times {PRICE}", 1.0, 2.0),
+        (MULTIPLE, f"100% of {PRICE}", 1.0, 100.0),
+        (MULTIPLE, f"one hundred percent (100%) of {PRICE}", 1.0, 100.0),
+        (MULTIPLE, UP_TO_3X, 1.0, 3.0),
+        (CAP, UP_TO_3X, 3.0, 1.0),
+        (CAP, f"shall not receive more than three (3) times {PRICE}", 3.0, 1.0),
+        (CAP, "a maximum of 2.5x", 2.5, 2.0),
+    ],
+)
+def test_the_value_must_be_the_number_of_that_attribute(
+    name: str, quote: str, stated: float, wrong: float
+) -> None:
+    assert supports(name, stated, quote)
+    assert not supports(name, wrong, quote)
