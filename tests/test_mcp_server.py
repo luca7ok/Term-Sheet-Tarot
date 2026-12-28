@@ -11,7 +11,7 @@ from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
 from tarot.mcp_server.server import Deps, build_server
-from tarot.policy import Policy, PolicyError, PolicyResult
+from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import ChunkingVariant, DocumentSource, EdgarMetadata
 
 TEXT = (
@@ -222,7 +222,7 @@ def test_upload_is_refused_when_the_policy_service_is_down(tmp_path, stored_befo
         parse_and_store(deps.store, path, "mine", DocumentSource.UPLOAD)
 
     def down(text, policy):
-        raise PolicyError("policy request to http://policy.test failed: refused")
+        raise PolicyServiceError("policy request to http://policy.test failed: refused")
 
     deps.check_policy = down
     assert_upload_refused(tmp_path, deps, "mine", "Policy service unavailable")

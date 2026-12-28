@@ -16,7 +16,7 @@ from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.parse import Store, load_or_parse
 from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
-from tarot.policy import Policy, PolicyError, PolicyResult, check_policy
+from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_hex
 
@@ -113,7 +113,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
         try:
             screened = d.check_policy(parsed.text, Policy.prompt_injection)
-        except PolicyError as error:
+        except PolicyServiceError as error:
             log.error("upload refused: %s", error)
             raise ToolError(
                 "Policy service unavailable: the upload was refused and nothing was stored"

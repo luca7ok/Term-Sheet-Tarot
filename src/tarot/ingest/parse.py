@@ -167,7 +167,6 @@ class Store:
         )
 
     def has_content(self, document_id: str, content_hash: str) -> bool:
-        """True if this ID holds exactly this content, whichever parser version stored it."""
         return (
             self.db.execute(
                 "SELECT 1 FROM documents WHERE document_id = ? AND content_hash = ?",
@@ -200,7 +199,6 @@ def load_or_parse(
     *,
     kind: str | None = None,
 ) -> tuple[ParsedDocument, bool]:
-    """Returns (parsed, cached) and stores nothing."""
     cached = store.get(document_id)
     if (
         cached

@@ -13,8 +13,8 @@ from tarot.ingest.parse import Store
 from tarot.policy import (
     OVERLAP_CHARS,
     Policy,
-    PolicyError,
     PolicyResult,
+    PolicyServiceError,
     check_policy,
     violation_score,
     windows,
@@ -53,13 +53,13 @@ def test_a_missing_side_gets_the_floor_of_minus_ten() -> None:
 
 @pytest.mark.parametrize("reply", [[], tokens(maybe=-0.1, yesterday=-0.2)])
 def test_a_reply_without_yes_or_no_is_an_error(reply: list[dict[str, object]]) -> None:
-    with pytest.raises(PolicyError, match="neither yes nor no"):
+    with pytest.raises(PolicyServiceError, match="neither yes nor no"):
         violation_score(reply)
 
 
 @pytest.mark.parametrize("reply", [tokens(no=-10.0), tokens(yes=-10.5, no=-12.0)])
 def test_a_reply_no_better_than_the_floor_is_an_error(reply: list[dict[str, object]]) -> None:
-    with pytest.raises(PolicyError, match="neither yes nor no"):
+    with pytest.raises(PolicyServiceError, match="neither yes nor no"):
         violation_score(reply)
 
 
@@ -192,7 +192,7 @@ def timeout(request: httpx.Request) -> httpx.Response:
 def test_a_failing_service_raises_the_policy_error(
     handler: Callable[[httpx.Request], httpx.Response], message: str
 ) -> None:
-    with pytest.raises(PolicyError, match=message):
+    with pytest.raises(PolicyServiceError, match=message):
         check_policy("text", Policy.prompt_injection, mock_client(handler))
 
 
@@ -237,7 +237,7 @@ class Batch:
     def check(self, text: str, policy: Policy) -> PolicyResult:
         filing = text[-2]
         if self.scores.get(filing) == -1:
-            raise PolicyError("connection refused")
+            raise PolicyServiceError("connection refused")
         return PolicyResult(policy=policy, score=self.scores.get(filing, 0.1), threshold=0.5)
 
     def run(self) -> None:

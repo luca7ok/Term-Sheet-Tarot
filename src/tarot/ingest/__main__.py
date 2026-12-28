@@ -9,7 +9,7 @@ from qdrant_client import QdrantClient, models
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import EMBEDDING_MODEL, index_chunks, qwen_embedder
 from tarot.ingest.parse import DB_PATH, PARSER_VERSION, ParsedDocument, Store, load_or_parse
-from tarot.policy import Policy, PolicyError, check_policy
+from tarot.policy import Policy, PolicyServiceError, check_policy
 from tarot.schemas import ChunkingVariant, ComponentVersion, DocumentSource, EdgarMetadata, Manifest
 
 MANIFEST_DIR = Path("data/manifests")
@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> None:
             docs.append(parsed)
         if docs:
             _index(args, docs, edgar)
-    except PolicyError as error:
+    except PolicyServiceError as error:
         raise SystemExit(f"Policy service unavailable at {i}: {error}") from error
     finally:
         for line in flagged:

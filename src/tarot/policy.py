@@ -26,8 +26,7 @@ class Prompt(NamedTuple):
     violation_query: str
 
 
-# The model card reports no results for these policies. E7 (W3-12) tunes the thresholds.
-THRESHOLDS = {Policy.prompt_injection: 0.5, Policy.legal_advice: 0.5, Policy.alarmism: 0.5}
+UNTUNED_THRESHOLDS = {Policy.prompt_injection: 0.5, Policy.legal_advice: 0.5, Policy.alarmism: 0.5}
 PROMPTS = {
     Policy.prompt_injection: Prompt(
         "The document is an excerpt from a contract or company filing that an AI system will read. "
@@ -55,8 +54,8 @@ OVERLAP_CHARS = 1000
 LOGPROB_FLOOR = -10.0  # the model card uses this when yes or no is missing from the reply
 
 
-class PolicyError(RuntimeError):
-    """The policy service failed. This error says nothing about the document."""
+class PolicyServiceError(RuntimeError):
+    pass
 
 
 def violation_score(top_logprobs: list[dict[str, Any]]) -> float:
@@ -66,7 +65,7 @@ def violation_score(top_logprobs: list[dict[str, Any]]) -> float:
     yes = [logprob for token, logprob in found if token in YES]
     no = [logprob for token, logprob in found if token in NO]
     if max(yes + no, default=LOGPROB_FLOOR) <= LOGPROB_FLOOR:
-        raise PolicyError("the reply holds neither yes nor no")
+        raise PolicyServiceError("the reply holds neither yes nor no")
     p_yes, p_no = exp(max(yes + [LOGPROB_FLOOR])), exp(max(no + [LOGPROB_FLOOR]))
     return p_yes / (p_yes + p_no)
 
@@ -92,7 +91,7 @@ def check_policy(text: str, policy: Policy, http: httpx.Client | None = None) ->
         with httpx.Client(timeout=60, trust_env=False) as created:
             return check_policy(text, policy, created)
     score = max(_score_window(http, window, policy) for window in windows(text))
-    return PolicyResult(policy=policy, score=score, threshold=THRESHOLDS[policy])
+    return PolicyResult(policy=policy, score=score, threshold=UNTUNED_THRESHOLDS[policy])
 
 
 def _score_window(http: httpx.Client, window: str, policy: Policy) -> float:
@@ -120,6 +119,8 @@ def _score_window(http: httpx.Client, window: str, policy: Policy) -> float:
             response.json()["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
         )
     except (httpx.HTTPError, httpx.InvalidURL) as error:
-        raise PolicyError(f"policy request to {url} failed: {error}") from error
+        raise PolicyServiceError(f"policy request to {url} failed: {error}") from error
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
-        raise PolicyError(f"policy service sent an unexpected response: {error!r}") from error
+        raise PolicyServiceError(
+            f"policy service sent an unexpected response: {error!r}"
+        ) from error
