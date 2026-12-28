@@ -156,22 +156,28 @@ def write_run(deps, tmp_path, *outputs):
 
 
 def test_query_graph_matches_full_ratchet(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, RATCHET)
+
     async def body(client):
-        res = await client.call_tool("query_graph", {"clauses": [RATCHET]})
+        res = await client.call_tool("query_graph", {"document_id": "d", "run_id": "r1"})
         assert [p["id"] for p in res.structured_content["patterns"]] == [
             "full_ratchet_no_pay_to_play"
         ]
         assert "anti_dilution" in res.structured_content["expansions"]
 
-    session(tmp_path, body)
+    session(tmp_path, body, deps)
 
 
 def test_query_graph_rejects_invalid_clause(tmp_path):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, {"clause_type": "nope"})
+
     async def body(client):
-        res = await client.call_tool("query_graph", {"clauses": [{"clause_type": "nope"}]})
+        res = await client.call_tool("query_graph", {"document_id": "d", "run_id": "r1"})
         assert res.is_error
 
-    session(tmp_path, body)
+    session(tmp_path, body, deps)
 
 
 def snapshot(deps):

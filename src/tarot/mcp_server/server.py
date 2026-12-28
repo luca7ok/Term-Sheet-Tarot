@@ -19,7 +19,7 @@ from tarot import traces
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
-from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
+from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import (
@@ -30,7 +30,7 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
-from tarot.schemas.extraction import ExtractedClause, StatedSeniority
+from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.rules import RuleError, load_rules, score_clause
@@ -95,6 +95,9 @@ class PatternHit(TarotModel):
 class GraphResult(TarotModel):
     patterns: list[PatternHit]
     expansions: dict[ClauseType, list[ClauseType]]
+    not_checked: list[str] = Field(
+        description="IDs of clauses that no pattern was tested on, so their risk is unknown"
+    )
 
 
 class _ClauseResult(TarotModel):
@@ -161,17 +164,37 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
     record = _newest_extracts(run.records).get(clause_id)
     if record is None:
         raise ToolError(f"unknown clause_id {clause_id!r} in run {run.records[0].run_id!r}")
-    return ExtractedClause.model_validate_json(json.dumps(record.output))
+    try:
+        return ExtractedClause.model_validate_json(json.dumps(record.output))
+    except ValidationError as error:
+        raise ToolError(
+            f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
+        ) from error
+
+
+def _is_preference(record: TraceRecord) -> bool:
+    return record.output.get("clause_type") == ClauseType.liquidation_preference
+
+
+def _is_sole_series(run: _Run) -> bool:
+    return sum(map(_is_preference, _newest_extracts(run.records).values())) == 1
+
+
+def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
+    if record.status is not Status.ok:
+        return None
+    if _is_preference(record):
+        return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
+    # shortcut: ExtractedClause holds only liquidation preferences until W2-01 adds the other types
+    try:
+        return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
+    except ValidationError as error:
+        raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
 
 
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
     """simulate_payout knows one preferred series, so any other one makes its figures wrong."""
-    preferences = [
-        record
-        for record in _newest_extracts(run.records).values()
-        if record.output.get("clause_type") == ClauseType.liquidation_preference
-    ]
-    return len(preferences) > 1 or clause.attributes.seniority not in (
+    return not _is_sole_series(run) or clause.attributes.seniority not in (
         None,
         StatedSeniority.senior_to_common,
     )
@@ -228,7 +251,7 @@ def _trace_clause(
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
-    deps = cache(deps_factory)  # lazy: query_graph never loads torch
+    deps = cache(deps_factory)  # lazy: the first tool call loads the embedding model, not startup
     # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
@@ -320,19 +343,34 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
-    def query_graph(clauses: list[dict]) -> GraphResult:
-        """Match risk patterns and expansion edges for extracted clauses."""
-        try:
-            parsed = [CLAUSE_ADAPTER.validate_python(c) for c in clauses]
-        except ValidationError as e:
-            raise ValueError(f"invalid clause: {e}") from e
-        return GraphResult(
+    async def query_graph(document_id: str, run_id: str) -> GraphResult:
+        """Match risk patterns and expansion edges for the clauses that the run has extracted.
+        A clause in not_checked was not tested: finding no pattern does not mean it is safe."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        clauses = {
+            clause_id: _ontology_clause(run, clause_id, record)
+            for clause_id, record in _newest_extracts(run.records).items()
+        }
+        checked = [clause for clause in clauses.values() if clause is not None]
+        result = GraphResult(
             patterns=[
                 PatternHit(id=p.id, description=p.description, reads=list(p.reads))
-                for p in match_patterns(parsed)
+                for p in match_patterns(checked)
             ],
-            expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in parsed})},
+            expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in checked})},
+            not_checked=[clause_id for clause_id, clause in clauses.items() if clause is None],
         )
+        _trace(
+            d,
+            "query_graph",
+            {"document_id": document_id, "run_id": run_id},
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=run.text_sha256,
+        )
+        return result
 
     @mcp.tool(name="score_clause", annotations=ToolAnnotations(read_only_hint=True))
     async def score_clause_tool(document_id: str, run_id: str, clause_id: str) -> ScoreResult:
