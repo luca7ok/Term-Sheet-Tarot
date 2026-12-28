@@ -1,6 +1,7 @@
 import hashlib
 import re
 import subprocess
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,7 +25,13 @@ from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
 from tarot.mcp_server.server import Deps, build_server
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
-from tarot.schemas import ChunkingVariant, DocumentSource, EdgarMetadata
+from tarot.schemas import (
+    ChunkingVariant,
+    DocumentSource,
+    EdgarMetadata,
+    TraceRecord,
+    sha256_hex,
+)
 
 TEXT = (
     "ARTICLE IV\nSection 4.1 Liquidation. The holders receive the preference.\n\n"
@@ -128,6 +135,24 @@ def test_ingest_rejects_bad_path(tmp_path):
             assert res.is_error
 
     session(tmp_path, body)
+
+
+def write_run(deps, tmp_path, *outputs):
+    (tmp_path / "d.txt").write_text(TEXT)
+    parsed, _ = parse_and_store(deps.store, tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    for number, output in enumerate(outputs, 1):
+        record = TraceRecord(
+            run_id="r1",
+            document_id="d",
+            clause_id=f"c{number}",
+            step="extract",
+            status=output.get("status", "ok"),
+            input={},
+            output=output,
+            created_at=datetime.now(UTC),
+            text_sha256=sha256_hex(parsed.text),
+        )
+        traces.append(record, deps.runs)
 
 
 def test_query_graph_matches_full_ratchet(tmp_path):
