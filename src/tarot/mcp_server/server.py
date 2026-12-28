@@ -14,7 +14,7 @@ from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
-from tarot.ingest.parse import Store, load_or_parse
+from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
 from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
@@ -22,7 +22,7 @@ from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_he
 
 log = logging.getLogger(__name__)
 
-SUFFIXES = {".htm", ".html", ".txt"}
+SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
 
 
 @dataclass
@@ -94,7 +94,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if not p.is_relative_to(d.upload_dir.resolve()):
             raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
         if not p.is_file() or p.suffix.lower() not in SUFFIXES:
-            raise ValueError(f"{path}: not an existing .htm/.html/.txt file")
+            raise ToolError(f"{path}: not an existing .htm/.html/.txt/.pdf/.docx file")
         quarantine = d.upload_dir / "quarantine"
         # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
         if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
@@ -110,7 +110,10 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if row is not None and row[0] != DocumentSource.UPLOAD:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
-        parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
+        try:
+            parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
+        except DocumentRejected as error:
+            raise ToolError(f"{p.name} {error}") from error
         try:
             screened = d.check_policy(parsed.text, Policy.prompt_injection)
         except PolicyServiceError as error:

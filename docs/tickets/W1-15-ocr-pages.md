@@ -2,7 +2,7 @@
 
 **Status:** ready-for-agent
 
-**What to build:** A user can upload a scanned or mixed PDF. Pages with a text layer go to Docling, the others go to PaddleOCR-VL, and the pages are merged in order.
+**What to build:** A user can upload a scanned or mixed PDF. PDFium reads the pages with a text layer, PaddleOCR-VL reads the others, and the pages are merged in order.
 
 ## Files
 

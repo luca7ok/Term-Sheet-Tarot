@@ -1,10 +1,15 @@
+import importlib
+import io
 import json
 import re
 import sqlite3
+import zipfile
+import zlib
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Self
+from typing import Any, Literal, Self
+from xml.etree import ElementTree
 
 from pydantic import model_validator
 
@@ -20,6 +25,17 @@ from tarot.schemas import (
 
 DB_PATH = Path("data/tarot.db")
 PARSER_VERSION = "stdlib-regex-3"  # bump when parsing output changes, forces a re-parse
+PDF_PARSER_VERSION = "pdfium-1"
+DOCX_PARSER_VERSION = "docling-1"
+FILE_TYPES = {
+    ".htm": FileType.HTML,
+    ".html": FileType.HTML,
+    ".pdf": FileType.PDF,
+    ".docx": FileType.DOCX,
+}
+# A scan often carries a short digital footer, such as an e-signature ID.
+SCAN_MAX_CHARS = 300
+SCAN_MIN_IMAGE_SHARE = 0.5
 BLOCK_TAGS = {
     "p",
     "div",
@@ -44,6 +60,36 @@ HEADING_RE = re.compile(
     r"|(?P<sec>(?:(?:SECTION|Section)[ \t]+)?(?P<num>\d+(?:\.\d+)*)\.?[ \t]+[A-Z][^.\n]{0,80}\.))",
     re.M,
 )
+_NUMBER = r"(?:(?:SECTION|Section)[ \t]+)?\d+(?:\.\d+)*\.?"
+CLAUSE_MARKER_RE = re.compile(_NUMBER + r"|(?:ARTICLE|Article)[ \t]+(?:[IVXLC]+|\d+)[.:]?")
+# A bare integer is left out, because wrapped prose also starts lines with "10 Main Street".
+_CLAUSE = r"(?:(?:SECTION|Section)[ \t]+\d+(?:\.\d+)*\.?|\d+(?:(?:\.\d+)+\.?|\.))[ \t]+[A-Z]"
+# The rest of a title is one word, or capitalised words. Anything else is the clause body.
+SPLIT_HEADING_RE = re.compile(
+    rf"^({_CLAUSE}[^.\n]*)\n(?=[A-Za-z][\w-]*\."
+    r"|(?:(?:[A-Z][\w'’-]*|and|or|of|to|the|for|in|on|with)[ ,]+)*[A-Z][\w'’-]*\.)",
+    re.M,
+)
+# PDFium's mark for a line that ends in a hyphen. The next line may start a clause.
+HYPHEN_BEFORE_CLAUSE_RE = re.compile(rf"\x02(?={_CLAUSE})")
+# Docling drops moved text and writes the equation 5 as "$5$". The second namespace is "strict".
+MOVED_TAGS = {
+    f"{{{namespace}}}{name}"
+    for namespace in (
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    )
+    for name in ("moveTo", "moveFrom")
+}
+EQUATION_TAGS = {
+    "{http://schemas.openxmlformats.org/officeDocument/2006/math}oMath",
+    "{http://purl.oclc.org/ooxml/officeDocument/math}oMath",
+}
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+class DocumentRejected(ValueError):
+    """The upload cannot be read. The message is written for the user."""
 
 
 class Heading(TarotModel):
@@ -113,6 +159,173 @@ def find_headings(text: str) -> tuple[Heading, ...]:
     return tuple(out)
 
 
+def _file_type(path: Path) -> FileType:
+    return FILE_TYPES.get(Path(path).suffix.lower(), FileType.TXT)
+
+
+def _check_file(raw: bytes, file_type: FileType) -> None:
+    if not raw:
+        raise DocumentRejected("is empty")
+    if file_type is FileType.PDF:
+        if b"%PDF-" not in raw[:1024]:  # readers allow a few bytes before the signature
+            raise DocumentRejected("is not a PDF file")
+        return
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            root = ElementTree.fromstring(archive.read("word/document.xml"))
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        ElementTree.ParseError,
+        KeyError,  # no word/document.xml
+        RuntimeError,  # an encrypted or unsupported archive
+        ValueError,  # an unsupported text encoding
+    ) as error:
+        raise DocumentRejected("is not a readable Word file") from error
+    tags = {element.tag for element in root.iter()}
+    if tags & MOVED_TAGS:
+        raise DocumentRejected(
+            "contains moved text in tracked changes: accept all changes in Word and upload again"
+        )
+    if tags & EQUATION_TAGS:
+        raise DocumentRejected("contains an equation: type it as plain text and upload again")
+
+
+def _import_extra(name: str) -> Any:
+    try:
+        return importlib.import_module(name)
+    except ImportError as error:
+        raise DocumentRejected(
+            "cannot be read on this server: install the 'documents' extra"
+            " (uv sync --extra documents)"
+        ) from error
+
+
+def list_marker(marker: str) -> str:
+    """Keep a clause number at the start of its line, and mark any other item with a dash."""
+    return marker if CLAUSE_MARKER_RE.fullmatch(marker) else f"- {marker}".strip()
+
+
+def _docling_convert(raw: bytes) -> tuple[str, str]:
+    """Return Docling's status and text for a Word file. Tests replace this function."""
+    models = _import_extra("docling.datamodel.base_models")
+    converter = _import_extra("docling.document_converter")
+    types = _import_extra("docling_core.types.doc")
+    base = _import_extra("docling_core.transforms.serializer.base")
+    common = _import_extra("docling_core.transforms.serializer.common")
+    markdown = _import_extra("docling_core.transforms.serializer.markdown")
+    plain = _import_extra("docling_core.transforms.serializer.plain_text")
+
+    def serialize_rows(self, *, item, doc_serializer, doc, **kwargs):
+        """One line per row, cells separated by a space, as for HTML."""
+        rows = []
+        for i, row in enumerate(item.data.grid):
+            cells = []
+            for j, cell in enumerate(row):
+                if (cell.start_row_offset_idx, cell.start_col_offset_idx) != (i, j):
+                    continue  # the grid repeats a merged cell
+                text = cell.text
+                if isinstance(cell, types.RichTableCell):
+                    inner = cell.ref.resolve(doc=doc)
+                    text = doc_serializer.serialize(item=inner, **kwargs).text
+                cells.append(" ".join(text.split()))
+            rows.append(" ".join(cells))
+        return common.create_ser_result(text="\n".join(rows), span_source=item)
+
+    row_serializer = type(
+        "RowSerializer", (base.BaseTableSerializer,), {"serialize": serialize_rows}
+    )
+    stream = models.DocumentStream(name="upload.docx", stream=io.BytesIO(raw))
+    result = converter.DocumentConverter(allowed_formats=[models.InputFormat.DOCX]).convert(
+        stream, raises_on_error=False
+    )
+    for item in result.document.texts:
+        if isinstance(item, types.ListItem):
+            item.marker = list_marker(item.marker)
+    params = plain.PlainTextParams(
+        ensure_valid_list_item_marker=False,
+        orig_list_item_marker_mode=markdown.OrigListItemMarkerMode.ALWAYS,
+    )
+    serializer = plain.PlainTextDocSerializer(
+        doc=result.document, params=params, table_serializer=row_serializer()
+    )
+    return result.status.value, serializer.serialize().text
+
+
+def page_kind(chars: int, objects: int, image_share: float) -> Literal["text", "blank", "scanned"]:
+    """Decide one PDF page from its characters, its drawn objects and its share of image area."""
+    if chars == 0:
+        return "scanned" if objects else "blank"
+    if chars < SCAN_MAX_CHARS and image_share >= SCAN_MIN_IMAGE_SHARE:
+        return "scanned"
+    return "text"
+
+
+def _image_area(image: Any, page_box: tuple[float, float, float, float]) -> float:
+    box = image.get_bounds()
+    form = image.container
+    while form:  # a nested image is placed in the coordinates of the form around it
+        box = form.get_matrix().on_rect(*box)
+        form = form.container
+    width = min(box[2], page_box[2]) - max(box[0], page_box[0])
+    height = min(box[3], page_box[3]) - max(box[1], page_box[1])
+    return max(width, 0) * max(height, 0)
+
+
+def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
+    """Return the kind and the text of every page. Tests replace this function."""
+    pdfium = _import_extra("pypdfium2")
+    pages: list[tuple[str, str]] = []
+    try:
+        with pdfium.PdfDocument(raw) as pdf:
+            for page in pdf:
+                text = page.get_textpage().get_text_bounded()
+                chars = len("".join(text.split()))
+                # a font without a character map gives control characters, not text
+                if CONTROL_RE.search(re.sub(r"[\r\x02]", "", text)):
+                    chars = 0
+                objects = list(page.get_objects())
+                left, bottom, right, top = box = page.get_bbox()
+                images = [o for o in objects if o.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE]
+                area = sum(_image_area(image, box) for image in images)
+                page_area = (right - left) * (top - bottom)
+                share = area / page_area if page_area else 0
+                pages.append((page_kind(chars, len(objects), share), text))
+    except pdfium.PdfiumError as error:
+        if error.err_code == pdfium.raw.FPDF_ERR_PASSWORD:
+            raise DocumentRejected("needs a password") from error
+        raise DocumentRejected("is damaged and cannot be read") from error
+    return pages
+
+
+def _pdf_text(raw: bytes) -> str:
+    pages = _pdf_pages(raw)
+    scanned = [str(n) for n, (kind, _) in enumerate(pages, 1) if kind == "scanned"]
+    if scanned:
+        noun, verb = ("page", "is") if len(scanned) == 1 else ("pages", "are")
+        raise DocumentRejected(
+            f"{noun} {', '.join(scanned)} {verb} scanned and {verb} not supported yet"
+        )
+    text = "\n".join(page for _, page in pages).replace("\r\n", "\n")
+    text = HYPHEN_BEFORE_CLAUSE_RE.sub("-\n", text).replace("\x02", "-")
+    return SPLIT_HEADING_RE.sub(r"\1 ", _normalize(CONTROL_RE.sub(" ", text)))
+
+
+def _docx_text(raw: bytes) -> str:
+    status, text = _docling_convert(raw)
+    if status != "success":  # a partial result would make lost text look like missing clauses
+        raise DocumentRejected("could not be read completely")
+    return text
+
+
+def _document_text(raw: bytes, file_type: FileType) -> str:
+    _check_file(raw, file_type)
+    text = _pdf_text(raw) if file_type is FileType.PDF else _docx_text(raw)
+    if not text.strip():
+        raise DocumentRejected("contains no text")
+    return text
+
+
 def parse_file(
     path: Path,
     document_id: str,
@@ -122,12 +335,15 @@ def parse_file(
     kind: str | None = None,
 ) -> ParsedDocument:
     raw = Path(path).read_bytes()
-    html = Path(path).suffix.lower() in (".htm", ".html")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:  # pre-2010 EDGAR filings are often Windows-1252
-        text = raw.decode("cp1252", errors="replace")
-    if html:
+    file_type = _file_type(path)
+    if file_type in (FileType.PDF, FileType.DOCX):
+        text = _document_text(raw, file_type)
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:  # pre-2010 EDGAR filings are often Windows-1252
+            text = raw.decode("cp1252", errors="replace")
+    if file_type is FileType.HTML:
         stripper = _Stripper()
         stripper.feed(text)
         text = unescape("".join(stripper.parts))
@@ -135,12 +351,18 @@ def parse_file(
     doc = Document(
         document_id=document_id,
         source=source,
-        file_type=FileType.HTML if html else FileType.TXT,
+        file_type=file_type,
         content_hash=sha256_hex(raw),
         edgar=edgar,
         kind=kind,
     )
     return ParsedDocument(document=doc, text=text, headings=find_headings(text))
+
+
+def _parser_version(file_type: str) -> str:
+    if file_type == FileType.PDF:
+        return PDF_PARSER_VERSION
+    return DOCX_PARSER_VERSION if file_type == FileType.DOCX else PARSER_VERSION
 
 
 class Store:
@@ -154,11 +376,11 @@ class Store:
 
     def get(self, document_id: str) -> ParsedDocument | None:
         row = self.db.execute(
-            "SELECT document_json, text, headings_json FROM documents"
-            " WHERE document_id = ? AND parser_version = ?",
-            (document_id, PARSER_VERSION),
+            "SELECT document_json, text, headings_json, parser_version,"
+            " json_extract(document_json, '$.file_type') FROM documents WHERE document_id = ?",
+            (document_id,),
         ).fetchone()
-        if row is None:
+        if row is None or row[3] != _parser_version(row[4]):
             return None
         return ParsedDocument(
             document=Document.model_validate_json(row[0]),
@@ -182,7 +404,7 @@ class Store:
                 (
                     parsed.document.document_id,
                     parsed.document.content_hash,
-                    PARSER_VERSION,
+                    _parser_version(parsed.document.file_type),
                     parsed.document.model_dump_json(),
                     parsed.text,
                     json.dumps([h.model_dump() for h in parsed.headings]),
@@ -203,6 +425,7 @@ def load_or_parse(
     if (
         cached
         and cached.document.kind == kind
+        and cached.document.file_type == _file_type(path)
         and cached.document.content_hash == sha256_hex(Path(path).read_bytes())
     ):
         return cached, True
