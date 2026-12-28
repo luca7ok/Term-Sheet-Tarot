@@ -1,4 +1,9 @@
 import json
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -180,6 +185,7 @@ COMMON, PRIOR, PARI, JUNIOR = (
     "pari_passu_with_preferred",
     "junior_to_prior_preferred",
 )
+G1_SENIORITY = {"senior": PRIOR, "pari_passu": PARI, "junior": JUNIOR}
 BEFORE = "prior and in preference to any distribution of any assets to the holders of"
 SERIES_A_HOLDERS_NEXT = (
     "After payment of all amounts to be paid to the Series B Holders under ARTICLE IVC.4.1.1, "
@@ -228,6 +234,7 @@ def test_a_choice_needs_a_phrase_of_its_own_list(
         (SENIORITY, "the Holders and holders of Pari Passu Securities", None, PARI),
         (SENIORITY, "no distribution shall be made on Parity Stock", None, PARI),
         (SENIORITY, "all other series, which rank on a parity with the Series A", None, PARI),
+        (SENIORITY, "all other series, that rank on a parity with the Series A", None, PARI),
         (SENIORITY, "After payment in full of the Series A Preferred Stock", None, JUNIOR),
         (DIVIDENDS, "non-cumulative dividends", None, "none"),
         (DIVIDENDS, "declared but unpaid dividends and accrued dividends", None, "cumulative"),
@@ -283,3 +290,51 @@ def test_an_unsupported_value_gets_no_score_and_no_card(tmp_path) -> None:
     assert reading.status is Status.needs_review
     assert (reading.sheet, reading.paragraph) == (None, None)
     assert filing.steps() == ["extract"]
+
+
+GOLDEN = Path(__file__).parents[1] / "data/golden"
+LOCKED_FILINGS = set((GOLDEN / "g2_qa/test_documents.txt").read_text().split())
+
+
+def g1_clauses() -> Iterator[tuple[str, dict[str, object]]]:
+    for task in json.loads((GOLDEN / "g1_extraction/g1.json").read_text()):
+        if task["data"]["document_id"] in LOCKED_FILINGS:
+            continue
+        labels: dict[str, dict[str, Any]] = defaultdict(dict)
+        for item in task["annotations"][0]["result"]:
+            labels[item["id"]][item["from_name"]] = item["value"]
+        for label in labels.values():
+            if "seniority" not in label:
+                continue
+            span = next(value for value in label.values() if "labels" in value)
+            yield (
+                task["data"]["text"][span["start"] : span["end"]],
+                {
+                    MULTIPLE: label["multiple"]["number"],
+                    PARTICIPATING: label["participating"]["choices"] == ["true"],
+                    SENIORITY: G1_SENIORITY[label["seniority"]["choices"][0]],
+                },
+            )
+
+
+def sentences_and_their_comma_parts(text: str) -> set[str]:
+    sentences = re.split(r"(?<=\.)\s+", text)
+    parts = [part for sentence in sentences for part in re.split(r"(?<=,)\s+", sentence)]
+    return {piece.strip() for piece in sentences + parts} - {""}
+
+
+def test_g1_values_are_accepted_where_stated_and_wrong_values_never() -> None:
+    accepted: Counter[str] = Counter()
+    clauses = list(g1_clauses())
+    for text, gold in clauses:
+        wrong = {MULTIPLE: gold[MULTIPLE] * 1.1, PARTICIPATING: not gold[PARTICIPATING]}
+        found: set[str] = set()
+        for quote in sentences_and_their_comma_parts(text):
+            right_reply = {name: (value, quote) for name, value in gold.items()}
+            wrong_reply = {name: (value, quote) for name, value in wrong.items()}
+            found |= read(text, right_reply)[0].evidence.keys()
+            assert read(text, wrong_reply)[0].evidence == {}, quote
+        accepted.update(found)
+
+    assert len(clauses) == 45
+    assert accepted == {MULTIPLE: 8, PARTICIPATING: 14, SENIORITY: 26}

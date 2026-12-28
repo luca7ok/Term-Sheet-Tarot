@@ -255,7 +255,7 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
         (
             r"\b(?:security|securities|stock|shares)\b[^.;]{0,30}\branking\b[^.;]{0,60}?\bparity\b"
             r"|\b(?:on )?(?:pari passu|parity) (?:securities|stock)\b"
-            r"|\bwhich ranks? [^.;]{0,20}?\bparity\b",
+            r"|\b(?:which|that) ranks? [^.;]{0,20}?\bparity\b",
             lambda value: True,
         ),
         (rf"{_NOT}(?:\s+\w+){{0,3}}\s+{_BEFORE}", lambda value: False),
