@@ -108,3 +108,25 @@ def test_prices_references_and_an_unmultiplied_price(
 ) -> None:
     assert supports(name, stated, quote)
     assert not supports(name, wrong, quote)
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "text", "value"),
+    [
+        (ISSUE_PRICE, "equal to $3.00 per share", None, 3.0),
+        (ISSUE_PRICE, f"equal to {PRICE} plus $3.00", None, 3.0),
+        (MULTIPLE, "an amount equal to the Series A Liquidation Preference", None, 1.0),
+        (MULTIPLE, EQUAL, f"two times {EQUAL}", 1.0),
+        (MULTIPLE, EQUAL, f"{EQUAL} multiplied by 1.5", 1.0),
+        (MULTIPLE, EQUAL, f"{EQUAL} times two", 1.0),
+        (MULTIPLE, EQUAL, f"the product of two and {EQUAL}", 1.0),
+        (MULTIPLE, EQUAL, f"half of {EQUAL}", 1.0),
+        (MULTIPLE, PRICE, f"110% of {PRICE}", 1.0),
+        (MULTIPLE, f"an amount equal to 110% of {PRICE}", None, 1.0),
+        (MULTIPLE, "Section 2.1", None, 2.1),
+    ],
+)
+def test_an_unnamed_price_or_a_price_with_another_multiplier_needs_review(
+    name: str, quote: str, text: str | None, value: float
+) -> None:
+    assert not supports(name, value, quote, text)
