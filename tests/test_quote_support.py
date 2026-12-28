@@ -59,3 +59,23 @@ def test_the_value_must_be_the_number_of_that_attribute(
 ) -> None:
     assert supports(name, stated, quote)
     assert not supports(name, wrong, quote)
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "text", "values"),
+    [
+        (MULTIPLE, "one or two times, as the case may be", None, (1.0, 2.0)),
+        (MULTIPLE, "two (3) times", None, (2.0, 3.0)),
+        (MULTIPLE, "1,000 times the aggregate amount paid on Common Stock", None, (1000.0,)),
+        (MULTIPLE, "60% of the outstanding shares", None, (0.6,)),
+        (MULTIPLE, f"8% of {PRICE} per annum", None, (0.08,)),
+        (MULTIPLE, "at least two times", None, (2.0,)),
+        (MULTIPLE, "three times", "one times the price, up to three times", (3.0,)),
+        (MULTIPLE, "one times", "twenty-one times the price", (1.0,)),
+        (CAP, "three times", None, (3.0,)),
+    ],
+)
+def test_a_number_the_code_cannot_give_to_the_attribute_needs_review(
+    name: str, quote: str, text: str | None, values: tuple[float, ...]
+) -> None:
+    assert not any(supports(name, value, quote, text) for value in values)
