@@ -1,21 +1,26 @@
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
-from tarot.ingest.parse import Store, parse_and_store
+from tarot.ingest.parse import Store, load_or_parse
 from tarot.ontology import CLAUSE_ADAPTER, ClauseType, expand, match_patterns
+from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import ChunkingVariant, DocumentSource, TarotModel, sha256_hex
+
+log = logging.getLogger(__name__)
 
 SUFFIXES = {".htm", ".html", ".txt"}
 
@@ -28,6 +33,7 @@ class Deps:
     count_tokens: Callable[[str], int]
     variant: ChunkingVariant
     upload_dir: Path
+    check_policy: Callable[[str, Policy], PolicyResult]
 
 
 def default_deps() -> Deps:
@@ -38,6 +44,7 @@ def default_deps() -> Deps:
         qwen_token_counter(),
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
+        check_policy,
     )
 
 
@@ -46,6 +53,11 @@ class IngestResult(TarotModel):
     chunks: int
     embedded: int
     skipped: int
+    status: Literal["ok", "quarantined"]
+    policy: PolicyResult
+    already_stored: bool = Field(
+        description="True if this ID already held exactly this content before the call"
+    )
 
 
 class SearchResult(TarotModel):
@@ -66,13 +78,16 @@ class GraphResult(TarotModel):
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     deps = cache(deps_factory)  # lazy: query_graph never loads torch
-    # shortcut: async tools keep sqlite on one thread but block the loop while embedding
+    # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
     mcp = MCPServer("term-sheet-tarot")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True))
     async def ingest_document(path: str, document_id: str | None = None) -> IngestResult:
         """Parse, chunk and index an upload. Re-using an upload's document ID replaces that upload;
-        IDs of other documents, and any ID starting with "edgar-", are refused."""
+        IDs of other documents, and any ID starting with "edgar-", are refused.
+        If the screen flags the file as a prompt injection, the server moves it to quarantine and
+        stores nothing. The status is then "quarantined", and policy holds the score.
+        If already_stored is also true, the older copy is still stored and searchable."""
         d = deps()
         p = Path(path).resolve()
         # the server must not read arbitrary files on its host, only what was uploaded
@@ -80,6 +95,10 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
         if not p.is_file() or p.suffix.lower() not in SUFFIXES:
             raise ValueError(f"{path}: not an existing .htm/.html/.txt file")
+        quarantine = d.upload_dir / "quarantine"
+        # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
+        if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
+            raise ToolError(f"{p.name} is quarantined and cannot be ingested")
         document_id = document_id or f"upload-{sha256_hex(p.read_bytes())[:12]}"
         if document_id.lower().startswith("edgar-"):
             raise ToolError(f"{document_id!r} uses the reserved prefix 'edgar-'")
@@ -91,7 +110,38 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if row is not None and row[0] != DocumentSource.UPLOAD:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
-        parsed, _ = parse_and_store(d.store, p, document_id, DocumentSource.UPLOAD)
+        parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
+        try:
+            screened = d.check_policy(parsed.text, Policy.prompt_injection)
+        except PolicyServiceError as error:
+            log.error("upload refused: %s", error)
+            raise ToolError(
+                "Policy service unavailable: the upload was refused and nothing was stored"
+            ) from error
+        content_hash = parsed.document.content_hash
+        already_stored = d.store.has_content(document_id, content_hash)
+        if screened.flagged:
+            log.warning(
+                "upload flagged: policy=%s score=%s threshold=%s",
+                screened.policy,
+                screened.score,
+                screened.threshold,
+            )
+            if sha256_hex(p.read_bytes()) != content_hash:
+                raise ToolError(f"{p.name} changed while it was being screened: upload it again")
+            quarantine.mkdir(exist_ok=True)
+            p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
+            return IngestResult(
+                document_id=document_id,
+                chunks=0,
+                embedded=0,
+                skipped=0,
+                status="quarantined",
+                policy=screened,
+                already_stored=already_stored,
+            )
+        if not cached:
+            d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
             d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
@@ -101,6 +151,9 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             chunks=len(chunks),
             embedded=embedded,
             skipped=len(chunks) - embedded,
+            status="ok",
+            policy=screened,
+            already_stored=already_stored,
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
