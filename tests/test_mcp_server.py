@@ -1,4 +1,5 @@
 import hashlib
+import re
 import subprocess
 from pathlib import Path
 
@@ -6,7 +7,15 @@ import anyio
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
-from test_slice import ONE_X, TWO_X, TWO_X_REPLY, FilingWithFakeModel
+from test_slice import (
+    BAD_QUOTE_REPLY,
+    ONE_X,
+    ONE_X_REPLY,
+    TWO_X,
+    TWO_X_REPLY,
+    FilingWithFakeModel,
+    quoted,
+)
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
@@ -422,3 +431,69 @@ def test_a_document_replaced_after_the_run_cannot_be_scored(tmp_path):
 
     assert "document 'd' has changed since run 'r1' started" in text
     assert trace_bytes(filing) == before
+
+
+def rewrite_trace(filing, change):
+    path = filing.runs / "r1" / "trace.jsonl"
+    path.write_text("".join(change(line) + "\n" for line in path.read_text().splitlines()))
+
+
+def test_a_run_without_a_text_hash_cannot_be_scored(tmp_path):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: re.sub(r',"text_sha256":"\w+"', "", line))
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "run 'r1' does not record which document text it read: start a new run" in text
+
+
+def test_a_corrupt_trace_is_an_error_without_server_paths(tmp_path):
+    filing = two_x_run(tmp_path)
+    rewrite_trace(filing, lambda line: line[:-1])
+
+    text = refusal(filing.deps, "score_clause", document_id="d", run_id="r1", clause_id=LP1)
+
+    assert "the trace of run 'r1' cannot be read" in text and str(tmp_path) not in text
+
+
+@pytest.mark.parametrize(
+    ("replies", "status", "reason"),
+    [
+        ({}, "missing_evidence", None),
+        ({"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}, "conflict_detected", None),
+        ({"one times": BAD_QUOTE_REPLY}, "needs_review", None),
+        (
+            {"one times": {"participating": quoted(False, "no more")}},
+            "needs_review",
+            "cannot score a clause with null multiple",
+        ),
+    ],
+)
+def test_a_clause_that_cannot_be_scored_returns_its_status(tmp_path, replies, status, reason):
+    filing = FilingWithFakeModel(tmp_path, replies, ONE_X, TWO_X)
+    filing.run()
+
+    arguments = {"document_id": "d", "run_id": "r1", "clause_id": LP1}
+    result = call(filing.deps, "score_clause", **arguments)
+
+    assert not result.is_error
+    expected = arguments | {"status": status, "reason": reason, "result": None}
+    assert result.structured_content == expected
+    assert traces.read("r1", filing.runs)[-1].status == status
+
+
+def test_interleaved_runs_and_a_repeated_run_use_their_own_newest_clause(tmp_path):
+    replies = {"two times": TWO_X_REPLY}
+    filing = FilingWithFakeModel(tmp_path, replies, TWO_X)
+
+    def score(run_id):
+        result = call(filing.deps, "score_clause", document_id="d", run_id=run_id, clause_id=LP1)
+        return result.structured_content["result"]["score"]
+
+    filing.run(run_id="r1")
+    replies["two times"] = TWO_X_REPLY | {"participating": quoted(False, "gets two times")}
+    filing.run(run_id="r2")
+
+    assert [score("r1"), score("r2"), score("r1")] == [70, 50, 70]
+    filing.run(run_id="r1")
+    assert score("r1") == 50
