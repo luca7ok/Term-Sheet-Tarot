@@ -94,26 +94,34 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
     )
 
 
-def _contradict(one: ExtractedClause, other: ExtractedClause) -> bool:
-    theirs = other.attributes.model_dump(exclude_none=True)
+def _contradict(one: list[ExtractedClause], other: list[ExtractedClause]) -> bool:
+    def stated(clauses: list[ExtractedClause], name: str) -> set[Any]:
+        return {getattr(clause.attributes, name) for clause in clauses} - {None}
+
     return any(
-        name in theirs and _differ({value, theirs[name]})
-        for name, value in one.attributes.model_dump(exclude_none=True).items()
+        (ours := stated(one, name)) and (theirs := stated(other, name)) and _differ(ours | theirs)
+        for name in LiquidationPreferenceAttributes.model_fields
     )
 
 
-def _review_unnamed_differences(clauses: list[ExtractedClause]) -> tuple[ExtractedClause, ...]:
-    contradicted: set[str] = set()
-    for unnamed in (c for c in clauses if c.series is None):
-        for named in (c for c in clauses if c.series is not None):
-            if _contradict(unnamed, named):
-                contradicted |= {unnamed.clause_id, named.clause_id}
-    return tuple(
-        c.model_copy(update={"status": Status.needs_review})
-        if c.status is Status.ok and c.clause_id in contradicted
-        else c
-        for c in clauses
-    )
+def _merge_groups(
+    groups: dict[str | None, list[ExtractedClause]], base_id: str
+) -> tuple[ExtractedClause, ...]:
+    # compared before the merge, which leaves out the values that contradict each other
+    unnamed = groups.get(None, [])
+    differing: set[str | None] = {
+        key for key, group in groups.items() if key and _contradict(unnamed, group)
+    }
+    if differing:
+        differing.add(None)
+
+    def merged(number: int, key: str | None) -> ExtractedClause:
+        clause = _merge(groups[key], f"{base_id}/{number}")
+        if key in differing and clause.status is Status.ok:
+            return clause.model_copy(update={"status": Status.needs_review})
+        return clause
+
+    return tuple(merged(number, key) for number, key in enumerate(groups, 1))
 
 
 def extract_document(
@@ -169,6 +177,4 @@ def extract_document(
     groups: dict[str | None, list[ExtractedClause]] = {}
     for clause in stated:
         groups.setdefault(_series_key(clause.series), []).append(clause)
-    return _review_unnamed_differences(
-        [_merge(group, f"{base_id}/{number}") for number, group in enumerate(groups.values(), 1)]
-    )
+    return _merge_groups(groups, base_id)

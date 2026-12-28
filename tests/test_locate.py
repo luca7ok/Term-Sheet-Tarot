@@ -254,6 +254,39 @@ def test_only_the_named_clause_that_differs_needs_review(
     assert [c.clause_id[-1] for c in clauses] == ["1", "2", "3"]
 
 
+CAPPED = {"participation_cap_multiple": quoted(3, "up to three times")}
+
+
+@pytest.mark.parametrize(
+    ("named", "unnamed", "named_status", "unnamed_status"),
+    [
+        ([ONE_X], [TWO_X, THREE_X], Status.needs_review, Status.conflict_detected),
+        ([ONE_X, TWO_X], [ONE_X], Status.conflict_detected, Status.needs_review),
+        ([ONE_X, TWO_X], [NO_SHARE], Status.conflict_detected, Status.ok),
+        ([BEFORE_COMMON, EQUAL_RANK], [BEFORE_COMMON], Status.ok, Status.ok),
+        ([EQUAL_RANK, ABOVE_PRIOR], [EQUAL_RANK], Status.conflict_detected, Status.needs_review),
+        # the merge drops a cap and "no participation" that contradict each other
+        ([CAPPED, NO_SHARE], [SHARE], Status.needs_review, Status.needs_review),
+        ([SHARE], [CAPPED, NO_SHARE], Status.needs_review, Status.needs_review),
+    ],
+)
+def test_every_stated_value_is_compared_even_when_the_merge_left_it_out(
+    tmp_path: Path,
+    named: list[Terms],
+    unnamed: list[Terms],
+    named_status: Status,
+    unnamed_status: Status,
+) -> None:
+    clauses = extract_statements(
+        tmp_path, *[("Series A", terms) for terms in named], *[(None, terms) for terms in unnamed]
+    )
+
+    assert [(c.series, c.status) for c in clauses] == [
+        ("Series A", named_status),
+        (None, unnamed_status),
+    ]
+
+
 BAD_QUOTE = {"series": "Series A", "multiple": quoted(1.5, "not in the block")}
 
 
