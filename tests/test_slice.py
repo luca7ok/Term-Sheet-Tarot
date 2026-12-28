@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import Store, parse_and_store
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
+from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.schemas import ChunkingVariant, DocumentSource
 from tarot.schemas.reading import Claim, Orientation, Paragraph, RuleSource, Suit
 from tarot.slice.__main__ import main
@@ -35,8 +37,8 @@ ONE_X_REPLY = {
 }
 
 
-def allow_all(text: str) -> None:
-    return None
+def allow_all(text: str, policy: Policy) -> PolicyResult:
+    return PolicyResult(policy=policy, score=0.1, threshold=0.5)
 
 
 class FilingWithFakeModel:
@@ -52,6 +54,7 @@ class FilingWithFakeModel:
             count_tokens=lambda text: len(text.split()),
             variant=ChunkingVariant.C1,
             upload_dir=tmp_path,
+            check_policy=allow_all,
         )
         parsed, _ = parse_and_store(self.deps.store, path, "d", DocumentSource.UPLOAD)
         chunks = chunk(parsed, self.deps.variant, self.deps.count_tokens)
@@ -67,13 +70,12 @@ class FilingWithFakeModel:
 
         self.client = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
 
-    def run(self, *, run_id="r1", deal=DEAL, policy=allow_all, **options):
+    def run(self, *, run_id="r1", deal=DEAL, **options):
         return run_slice(
             "d",
             run_id,
             self.deps,
             self.client,
-            policy=policy,
             deal=deal,
             runs=self.runs,
             **options,
@@ -278,31 +280,6 @@ def test_a_bug_in_the_composer_is_not_hidden(tmp_path):
         filing.run(compose=compose_with_a_bug)
 
 
-def test_a_template_that_fails_the_policy_is_withheld(tmp_path):
-    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
-
-    (reading,) = filing.run(policy=lambda text: "alarmism")
-
-    assert reading.paragraph is None
-    assert reading.sheet.rule_result.score == 20
-    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
-    record = traces.read("r1", filing.runs)[-1]
-    assert (record.step, record.status) == ("compose", "needs_review")
-    assert "alarmism" in record.output["error"]
-
-
-def test_without_a_policy_the_paragraph_is_withheld(tmp_path):
-    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
-
-    (reading,) = filing.run(policy=None)
-
-    assert reading.paragraph is None
-    assert reading.sheet.rule_result.score == 20
-    assert reading.notes == ("Paragraph withheld: policy check unavailable",)
-    record = traces.read("r1", filing.runs)[-1]
-    assert (record.step, record.status) == ("compose", "needs_review")
-
-
 def test_the_same_inputs_give_the_same_reading(tmp_path):
     filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
 
@@ -319,52 +296,20 @@ def test_an_unknown_document_is_an_error_that_names_it(tmp_path):
     filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
 
     with pytest.raises(ValueError, match="^unknown document_id 'nope'"):
-        run_slice("nope", "r1", filing.deps, filing.client, policy=allow_all, runs=filing.runs)
+        run_slice("nope", "r1", filing.deps, filing.client, runs=filing.runs)
     assert not filing.runs.exists()
 
 
-def cli(filing, monkeypatch, *argv, policy=None):
+def cli(filing, monkeypatch, *argv):
     monkeypatch.chdir(filing.runs.parent)
     main(
         ["--document-id", "d", "--run-id", "r1", *argv],
         deps_factory=lambda: filing.deps,
         client=filing.client,
-        policy=policy,
     )
 
 
 DEAL_ARGS = ["--exit-value", "10000000", "--invested", "2000000", "--ownership", "0.2"]
-
-
-def test_the_cli_prints_the_row_and_card_but_no_paragraph_without_a_policy(
-    tmp_path, monkeypatch, capsys
-):
-    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
-
-    cli(filing, monkeypatch, *DEAL_ARGS)
-
-    assert capsys.readouterr().out.splitlines() == [
-        "Clause: d/liquidation_preference/1 | Series: Series A | Status: ok",
-        "Terms: multiple=2.0, participating=True",
-        "Score: 70 | Card: 7 of Pentacles, reversed",
-        "Payout: Series A 5200000.000000 (benchmark 2000000.000000), "
-        "common 4800000.000000 (benchmark 8000000.000000)",
-        "Paragraph withheld: policy check unavailable",
-    ]
-    assert filing.steps() == FULL_TRACE
-
-
-def test_the_cli_prints_the_verified_paragraph_when_there_is_a_policy(
-    tmp_path, monkeypatch, capsys
-):
-    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
-
-    cli(filing, monkeypatch, policy=allow_all)
-
-    out = capsys.readouterr().out
-    assert "This clause draws the 2 of Pentacles, upright. The risk score is 20." in out
-    assert "Payout skipped: exit value, invested amount and ownership are all needed" in out
-    assert "withheld" not in out
 
 
 @pytest.mark.parametrize(
@@ -464,23 +409,6 @@ def test_one_set_of_deal_numbers_is_not_applied_to_two_clauses(tmp_path, series,
     assert "payout" not in filing.steps()
 
 
-@pytest.mark.parametrize("error", [LlmError("policy is down"), ValueError("bad policy reply")])
-def test_a_policy_that_raises_withholds_only_the_paragraph(tmp_path, error):
-    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
-
-    def policy_raises(text):
-        raise error
-
-    (reading,) = filing.run(policy=policy_raises)
-
-    assert reading.paragraph is None
-    assert reading.sheet.rule_result.score == 20
-    assert reading.notes == ("Paragraph withheld: policy check unavailable",)
-    record = traces.read("r1", filing.runs)[-1]
-    assert (record.step, record.status) == ("compose", "needs_review")
-    assert str(error) in record.output["error"]
-
-
 def test_reusing_a_run_id_adds_to_its_trace(tmp_path):
     filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
 
@@ -505,16 +433,6 @@ def test_the_cli_exits_with_a_clear_message_when_it_cannot_start(error):
 
     with pytest.raises(SystemExit, match=f"^error: cannot start: {error}"):
         main(["--document-id", "d", "--run-id", "r1"], deps_factory=deps_factory)
-
-
-def test_text_the_policy_refused_once_is_never_released_by_asking_again(tmp_path):
-    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
-    verdicts = iter(["alarmism"])
-
-    (reading,) = filing.run(policy=lambda text: next(verdicts, None))
-
-    assert reading.paragraph is None
-    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
 
 
 def test_the_cli_exits_with_a_clear_message_when_the_index_is_down(tmp_path, monkeypatch):
@@ -555,3 +473,104 @@ def test_a_conflict_reading_survives_a_json_round_trip(tmp_path):
     assert [quote for _, quote in reading.conflict_quotes][:2] == ["one times", "two times"]
     assert ClauseReading.model_validate(reading.model_dump()) == reading
     assert ClauseReading.model_validate_json(reading.model_dump_json()) == reading
+
+
+@pytest.mark.parametrize("refused", [Policy.legal_advice, Policy.alarmism])
+def test_text_that_either_output_policy_flags_is_withheld(tmp_path, refused):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing.deps.check_policy = lambda text, policy: PolicyResult(
+        policy=policy, score=0.5 if policy is refused else 0.49, threshold=0.5
+    )
+
+    (reading,) = filing.run()
+
+    assert reading.paragraph is None
+    assert reading.sheet.rule_result.score == 20
+    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "needs_review")
+    assert f"{refused} score 0.5, threshold 0.5" in record.output["error"]
+
+
+def test_text_the_policy_refused_once_is_never_released_by_asking_again(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    scores = iter([0.9])
+    filing.deps.check_policy = lambda text, policy: PolicyResult(
+        policy=policy, score=next(scores, 0.1), threshold=0.5
+    )
+
+    (reading,) = filing.run()
+
+    assert reading.paragraph is None
+    assert reading.notes == ("Paragraph withheld: the template failed the policy check",)
+
+
+def compose_raises(sheet, failures):
+    raise LlmError("the composer is down")
+
+
+@pytest.mark.parametrize("options", [{}, {"compose": compose_raises}])
+def test_a_policy_service_that_is_down_withholds_only_the_paragraph(tmp_path, options):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def service_down(text, policy):
+        raise PolicyServiceError("connection refused")
+
+    filing.deps.check_policy = service_down
+
+    (reading,) = filing.run(**options)
+
+    assert reading.paragraph is None
+    assert reading.sheet.rule_result.score == 20
+    assert reading.notes == ("Paragraph withheld: policy check unavailable",)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status) == ("compose", "needs_review")
+    assert "connection refused" in record.output["error"]
+
+
+def real_check_policy_answering(answer):
+    def handler(request: httpx.Request) -> httpx.Response:
+        top = [{"token": answer, "logprob": -0.01}]
+        choice = {"logprobs": {"content": [{"top_logprobs": top}]}}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    return partial(check_policy, http=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+HEADER = "Clause: d/liquidation_preference/1 | Series: Series A | Status: ok"
+
+
+def test_the_cli_prints_the_row_card_payout_and_verified_paragraph(tmp_path, monkeypatch, capsys):
+    filing = FilingWithFakeModel(tmp_path, {"two times": TWO_X_REPLY}, TWO_X)
+    filing.deps.check_policy = real_check_policy_answering("no")
+
+    cli(filing, monkeypatch, *DEAL_ARGS)
+
+    *rows, paragraph = capsys.readouterr().out.splitlines()
+    assert rows == [
+        HEADER,
+        "Terms: multiple=2.0, participating=True",
+        "Score: 70 | Card: 7 of Pentacles, reversed",
+        "Payout: Series A 5200000.000000 (benchmark 2000000.000000), "
+        "common 4800000.000000 (benchmark 8000000.000000)",
+    ]
+    assert paragraph.startswith("This clause draws the 7 of Pentacles, reversed. The risk score")
+    assert "The liquidation preference is 2x the original issue price." in paragraph
+    assert filing.steps() == FULL_TRACE
+
+
+def test_the_cli_prints_the_row_and_card_but_no_paragraph_the_policy_refuses(
+    tmp_path, monkeypatch, capsys
+):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing.deps.check_policy = real_check_policy_answering("yes")
+
+    cli(filing, monkeypatch)
+
+    assert capsys.readouterr().out.splitlines() == [
+        HEADER,
+        "Terms: multiple=1.0, participating=False",
+        "Score: 20 | Card: 2 of Pentacles, upright",
+        "Payout skipped: exit value, invested amount and ownership are all needed",
+        "Paragraph withheld: the template failed the policy check",
+    ]

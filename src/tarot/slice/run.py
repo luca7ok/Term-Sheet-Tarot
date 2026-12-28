@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
@@ -10,6 +11,7 @@ from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
+from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import Span, Status, TarotModel, TraceRecord
 from tarot.schemas.extraction import ExtractedClause
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
@@ -17,7 +19,7 @@ from tarot.simulation.payout import simulate_payout
 from tarot.slice.explain import build_fact_sheet, render_template
 from tarot.slice.locate import extract_document
 from tarot.slice.rules import RuleError, load_rules, score_clause
-from tarot.slice.verify import Compose, PolicyCheck, compose_verified, verify_paragraph
+from tarot.slice.verify import Compose, compose_verified, verify_paragraph
 
 # shortcut: found from the repo checkout, ship rules/ as package data when a wheel is needed
 _RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
@@ -26,7 +28,8 @@ _AMBIGUOUS_DEAL = (
     "Payout skipped: the filing has several clauses, the deal numbers do not say which"
 )
 _UNNAMED_TERMS = "Check by hand: the filing also states terms without naming a series"
-_NO_POLICY = "policy check unavailable"
+_POLICY_DOWN = "policy check unavailable"
+_OUTPUT_POLICIES = (Policy.legal_advice, Policy.alarmism)
 
 
 class Deal(NamedTuple):
@@ -61,21 +64,31 @@ def _compose_template(sheet: FactSheet, failures: tuple[CheckFailure, ...]) -> P
 
 
 def _compose(
-    sheet: FactSheet, document_text: str, compose: Compose, policy: PolicyCheck | None
+    sheet: FactSheet,
+    document_text: str,
+    compose: Compose,
+    check_policy: Callable[[str, Policy], PolicyResult],
 ) -> _Composed:
-    if policy is None:
-        return _Composed(trace_error=_NO_POLICY, withheld_reason=_NO_POLICY)
-    one_verdict_per_text = cache(policy)
+    @cache
+    def one_verdict_per_text(text: str) -> str | None:
+        for policy in _OUTPUT_POLICIES:
+            result = check_policy(text, policy)
+            if result.flagged:
+                return f"{policy} score {result.score}, threshold {result.threshold}"
+        return None
+
     try:
         return _Composed(compose_verified(sheet, document_text, compose, one_verdict_per_text))
+    except PolicyServiceError as error:
+        return _Composed(trace_error=str(error), withheld_reason=_POLICY_DOWN)
     except (LlmError, ValueError) as error:
         composer_error = str(error)
     template = render_template(sheet)
     try:
         report = verify_paragraph(template, sheet, document_text, one_verdict_per_text)
-    except (LlmError, ValueError) as error:
+    except PolicyServiceError as error:
         return _Composed(
-            trace_error=f"{composer_error}; template: {error}", withheld_reason=_NO_POLICY
+            trace_error=f"{composer_error}; template: {error}", withheld_reason=_POLICY_DOWN
         )
     if report.passed:
         return _Composed(template, trace_error=composer_error)
@@ -92,7 +105,6 @@ def run_slice(
     deps: Deps,
     client: LlmClient,
     *,
-    policy: PolicyCheck | None,
     deal: Deal | None = None,
     compose: Compose = _compose_template,
     runs: Path = traces.RUNS,
@@ -186,7 +198,7 @@ def run_slice(
             return needs_review("fact_sheet", sheet_input, error, notes)
         facts = sheet.model_dump(mode="json")
         record("fact_sheet", sheet_input, facts)
-        composed = _compose(sheet, parsed.text, compose, policy)
+        composed = _compose(sheet, parsed.text, compose, deps.check_policy)
         paragraph = composed.paragraph
         if composed.withheld_reason is not None:
             notes += (f"Paragraph withheld: {composed.withheld_reason}",)

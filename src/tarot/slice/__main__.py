@@ -11,7 +11,6 @@ from tarot.mcp_server.server import Deps, default_deps
 from tarot.schemas import RunId, Status
 from tarot.slice.cards import card_name
 from tarot.slice.run import ClauseReading, Deal, run_slice
-from tarot.slice.verify import PolicyCheck
 
 _RUN_ID: TypeAdapter[str] = TypeAdapter(RunId)
 _STATUS_TEXT = {
@@ -77,7 +76,6 @@ def main(
     *,
     deps_factory: Callable[[], Deps] = default_deps,
     client: LlmClient | None = None,
-    policy: PolicyCheck | None = None,
 ) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.slice")
     p.add_argument("--document-id", required=True)
@@ -93,9 +91,7 @@ def main(
     except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         raise SystemExit(f"error: cannot start: {error}") from error
     try:
-        readings = run_slice(
-            args.document_id, args.run_id, deps, client or LlmClient(), policy=policy, deal=deal
-        )
+        readings = run_slice(args.document_id, args.run_id, deps, client or LlmClient(), deal=deal)
     except (LlmError, ValueError) as error:
         raise SystemExit(f"error: {error}") from error
     except ApiException as error:
