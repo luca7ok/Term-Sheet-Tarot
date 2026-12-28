@@ -1,6 +1,6 @@
 # W1-09: Screen uploads with Shieldstral and quarantine flagged files
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** An upload with a prompt injection is quarantined before it is stored or indexed, and the user is told why. The same function later checks output for legal advice.
 

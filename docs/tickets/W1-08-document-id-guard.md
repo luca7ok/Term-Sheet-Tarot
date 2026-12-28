@@ -1,6 +1,6 @@
 # W1-08: Stop uploads from overwriting other documents
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A user upload can no longer replace an EDGAR filing by passing its `document_id`.
 

@@ -35,7 +35,7 @@ If E2 is cut, precedent search (W2-11) is cut with it, and the 30 precedent ques
 
 ## Where to start
 
-Do these first, because most other work waits for them: W1-08, W1-12, W1-13 and W1-09. W1-08 merges before W1-09, because both change `ingest_document`.
+Do these first, because most other work waits for them: W1-12, W1-13, W2-03 and W1-10. W2-03 and W1-10 both change `ingest_document`, so the one that merges second updates from `main` first.
 
 People can start now on:
 
@@ -64,9 +64,9 @@ People can start now on:
 | [W1-04](W1-04-locate-and-merge.md) Handle a missing clause and conflicting clauses | done | W1-03 |
 | [W1-05](W1-05-card-and-template.md) Build the fact sheet, card and template paragraph | done | W1-01, W1-02 |
 | [W1-06](W1-06-critic.md) Verify a paragraph and fall back after three failures | done | W1-05 |
-| [W1-07](W1-07-slice-cli.md) Run the liquidation preference slice end to end | in progress on `feat/w1-07-vertical-slice` | W0-03, W1-04, W1-06, W1-09 |
-| [W1-08](W1-08-document-id-guard.md) Stop uploads from overwriting other documents | ready-for-agent | W0-01 |
-| [W1-09](W1-09-injection-screen.md) Screen uploads with Shieldstral and quarantine flagged files | ready-for-agent | W0-02, W1-08 |
+| [W1-07](W1-07-slice-cli.md) Run the liquidation preference slice end to end | done | W0-03, W1-04, W1-06, W1-09 |
+| [W1-08](W1-08-document-id-guard.md) Stop uploads from overwriting other documents | done | W0-01 |
+| [W1-09](W1-09-injection-screen.md) Screen uploads with Shieldstral and quarantine flagged files | done | W0-02, W1-08 |
 | [W1-10](W1-10-pdf-docx.md) Ingest digital PDF and DOCX files | ready-for-agent | W0-01, W1-09 |
 | [W1-11](W1-11-eval-harness.md) Build the evaluation harness and rerun E1 through it | ready-for-agent | W0-01 |
 | [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value | ready-for-agent | W1-03 |

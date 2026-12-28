@@ -1,6 +1,6 @@
 # W1-07: Run the liquidation preference slice end to end
 
-**Status:** in progress on `feat/w1-07-vertical-slice`
+**Status:** done
 
 **What to build:** `python -m tarot.slice --document-id <ID> --run-id <ID>` prints a risk table row, the card and a verified paragraph for an indexed filing, and leaves a full trace.
 
