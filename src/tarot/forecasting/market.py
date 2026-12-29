@@ -121,11 +121,13 @@ def load_market_series(path: Path) -> dict[str, Series]:
         raise refuse("file", "the file is not UTF-8") from error
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     rows: list[tuple[int, list[str]]] = []
+    start = 1
     try:
         for record in reader:
-            rows.append((reader.line_num, record))
+            rows.append((start, record))
+            start = reader.line_num + 1
     except csv.Error as error:
-        raise refuse("file", f"not valid CSV: {error}", reader.line_num) from error
+        raise refuse("file", f"not valid CSV: {error}", start) from error
     if not rows or tuple(rows[0][1]) != HEADER:
         raise refuse("header", f"the first row must be {','.join(HEADER)}")
     if len(rows) == 1:

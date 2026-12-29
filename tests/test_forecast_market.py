@@ -242,6 +242,20 @@ def test_a_wrong_header_is_rejected(tmp_path, header):
     assert rejected(write(tmp_path, row(), header=header)) == [(1, "header")]
 
 
+@pytest.mark.parametrize("line", [2, 4])
+def test_an_unclosed_quote_is_reported_where_it_opens(tmp_path, line):
+    rows = [*year(), row()]
+    rows[line - 2] = rows[line - 2].replace("https", '"https')
+    assert rejected(write(tmp_path, *rows)) == [(line, "file")]
+
+
+def test_a_quote_closed_on_a_later_row_is_reported_where_it_opens(tmp_path):
+    rows = year()
+    rows[1] = rows[1].replace("https", '"https')
+    rows[2] += '"'
+    assert rejected(write(tmp_path, *rows)) == [(3, "source_url")]
+
+
 def test_a_file_without_data_or_not_in_utf8_is_rejected(tmp_path):
     assert rejected(write(tmp_path)) == [(1, "file")]
     (tmp_path / "sources.csv").write_bytes(b"\xff\xfe")
