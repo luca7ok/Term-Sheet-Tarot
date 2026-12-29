@@ -272,21 +272,48 @@ _ALSO = re.compile(r"\b(?:also|in addition|additionally|as well|both)\b", re.IGN
 _NEAR = 80
 
 _FOUNDER = r"\b(?:founders?|key holders?)\b"
-_CARVED_OUT = (
-    r"\b(?:except\w*|exclud\w+|exempt\w*|carve[- ]?outs?|other than|(?:shall|does|do|will|are|is)"
-    r" not (?:apply|be (?:subject|bound|required|obligated)|subject|bound|required|obligated))\b"
+_COMMON_HOLDER = (
+    r"\b(?:holders? of (?:the )?common(?: stock| shares)?|common (?:stock|share)?holders?)\b"
 )
-_NOT_CARVED_OUT = (
-    rf"\b(?:no|without(?: any)?)\s+(?:{_FOUNDER}\s+)?(?:carve[- ]?outs?|exceptions?|exemptions?"
-    rf"|exclusions?)\b"
-    rf"|{_FOUNDER}[^.;]{{0,40}}?\b(?:are|is|shall be|will be)\s+(?:also\s+|equally\s+|fully\s+)?"
-    rf"(?:subject|bound|required|obligated|included)\b"
-    rf"|\bincluding\s+(?:all\s+|the\s+|each\s+)?{_FOUNDER}"
+_NOT_HELD = (
+    r"not (?:apply|be (?:subject|bound|required|obligated)|subject|bound|required|obligated)\b"
+)
+_RELEASED = r"\b(?:exempt\w*|exclud\w+|excus\w+|carve[- ]?outs?|different (?:\w+ )?terms)\b"
+_CARVED_OUT = (
+    rf"(?:{_RELEASED}|\b(?:except\w*|other than|(?:shall|does|do|will|are|is) {_NOT_HELD}))"
+)
+_NO_HOLDER_IS_HELD = (
+    rf"\bno(?:ne of the)?\s+(?:{_FOUNDER}|{_COMMON_HOLDER})\s+(?:shall|will|is|are)\s+(?:be\s+)?"
+    r"(?:subject|bound|required|obligated)\b"
 )
 _CARVED = re.compile(
-    rf"{_FOUNDER}[^.;]{{0,80}}?{_CARVED_OUT}|{_CARVED_OUT}[^.;]{{0,80}}?{_FOUNDER}", re.IGNORECASE
+    rf"{_FOUNDER}[^.;]{{0,80}}?{_CARVED_OUT}|{_CARVED_OUT}[^.;]{{0,80}}?{_FOUNDER}"
+    rf"|{_COMMON_HOLDER}\s+(?:(?:shall|will|are|is|do|does)\b[^.;,]{{0,20}}?)?"
+    rf"(?:{_RELEASED}|\b{_NOT_HELD})"
+    r"|\b(?:except(?: for)?|other than|excluding|exempt(?:s|ing)?|not apply to)\s+"
+    rf"(?:(?:the|all|each|any)\s+)?{_COMMON_HOLDER}|{_NO_HOLDER_IS_HELD}",
+    re.IGNORECASE,
 )
-_NOT_CARVED = re.compile(_NOT_CARVED_OUT, re.IGNORECASE)
+
+
+def _not_released(holder: str) -> str:
+    return (
+        rf"\bno(?:ne of the)?\s+{holder}[^.;,]{{0,30}}?{_RELEASED}"
+        rf"|{holder}[^.;,]{{0,20}}?\bnot\b[^.;,]{{0,20}}?{_RELEASED}"
+        r"|\b(?:nothing|neither|not)\b(?:(?!\b(?:except|other than)\b)[^.;,]){0,60}?"
+        rf"{_RELEASED}[^.;,]{{0,20}}?{holder}"
+    )
+
+
+_NOT_CARVED = re.compile(
+    rf"\b(?:no|without(?: any)?)\s+(?:{_FOUNDER}\s+)?(?:carve[- ]?outs?|exceptions?|exemptions?"
+    rf"|exclusions?)\b"
+    rf"|(?<!\bno )(?<!\bnone of the ){_FOUNDER}[^.;]{{0,40}}?\b(?:are|is|shall be|will be)\s+"
+    r"(?:also\s+|equally\s+|fully\s+)?(?:subject|bound|required|obligated|included)\b"
+    rf"|\bincluding\s+(?:all\s+|the\s+|each\s+)?{_FOUNDER}|{_not_released(_FOUNDER)}",
+    re.IGNORECASE,
+)
+_COMMON_NOT_RELEASED = re.compile(_not_released(_COMMON_HOLDER), re.IGNORECASE)
 
 
 def matters_named(text: str, exception: re.Pattern[str] = _LONG_EXCEPTION) -> set[VetoMatter]:
@@ -473,12 +500,18 @@ def _unsupported_holders(value: Any, quote: str, before: str, after: str) -> str
     return None
 
 
-def _unsupported_carve_out(value: Any, quote: str) -> str | None:
-    denied = _NOT_CARVED.search(quote) is not None
-    stated = _CARVED.search(_NOT_CARVED.sub(" ", quote)) is not None
-    if denied == stated or stated is not value:
-        return "the quote does not clearly say whether founders are carved out"
-    return None
+def _states_a_carve_out(text: str) -> bool:
+    return bool(_CARVED.search(_COMMON_NOT_RELEASED.sub(" ", _NOT_CARVED.sub(" ", text))))
+
+
+def _unsupported_carve_out(value: Any, quote: str, sentence: str, block: str) -> str | None:
+    if value:
+        clear = _states_a_carve_out(quote) and _states_a_carve_out(sentence)
+    else:
+        clear = bool(_NOT_CARVED.search(quote)) and not (
+            _states_a_carve_out(quote) or _states_a_carve_out(block)
+        )
+    return None if clear else "the text does not clearly say whether founders are carved out"
 
 
 def _rest_of_sentence(quote: str, before: str, after: str) -> tuple[str, str]:
@@ -492,6 +525,7 @@ def _rest_of_sentence(quote: str, before: str, after: str) -> tuple[str, str]:
 def unsupported_choice(name: str, value: Any, quote: str, before: str, after: str) -> str | None:
     if name == "trigger_holders":
         return _unsupported_holders(value, quote, before, after)
+    block = before + quote + after
     before, after = _rest_of_sentence(quote, before, after)
     sentence = before + quote + after
     match name:
@@ -500,5 +534,5 @@ def unsupported_choice(name: str, value: Any, quote: str, before: str, after: st
         case "voting_threshold":
             return _unsupported_threshold(value, quote, before, after, sentence)
         case "founder_carve_outs":
-            return _unsupported_carve_out(value, quote)
+            return _unsupported_carve_out(value, quote, sentence, block)
     return None

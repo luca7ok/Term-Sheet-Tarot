@@ -505,3 +505,74 @@ def test_groups_of_which_one_is_enough_need_review(holders, quote):
 def test_groups_that_may_each_force_a_sale_in_its_own_sentence_need_review():
     quote = f"The Board may approve a sale. {OF_PREFERRED.capitalize()} may approve a sale"
     assert trigger_status(["board", PREFERRED], quote, f"{quote}.") is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    ("value", "quote", "block"),
+    [
+        (True, "No Founder is exempt from this Section", "{}."),
+        (True, "The Founders shall not be exempt from this Section", "{}."),
+        (True, "exempt the Founders", "Nothing in this Section shall {}."),
+        (True, "Founders are excluded", "None of the {} from this Section."),
+        (True, "The Founders do not receive different terms", "{}."),
+        (True, "The holders of Common Stock are also bound by this Section", "{}."),
+        (
+            False,
+            "The Founders are bound by this Section",
+            "{}, except that the Founders shall not be required to sell vested shares.",
+        ),
+        (
+            False,
+            "The Founders are bound by this Section",
+            "{}. The Founders shall not be required to sell their vested shares.",
+        ),
+        (
+            False,
+            "The Founders are bound by this Section",
+            "{}. The holders of Common Stock are exempt from the escrow.",
+        ),
+        (False, "Founder shall be required to sell its shares", "No {}."),
+    ],
+)
+def test_a_denied_or_partial_carve_out_is_not_misread(value, quote, block):
+    extracted = read(DA, block.format(quote), founder_carve_outs=(value, quote))
+    assert extracted.status is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    ("value", "quote", "block"),
+    [
+        (True, "the Founders shall not be required to sell vested shares", "{}."),
+        (
+            True,
+            "The Founders are bound by this Section, except that the Founders shall not be "
+            "required to sell vested shares",
+            "{}.",
+        ),
+        (True, "other than the Founders", "Each holder, {}, shall sell its shares."),
+        (True, "No Founder shall be required to sell", "{} vested shares."),
+        (True, "The holders of Common Stock are exempt from this Section", "{}."),
+        (True, "The Founders shall sell on different terms", "{}."),
+        (False, "No Founder is exempt from this Section", "{}."),
+        (False, "The Founders shall not be exempt from this Section", "{}."),
+        (False, "Nothing in this Section shall exempt the Founders", "{}."),
+        (
+            False,
+            "The Founders are also bound by this Section",
+            "{}. No holder shall be liable for more than it receives, except for its own fraud, "
+            "and each holder of Common Stock shall receive the same amount per share.",
+        ),
+    ],
+)
+def test_clear_carve_out_wordings_are_accepted(value, quote, block):
+    extracted = read(DA, block.format(quote), founder_carve_outs=(value, quote))
+    assert extracted.status is Status.ok
+
+
+@pytest.mark.parametrize(("carved_out", "points"), [(False, 20), (True, 10)])
+def test_a_carve_out_changes_the_score(carved_out, points):
+    quote = "No Founder is exempt from it" if not carved_out else "The Founders are exempt from it"
+    who = f"the Board, {OF_PREFERRED} and {OF_COMMON} approve"
+    block = f"If {who} a sale of the Company, each holder shall sell its shares. {quote}."
+    stated = {"trigger_holders": (ALL_HOLDERS, who), "founder_carve_outs": (carved_out, quote)}
+    assert score(DA, block, **stated) == points
