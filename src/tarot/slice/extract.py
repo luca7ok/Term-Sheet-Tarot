@@ -612,7 +612,6 @@ def _seats_are_denied(before: str, quote: str) -> bool:
 
 
 def _seats_are_joint(name: str, before: str, quote: str, after: str) -> bool:
-    """Looks at the text up to the neighbouring seat counts, as those have their own voters."""
     if name not in _JOINT_SEATS:
         return False
     before = _OTHER_COUNT.split(before)[-1]
@@ -691,7 +690,6 @@ _ELECTED_BY_HOLDER = {
 
 
 def _states_the_seats(name: str, quote: str) -> bool:
-    """Accepts only one statement: who elects how many, or how many are elected by whom."""
     groups = list(_number_groups(_blank(_SERIES, quote)))
     if not groups:
         return re.search(r"[.;]\s*\w", quote) is None
@@ -780,7 +778,6 @@ _SEAT_WITHOUT_A_COUNT = re.compile(
 
 
 def _leaves_seats_out(block: str, covered: list[tuple[int, int]], total: int) -> bool:
-    """Tells if the block has a board size other than total, or a seat outside the quotes."""
     if _SEAT_WITHOUT_A_COUNT.search(block):
         return True
     for first, last, value in _number_groups(_blank(_SERIES, _blank(_REFERENCE, block))):
@@ -841,7 +838,6 @@ def _choices_left(name: str, text: str, start: int, stop: int) -> set[Any]:
 
 
 def _normalize_inside(text: str) -> str:
-    """Keeps a space at each end, so that the parts of a text can be joined again."""
     first, last = (" " if edge.isspace() else "" for edge in (text[:1], text[-1:]))
     return f"{first}{_normalize(text)}{last}"
 

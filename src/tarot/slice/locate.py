@@ -145,7 +145,6 @@ def _series_that_elect(clause: ExtractedClause) -> frozenset[str]:
 def _hold_seats_that_may_add_up(
     merged: tuple[ExtractedClause, ...], stated: list[ExtractedClause]
 ) -> tuple[ExtractedClause, ...]:
-    """The seats of two series add up, so one section alone does not give the investor seats."""
     electors = {_series_that_elect(c) for c in stated if _INVESTOR_SEATS in c.evidence}
     counted = sum(_INVESTOR_SEATS in clause.evidence for clause in stated)
     unclear = any(clause.status is Status.needs_review for clause in stated)
