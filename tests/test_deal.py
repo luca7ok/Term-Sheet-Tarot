@@ -698,13 +698,15 @@ def test_a_range_a_limit_or_an_estimate_needs_review(line, quote):
         (
             "invested",
             "2000000",
-            "Aggregate proceeds of $5,000,000, of which $2,000,000 is invested at the first closing",
+            "Aggregate proceeds of $5,000,000, of which $2,000,000 is invested at the "
+            "first closing",
             "$2,000,000 is invested at the first closing",
         ),
         (
             "invested",
             "2000000",
-            "Aggregate proceeds of $5,000,000, of which $2,000,000 is invested at the first closing",
+            "Aggregate proceeds of $5,000,000, of which $2,000,000 is invested at the "
+            "first closing",
             "$2,000,000 is invested",
         ),
         (
@@ -762,7 +764,7 @@ def test_the_words_beside_the_quote_can_rule_a_field_out(name, value, line, quot
         (
             "invested",
             "5000000",
-            "Investors purchase Series A Convertible Preferred Stock for an aggregate of $5,000,000",
+            "Investors buy Series A Convertible Preferred Stock for an aggregate of $5,000,000",
             "an aggregate of $5,000,000",
         ),
         (
