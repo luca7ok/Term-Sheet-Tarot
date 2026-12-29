@@ -1446,3 +1446,19 @@ def test_a_name_is_looked_for_in_every_place_that_holds_the_quote(name):
     deal, _, _ = read(text, {name: quoted("Series A", "Series A")})
     stated = deal.terms[name].stated
     assert stated.evidence.span.start == text.index("Series A Preferred")
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("invested", "the invested amount is not settled"),
+        ("pre_money", "the pre-money valuation is not settled"),
+    ],
+)
+def test_a_number_in_doubt_is_not_called_not_stated(name, reason):
+    text, reply = without(FULL, REPLY, "post_money")
+    unclear = quoted(REPLY[name]["value"], "not in the text")
+    deal, _, _ = read(text, reply | {name: unclear})
+    assert deal.ownership_reason == reason
+    text, reply = without(FULL, REPLY, *VALUATIONS, "invested")
+    assert read(text, reply)[0].ownership_reason == "the invested amount is not stated"

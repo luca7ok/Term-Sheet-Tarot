@@ -771,11 +771,18 @@ def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
             )
             reason = "pre-money plus invested is not the stated post-money"
             missing |= _SUM
+    in_doubt = {
+        name for name in missing if terms[name].status not in (Status.ok, Status.missing_evidence)
+    }
     if reason is None:
-        if invested is None:
+        if DealTermName.invested in in_doubt:
+            reason = "the invested amount is not settled"
+        elif invested is None:
             reason = "the invested amount is not stated"
-        elif terms[DealTermName.post_money].status not in (Status.ok, Status.missing_evidence):
+        elif DealTermName.post_money in in_doubt:
             reason = "the post-money valuation is not settled"
+        elif post is None and DealTermName.pre_money in in_doubt:
+            reason = "the pre-money valuation is not settled"
         elif post is None and pre is None:
             reason = "the valuation is not stated"
         else:
