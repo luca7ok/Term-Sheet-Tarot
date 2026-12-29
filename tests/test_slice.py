@@ -12,11 +12,12 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
-from tarot.ingest.parse import Store, parse_and_store
+from tarot.ingest.parse import Store, parse_and_store, parse_file
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
-from tarot.schemas import ChunkingVariant, DocumentSource, Status
+from tarot.retention import Places, delete_document
+from tarot.schemas import ChunkingVariant, DocumentSource, EdgarMetadata, Status
 from tarot.schemas.reading import Claim, Orientation, Paragraph, RuleSource, Suit
 from tarot.slice.__main__ import main
 from tarot.slice.run import ClauseReading, Deal, run_slice
@@ -638,3 +639,121 @@ def test_no_payout_is_simulated_when_other_preferred_stock_shares_the_exit(
     assert ("payout" in filing.steps()) == is_simulated
     assert any("other preferred stock" in note for note in reading.notes) != is_simulated
     assert reading.paragraph is not None
+
+
+def delete_the_document(filing):
+    deps = filing.deps
+    return delete_document(Places(deps.store, deps.qdrant, deps.upload_dir, filing.runs), "d")
+
+
+def test_a_document_deleted_during_the_reading_leaves_no_trace(tmp_path, monkeypatch):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing.on_model_call = lambda: delete_the_document(filing)
+
+    with pytest.raises(SystemExit, match="^error: document 'd' was deleted"):
+        cli(filing, monkeypatch)
+
+    assert not filing.runs.exists()
+
+
+def test_a_document_deleted_after_the_first_steps_leaves_no_trace(tmp_path, monkeypatch):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def deleted_meanwhile(text, policy):
+        delete_the_document(filing)
+        return allow_all(text, policy)
+
+    filing.deps.check_policy = deleted_meanwhile
+
+    with pytest.raises(SystemExit, match="^error: document 'd' was deleted"):
+        cli(filing, monkeypatch)
+
+    assert list(filing.runs.iterdir()) == []
+
+
+def test_a_document_whose_deletion_is_not_finished_gets_no_new_trace(tmp_path, monkeypatch):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def down(name):
+        raise ResponseHandlingException(ConnectionError("connection refused"))
+
+    def deleted_while_the_index_is_down(text, policy):
+        with monkeypatch.context() as patch:
+            patch.setattr(filing.deps.qdrant, "collection_exists", down)
+            assert delete_the_document(filing).status == "deletion not finished"
+        assert filing.deps.store.get("d") is not None
+        return allow_all(text, policy)
+
+    filing.deps.check_policy = deleted_while_the_index_is_down
+
+    with pytest.raises(SystemExit, match="^error: document 'd' was deleted"):
+        cli(filing, monkeypatch)
+
+    assert list(filing.runs.iterdir()) == []
+
+
+@pytest.mark.parametrize(("new_text", "is_refused"), [(ONE_X, False), (TWO_X, True)])
+def test_a_document_deleted_and_uploaded_again_during_the_reading(
+    tmp_path, monkeypatch, new_text, is_refused
+):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+
+    def replaced():
+        delete_the_document(filing)
+        path = tmp_path / "d.txt"
+        path.write_text(f"ARTICLE IV\n{new_text}\n")
+        parse_and_store(filing.deps.store, path, "d", DocumentSource.UPLOAD)
+
+    filing.on_model_call = replaced
+
+    if is_refused:
+        with pytest.raises(SystemExit, match="^error: document 'd' was deleted"):
+            cli(filing, monkeypatch)
+        assert not filing.runs.exists()
+    else:
+        cli(filing, monkeypatch)
+        assert filing.steps() == ["extract", "score", "fact_sheet", "compose"]
+
+
+def test_a_filing_is_read_and_traced_as_before(tmp_path, monkeypatch):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    edgar = EdgarMetadata(
+        cik="0001234567",
+        accession_number="0001234567-20-000001",
+        company_name="Acme",
+        form_type="8-K",
+        filing_date="2020-01-01",
+        exhibit="EX-3.1",
+    )
+    filing.deps.store.put(parse_file(tmp_path / "d.txt", "d", DocumentSource.EDGAR, edgar))
+    monkeypatch.setattr(filing.deps.store, "writing", None)
+
+    cli(filing, monkeypatch, *DEAL_ARGS)
+
+    assert filing.steps() == FULL_TRACE
+
+
+@pytest.mark.parametrize("is_damaged", [False, True])
+def test_a_run_id_of_another_document_is_refused(tmp_path, monkeypatch, is_damaged):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    path = tmp_path / "e.txt"
+    path.write_text("ARTICLE IV\n" + ONE_X + "\n")
+    parse_and_store(filing.deps.store, path, "e", DocumentSource.UPLOAD)
+    cli(filing, monkeypatch, "--document-id", "e")
+    trace = filing.runs / "r1/trace.jsonl"
+    if is_damaged:
+        trace.write_bytes(trace.read_bytes().splitlines()[0][:-9])
+    before = trace.read_bytes()
+    filing.on_model_call = lambda: pytest.fail("the model was asked")
+
+    with pytest.raises(SystemExit, match="^error: run 'r1' belongs to another document"):
+        cli(filing, monkeypatch)
+
+    assert trace.read_bytes() == before
+
+
+def test_a_document_can_use_its_own_run_again(tmp_path, monkeypatch):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    cli(filing, monkeypatch, *DEAL_ARGS)
+    cli(filing, monkeypatch, *DEAL_ARGS)
+    assert filing.steps() == FULL_TRACE * 2

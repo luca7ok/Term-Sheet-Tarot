@@ -40,6 +40,8 @@ def _without_control_codes(text: str) -> str:
 def _lines(reading: ClauseReading) -> list[str]:
     clause, sheet = reading.clause, reading.sheet
     series = _without_control_codes(clause.series or "not stated")
+    if source := origin(clause, "series"):
+        series += f" ({source})"
     status = _STATUS_TEXT[reading.status]
     lines = [
         f"Clause: {_without_control_codes(clause.clause_id)} | Series: {series} | Status: {status}"
@@ -53,6 +55,7 @@ def _lines(reading: ClauseReading) -> list[str]:
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")
     if sheet is not None:
         terms = clause.attributes.model_dump(mode="json", exclude_none=True)
+        terms |= {name: "not stated" for name in clause.user_left_out if name != "series"}
         shown = (
             f"{name}={value}" + (f" ({source})" if (source := origin(clause, name)) else "")
             for name, value in terms.items()
@@ -99,6 +102,8 @@ def main(
         readings = run_slice(args.document_id, args.run_id, deps, client or LlmClient(), deal=deal)
     except (LlmError, ValueError) as error:
         raise SystemExit(f"error: {error}") from error
+    except sqlite3.Error as error:
+        raise SystemExit(f"error: database unavailable: {error}") from error
     except ApiException as error:
         raise SystemExit(f"error: search index unavailable: {error}") from error
     print("\n\n".join("\n".join(_lines(r)) for r in readings))

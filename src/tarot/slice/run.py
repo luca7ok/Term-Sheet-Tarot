@@ -15,6 +15,7 @@ from tarot.ingest.second_reader import compare_ocr_numbers, stored_page_reader
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
+from tarot.retention import append_trace
 from tarot.schemas import Span, Status, TarotModel, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause, StatedSeniority
 from tarot.schemas.ocr import OcrReading
@@ -119,6 +120,8 @@ def run_slice(
     parsed = deps.store.get(document_id)
     if parsed is None:
         raise ValueError(f"unknown document_id {document_id!r}: ingest it with this parser first")
+    if traces.belongs_to_another_document(run_id, document_id, runs):
+        raise ValueError(f"run {run_id!r} belongs to another document: use a new run_id")
     text_sha256 = sha256_hex(parsed.text)
     pages = parsed.document.pages
     read_again = (
@@ -163,7 +166,8 @@ def run_slice(
         def record(
             step: str, input: dict[str, Any], output: dict[str, Any], status: Status = Status.ok
         ) -> None:
-            traces.append(
+            append_trace(
+                deps.store,
                 TraceRecord(
                     run_id=run_id,
                     document_id=document_id,

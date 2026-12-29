@@ -159,6 +159,10 @@ def _is_empty(names: tuple[str, ...]) -> bool:
     return not names
 
 
+def _is_not_recorded(names: tuple[str, ...] | None) -> bool:
+    return names is None
+
+
 class ExtractedClause(TarotModel):
     document_id: str = Field(min_length=1)
     clause_id: str = Field(min_length=1)
@@ -172,10 +176,11 @@ class ExtractedClause(TarotModel):
     evidence: dict[str, Evidence] = Field(default_factory=dict)
     conflicts: tuple[AttributeConflict, ...] = ()
     confidence: float | None = Field(default=None, ge=0, le=1, strict=True)
-    to_review: tuple[str, ...] = Field(
-        default=(),
-        exclude_if=_is_empty,
-        description="Attributes in doubt, apart from those listed in conflicts",
+    to_review: tuple[str, ...] | None = Field(
+        default=None,
+        exclude_if=_is_not_recorded,
+        description="Attributes in doubt or still needed, apart from those listed in conflicts. "
+        "Null if an older run did not record them, so any attribute can be in doubt",
     )
     user_supplied: tuple[str, ...] = Field(
         default=(),
@@ -186,6 +191,11 @@ class ExtractedClause(TarotModel):
         default=(),
         exclude_if=_is_empty,
         description="Attributes that the user chose from values in the document",
+    )
+    user_left_out: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_is_empty,
+        description="Attributes that the document does not state, according to the user",
     )
 
     @field_validator("attributes", mode="before")
@@ -211,15 +221,19 @@ class ExtractedClause(TarotModel):
             raise ValueError(f"attributes and evidence disagree on {sorted(stated ^ sourced)}")
         if not set(self.user_confirmed) <= self.evidence.keys():
             raise ValueError("a confirmed attribute keeps its quote")
+        if kept := set(self.user_left_out) & (stated | ({"series"} if self.series else set())):
+            raise ValueError(f"attributes that the user left out have a value: {sorted(kept)}")
         return self
 
     @model_validator(mode="after")
     def _review_names_are_attributes(self) -> Self:
-        unknown = set(self.to_review) - {"series", *ATTRIBUTES[self.clause_type].model_fields}
-        if unknown:
+        known = {"series", *ATTRIBUTES[self.clause_type].model_fields}
+        if unknown := set(self.to_review or ()) - known:
             raise ValueError(f"unknown attributes to review: {sorted(unknown)}")
-        if self.to_review and self.status in (Status.ok, Status.missing_evidence):
-            raise ValueError(f"{self.status} allows no attributes to review")
+        if unknown := set(self.user_left_out) - known:
+            raise ValueError(f"unknown attributes left out: {sorted(unknown)}")
+        if self.to_review and self.status is Status.ok:
+            raise ValueError("ok allows no attributes to review")
         return self
 
     @model_validator(mode="after")
@@ -249,18 +263,21 @@ class ExtractedClause(TarotModel):
 
 
 def attributes_to_review(clause: ExtractedClause) -> set[str]:
-    if clause.status is Status.needs_review and not clause.to_review:
-        return set(ATTRIBUTES[clause.clause_type].model_fields)
-    return set(clause.to_review)
+    conflicting = {conflict.attribute for conflict in clause.conflicts}
+    if (conflicting and clause.to_review is None) or (
+        clause.status is Status.needs_review and not clause.to_review
+    ):
+        return ATTRIBUTES[clause.clause_type].model_fields.keys() - conflicting
+    return set(clause.to_review or ())
 
 
 def held_for_review(clause: ExtractedClause, names: Iterable[str]) -> ExtractedClause:
-    added = set(names) - {conflict.attribute for conflict in clause.conflicts}
-    everything_is_in_doubt = clause.status is Status.needs_review and not clause.to_review
-    if not added or everything_is_in_doubt or clause.status is Status.missing_evidence:
+    in_doubt = attributes_to_review(clause)
+    added = set(names) - in_doubt - {conflict.attribute for conflict in clause.conflicts}
+    if not added or clause.status is Status.missing_evidence:
         return clause
     status = Status.needs_review if clause.status is Status.ok else clause.status
-    to_review = tuple(sorted(added | set(clause.to_review)))
+    to_review = tuple(sorted(added | in_doubt))
     return clause.model_copy(update={"status": status, "to_review": to_review})
 
 

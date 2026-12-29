@@ -1,7 +1,9 @@
 import json
 import logging
 import os
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -16,7 +18,27 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
+from tarot.forecasting.market import (
+    SOURCES,
+    Forecaster,
+    MarketDataError,
+    forecast_market,
+    timestral_forecaster,
+)
 from tarot.ingest.chunk import chunk, qwen_token_counter
+from tarot.ingest.company import (
+    MAX_FILE_BYTES,
+    CompanyDataKind,
+    CompanyDataRejected,
+    MappingRejected,
+    grid_text,
+    parse_company_data,
+    put_company_data,
+    read_grid,
+)
+from tarot.ingest.company import (
+    SUFFIXES as SHEET_SUFFIXES,
+)
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.ocr import OcrReader, read_page
 from tarot.ingest.parse import (
@@ -30,6 +52,24 @@ from tarot.ingest.second_reader import read_page_again, stored_page_reader
 from tarot.llm import LlmClient, LlmError
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
+from tarot.retention import (
+    DOCUMENT_SUFFIXES,
+    QUARANTINE_FOLDER,
+    DeletionRefused,
+    DeletionResult,
+    Places,
+    Upload,
+    UploadDeleted,
+    UploadKind,
+    append_trace,
+    confirm_stored,
+    delete_company_data,
+    delete_document,
+    file_hash,
+    quarantine_stem,
+    record_upload,
+    storing,
+)
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import (
     ChunkingVariant,
@@ -39,11 +79,20 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
+from tarot.schemas.company import KpiSeries
 from tarot.schemas.deal import DealTermName, DealTerms
-from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
+from tarot.schemas.extraction import (
+    ATTRIBUTES,
+    ExtractedClause,
+    StatedSeniority,
+    attributes_to_review,
+    to_gold,
+)
+from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
+from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
-from tarot.slice.confirm import Choice, ChoiceRejected, settle
+from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, extract_deal, supply, typed_value
 from tarot.slice.rules import RuleError, rules_for, score_clause
@@ -51,7 +100,6 @@ from tarot.slice.rules import RuleError, rules_for, score_clause
 log = logging.getLogger(__name__)
 
 _CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
-SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
 _OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
 
 
@@ -68,6 +116,8 @@ class Deps:
     ocr: OcrReader | None = None
     second_ocr: OcrReader | None = None
     llm: LlmClient | None = None
+    load_forecaster: Callable[[], Forecaster] | None = None
+    market_data: Path = SOURCES
 
 
 def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
@@ -78,11 +128,18 @@ def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
             (folder / page.image).write_bytes(parsed.page_images[page.number])
 
 
+def allows_cpu() -> bool:
+    setting = os.environ.get("TAROT_EMBED_ALLOW_CPU", "0")
+    if setting not in ("0", "1"):
+        raise ValueError(f"TAROT_EMBED_ALLOW_CPU must be 0 or 1, not {setting!r}")
+    return setting == "1"
+
+
 def default_deps() -> Deps:
     return Deps(
         Store(Path(os.environ.get("TAROT_DB", "data/tarot.db"))),
         QdrantClient(url=os.environ.get("QDRANT_URL", "http://localhost:6333")),
-        qwen_embedder(),
+        qwen_embedder(allow_cpu=allows_cpu()),
         qwen_token_counter(),
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
@@ -91,6 +148,8 @@ def default_deps() -> Deps:
         read_page,
         read_page_again,
         LlmClient(),
+        cache(timestral_forecaster),
+        Path(os.environ.get("TAROT_MARKET_DATA", SOURCES)),
     )
 
 
@@ -139,6 +198,29 @@ class ScoreResult(_ClauseResult):
 
 class ConfirmResult(ScoreResult):
     clause: ExtractedClause
+    warnings: tuple[str, ...] = Field(
+        default=(), description="Values of this clause that contradict another clause of the run"
+    )
+
+
+class CompanyDataResult(TarotModel):
+    company_id: str
+    kind: CompanyDataKind
+    status: Literal["ok", "rejected", "quarantined"]
+    rows: int = 0
+    too_short_to_forecast: bool | None = Field(
+        default=None, description="Only for a stored KPI sheet: it has under 12 months"
+    )
+    errors: tuple[RowError, ...] = ()
+    suggested_mapping: dict[str, str] = Field(
+        default_factory=dict, description="Column name in the file to template name"
+    )
+
+
+class MarketForecastResult(TarotModel):
+    status: Status
+    reason: str | None = None
+    forecast: QuantileForecast | None = None
 
 
 class DealResult(TarotModel):
@@ -219,9 +301,8 @@ def _extracted_clause(run: _Run, clause_id: str) -> ExtractedClause:
     try:
         return ExtractedClause.model_validate_json(json.dumps(record.output))
     except ValidationError as error:
-        raise ToolError(
-            f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
-        ) from error
+        needed = "valid" if "attributes" in record.output else "a valid liquidation preference"
+        raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not {needed}") from error
 
 
 def _choices(run: _Run, clause_id: str) -> list[Choice]:
@@ -238,10 +319,31 @@ def _choices(run: _Run, clause_id: str) -> list[Choice]:
         raise ToolError(f"the choices for {clause_id!r} in run {run_id!r} are not valid") from error
 
 
+def _comparable_ids(run: _Run, clause_id: str) -> list[str]:
+    records = _newest_extraction(run)
+    clause_type = records[clause_id].output.get("clause_type")
+    return [
+        other
+        for other, record in records.items()
+        if other != clause_id
+        and record.output.get("clause_type") == clause_type
+        and "attributes" in record.output
+    ]
+
+
 def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
     clause = _extracted_clause(run, clause_id)
     choices = _choices(run, clause_id)
-    return settle(clause, choices, run.text) if choices else clause
+    if not choices:
+        return clause
+    others = [_extracted_clause(run, other) for other in _comparable_ids(run, clause_id)]
+    try:
+        return settle(clause, choices, run.text, others)
+    except ChoiceRejected as error:
+        raise ToolError(
+            f"a stored choice for clause {clause_id!r} in run {run.records[0].run_id!r} is no "
+            f"longer valid ({error}): extract the clauses again"
+        ) from error
 
 
 def _score(
@@ -255,9 +357,17 @@ def _score(
         return Status.needs_review, str(error), None
 
 
-def _held_reason(run: _Run, clause_id: str) -> str | None:
-    notes = _newest_extraction(run)[clause_id].input.get("notes")
-    return "; ".join(map(str, notes)) if isinstance(notes, list) and notes else None
+def _held_reason(run: _Run, clause_id: str, clause: ExtractedClause) -> str | None:
+    recorded = _newest_extraction(run)[clause_id].input.get("notes")
+    notes = [str(note) for note in recorded] if isinstance(recorded, list) else []
+    if not (clause.user_supplied or clause.user_confirmed or clause.user_left_out):
+        return "; ".join(notes) or None
+    still_open = attributes_to_review(clause) | {c.attribute for c in clause.conflicts}
+    settled = ATTRIBUTES[clause.clause_type].model_fields.keys() - still_open
+    unsettled_notes = [
+        note for note in notes if settled.isdisjoint(re.findall(r"\w+", note.partition('"')[0]))
+    ]
+    return "; ".join([f"not settled yet: {', '.join(sorted(still_open))}", *unsettled_notes])
 
 
 def _is_preference(record: TraceRecord) -> bool:
@@ -269,11 +379,10 @@ def _is_sole_series(run: _Run) -> bool:
 
 
 def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
-    if _is_preference(record):
+    if "attributes" in record.output:
         return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
     if record.status is not Status.ok:
         return None
-    # shortcut: other clause types are read as ontology types until W2-01 and W2-02 extract them
     try:
         return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
     except ValidationError as error:
@@ -337,6 +446,14 @@ def _number(name: str, text: str) -> Decimal:
         raise ToolError(f"{name}: {text!r} is not a number") from error
 
 
+@contextmanager
+def _refusing_deleted_uploads() -> Iterator[None]:
+    try:
+        yield
+    except UploadDeleted as error:
+        raise ToolError(str(error)) from error
+
+
 def _trace(
     d: Deps,
     step: str,
@@ -349,20 +466,19 @@ def _trace(
     status: Status = Status.ok,
     clause_id: str | None = None,
 ) -> None:
-    traces.append(
-        TraceRecord(
-            run_id=run_id,
-            document_id=document_id,
-            clause_id=clause_id,
-            step=step,
-            status=status,
-            input=arguments,
-            output=result.model_dump(mode="json"),
-            created_at=datetime.now(UTC),
-            text_sha256=text_sha256,
-        ),
-        d.runs,
+    record = TraceRecord(
+        run_id=run_id,
+        document_id=document_id,
+        clause_id=clause_id,
+        step=step,
+        status=status,
+        input=arguments,
+        output=result.model_dump(mode="json"),
+        created_at=datetime.now(UTC),
+        text_sha256=text_sha256,
     )
+    with _refusing_deleted_uploads():
+        append_trace(d.store, record, d.runs)
 
 
 def _trace_clause(
@@ -378,6 +494,60 @@ def _trace_clause(
         text_sha256=run.text_sha256,
         status=result.status,
     )
+
+
+def _uploaded_file(d: Deps, path: str, suffixes: Collection[str], named: str) -> Path:
+    p = Path(path).resolve()
+    # the server must not read arbitrary files on its host, only what was uploaded
+    if not p.is_relative_to(d.upload_dir.resolve()):
+        raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
+    if not p.is_file() or p.suffix.lower() not in suffixes:
+        raise ToolError(f"{path}: not an existing {named} file")
+    for name, reason in (
+        (QUARANTINE_FOLDER, "quarantined"),
+        (PAGE_IMAGE_FOLDER, "in the folder for page images"),
+    ):
+        folder = d.upload_dir / name
+        # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
+        if folder.exists() and any(parent.samefile(folder) for parent in p.parents):
+            raise ToolError(f"{p.name} is {reason} and cannot be ingested")
+    return p
+
+
+def _record_upload(d: Deps, p: Path, kind: UploadKind, owner_id: str) -> Upload:
+    upload = Upload(kind, owner_id, str(p.relative_to(d.upload_dir.resolve())), file_hash(p))
+    try:
+        record_upload(d.store, upload)
+    except DeletionRefused as error:
+        raise ToolError(f"{owner_id!r} cannot be uploaded: {error}") from error
+    return upload
+
+
+def _screen_upload(d: Deps, text: str) -> PolicyResult:
+    try:
+        screened = d.check_policy(text, Policy.prompt_injection)
+    except PolicyServiceError as error:
+        log.error("upload refused: %s", error)
+        raise ToolError(
+            "Policy service unavailable: the upload was refused and nothing was stored"
+        ) from error
+    if screened.flagged:
+        log.warning(
+            "upload flagged: policy=%s score=%s threshold=%s",
+            screened.policy,
+            screened.score,
+            screened.threshold,
+        )
+    return screened
+
+
+def _quarantine(d: Deps, p: Path, upload: Upload, content_hash: str) -> None:
+    with _refusing_deleted_uploads(), storing(d.store, upload, accepted=False):
+        if sha256_hex(p.read_bytes()) != content_hash:
+            raise ToolError(f"{p.name} changed while it was being screened: upload it again")
+        quarantine = d.upload_dir / QUARANTINE_FOLDER
+        quarantine.mkdir(exist_ok=True)
+        p.replace(quarantine / f"{quarantine_stem(upload.owner_id, content_hash)}{p.suffix}")
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
@@ -402,16 +572,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             "document_id": document_id,
             "run_id": run_id,
         }
-        p = Path(path).resolve()
-        # the server must not read arbitrary files on its host, only what was uploaded
-        if not p.is_relative_to(d.upload_dir.resolve()):
-            raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
-        if not p.is_file() or p.suffix.lower() not in SUFFIXES:
-            raise ToolError(f"{path}: not an existing .htm/.html/.txt/.pdf/.docx file")
-        quarantine = d.upload_dir / "quarantine"
-        # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
-        if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
-            raise ToolError(f"{p.name} is quarantined and cannot be ingested")
+        p = _uploaded_file(d, path, DOCUMENT_SUFFIXES, ".htm/.html/.txt/.pdf/.docx")
         document_id = document_id or f"upload-{sha256_hex(p.read_bytes())[:12]}"
         if document_id.lower().startswith("edgar-"):
             raise ToolError(f"{document_id!r} uses the reserved prefix 'edgar-'")
@@ -424,32 +585,18 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
+        upload = _record_upload(d, p, UploadKind.document, document_id)
         try:
             parsed, cached = load_or_parse(
                 d.store, p, document_id, DocumentSource.UPLOAD, ocr=d.ocr
             )
         except DocumentRejected as error:
             raise ToolError(f"{p.name} {error}") from error
-        try:
-            screened = d.check_policy(parsed.text, Policy.prompt_injection)
-        except PolicyServiceError as error:
-            log.error("upload refused: %s", error)
-            raise ToolError(
-                "Policy service unavailable: the upload was refused and nothing was stored"
-            ) from error
+        screened = _screen_upload(d, parsed.text)
         content_hash = parsed.document.content_hash
         already_stored = d.store.has_content(document_id, content_hash)
         if screened.flagged:
-            log.warning(
-                "upload flagged: policy=%s score=%s threshold=%s",
-                screened.policy,
-                screened.score,
-                screened.threshold,
-            )
-            if sha256_hex(p.read_bytes()) != content_hash:
-                raise ToolError(f"{p.name} changed while it was being screened: upload it again")
-            quarantine.mkdir(exist_ok=True)
-            p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
+            _quarantine(d, p, upload, content_hash)
             quarantined = IngestResult(
                 document_id=document_id,
                 chunks=0,
@@ -476,13 +623,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(
                 f"run {run_id!r} read a different text of document {document_id!r}: start a new run"
             )
-        if not cached:
-            _save_page_images(d.upload_dir, parsed)
-            d.store.put(parsed)
+        with _refusing_deleted_uploads(), storing(d.store, upload, accepted=True):
+            if not cached:
+                _save_page_images(d.upload_dir, parsed)
+                d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
             d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
         )
+        with _refusing_deleted_uploads():
+            confirm_stored(Places(d.store, d.qdrant, d.upload_dir, d.runs), upload)
         result = IngestResult(
             document_id=document_id,
             chunks=len(chunks),
@@ -563,7 +713,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = _score(clause, _held_reason(run, clause_id))
+        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
         result = ScoreResult(
             document_id=document_id,
             run_id=run_id,
@@ -590,10 +740,12 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Record the value that the user chose or typed for an attribute in doubt, and score the
         clause again once nothing is in doubt. Send only what the user said, never a guess. A value
         from the document keeps its quote, any other value is marked as supplied by the user. Null
-        means that the document does not state the attribute. The last choice counts."""
+        means that the document does not state the attribute. The last choice counts. Show the user
+        every warning: the choice is used, although another clause says something else."""
         d = deps()
         run = _open_run(d, document_id, run_id)
         extracted = _extracted_clause(run, clause_id)
+        _stored_clause(run, clause_id)
         arguments: dict[str, JsonValue] = {
             "document_id": document_id,
             "run_id": run_id,
@@ -601,14 +753,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             "attribute": attribute,
             "value": [*value] if isinstance(value, list) else value,
         }
+        other_ids = _comparable_ids(run, clause_id)
+        others = [_extracted_clause(run, other) for other in other_ids]
         try:
             choice = _CHOICE.validate_python((attribute, value))
-            clause = settle(extracted, [*_choices(run, clause_id), choice], run.text)
+            clause = settle(extracted, [*_choices(run, clause_id), choice], run.text, others)
         except ValidationError as error:
             raise ToolError(f"{attribute}: the value is not valid") from error
         except ChoiceRejected as error:
             raise ToolError(str(error)) from error
-        status, reason, scored = _score(clause, _held_reason(run, clause_id))
+        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
         result = ConfirmResult(
             document_id=document_id,
             run_id=run_id,
@@ -617,6 +771,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             reason=reason,
             result=scored,
             clause=clause,
+            warnings=contradictions(clause, [_stored_clause(run, other) for other in other_ids]),
         )
         _trace(
             d,
@@ -742,7 +897,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         clause = _stored_clause(run, clause_id)
         status, reason, payout = clause.status, None, None
         if status is not Status.ok:
-            reason = _held_reason(run, clause_id)
+            reason = _held_reason(run, clause_id, clause)
         if status is Status.ok and _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         elif status is Status.ok and (skipped := _fill_from_deal(run, amounts)):
@@ -766,6 +921,128 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         used = {name: str(amount) for name, amount in amounts.items()}
         written = {name: text for name, text in given.items() if text is not None}
         _trace_clause(d, run, "simulate_payout", result, used | written)
+        return result
+
+    @mcp.tool(
+        name="delete_document",
+        annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True),
+    )
+    async def delete_document_tool(
+        document_id: str | None = None, company_id: str | None = None
+    ) -> DeletionResult:
+        """Delete an upload and everything made from it: the file, any quarantined copy, page
+        images, stored text, index entries and run traces. This cannot be undone, so call it only
+        when the user asks for it. With a company_id instead, delete the cap table and KPI sheet of
+        that company. If the status is "deletion not finished", call it again later. If it is
+        "nothing found", nothing was deleted: check the ID with the user."""
+        d = deps()
+        places = Places(d.store, d.qdrant, d.upload_dir, d.runs)
+        try:
+            if document_id and company_id is None:
+                return delete_document(places, document_id)
+            if company_id and document_id is None:
+                return delete_company_data(places, company_id)
+        except DeletionRefused as error:
+            raise ToolError(str(error)) from error
+        raise ToolError("give either a document_id or a company_id")
+
+    @mcp.tool(name="load_company_data")
+    async def load_company_data_tool(
+        path: str,
+        company_id: str,
+        kind: CompanyDataKind,
+        mapping: dict[str, str] | None = None,
+    ) -> CompanyDataResult:
+        """Load an uploaded cap table or monthly KPI sheet (.csv or .xlsx). It is stored exactly as
+        written, replacing the older one of this company, or rejected with every bad row and column.
+        If the column names differ, suggested_mapping proposes template names: ask the user, then
+        send the mapping they confirm. Never change a cell value."""
+        d = deps()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", company_id):
+            raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
+        p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
+        upload = _record_upload(d, p, UploadKind(kind), company_id)
+        with p.open("rb") as file:
+            content = file.read(MAX_FILE_BYTES + 1)
+        try:
+            grid = read_grid(content, p.suffix)
+            screened = _screen_upload(d, grid_text(grid))
+            if screened.flagged:
+                _quarantine(d, p, upload, sha256_hex(content))
+                return CompanyDataResult(company_id=company_id, kind=kind, status="quarantined")
+            data = parse_company_data(grid, kind, company_id, mapping)
+            with _refusing_deleted_uploads(), storing(d.store, upload, accepted=True):
+                put_company_data(d.store, data, file_name=upload.file_name, content=content)
+        except CompanyDataRejected as error:
+            return CompanyDataResult(
+                company_id=company_id,
+                kind=kind,
+                status="rejected",
+                errors=error.errors,
+                suggested_mapping=error.suggested_mapping,
+            )
+        except MappingRejected as error:
+            raise ToolError(str(error)) from error
+        return CompanyDataResult(
+            company_id=company_id,
+            kind=kind,
+            status="ok",
+            rows=len(data.months if isinstance(data, KpiSeries) else data.rows),
+            too_short_to_forecast=(
+                data.too_short_to_forecast if isinstance(data, KpiSeries) else None
+            ),
+        )
+
+    @mcp.tool(name="forecast_market", annotations=ToolAnnotations(read_only_hint=True))
+    async def forecast_market_tool(
+        series_id: str, horizon: int, document_id: str | None = None, run_id: str | None = None
+    ) -> MarketForecastResult:
+        """Forecast a venture-market series, such as down_round_share, for the next quarters: 21
+        quantiles per quarter, beside a seasonal naive baseline. It describes the market, not this
+        company. With the document_id and run_id of an existing run, the call is traced."""
+        d = deps()
+        if (document_id is None) != (run_id is None):
+            raise ToolError("give document_id and run_id together, or neither")
+        run = None
+        if document_id is not None and run_id is not None:
+            run = _open_run(d, document_id, run_id)
+        if d.load_forecaster is None:
+            raise ToolError("no forecasting model is set up")
+        load = d.load_forecaster
+
+        def model(values: Sequence[float], quarters: int) -> list[list[float]]:
+            try:
+                return load()(values, quarters)
+            except (ImportError, OSError, RuntimeError) as error:
+                log.error("market forecast failed: %s", error)
+                raise ToolError("the forecasting model is not available") from error
+
+        try:
+            forecast = forecast_market(series_id, horizon, model, d.market_data)
+        except (FileNotFoundError, MarketDataError, ValueError) as error:
+            raise ToolError(str(error)) from error
+        found = forecast is not None
+        result = MarketForecastResult(
+            status=Status.ok if found else Status.missing_evidence,
+            reason=None if found else f"there is no market series {series_id!r}",
+            forecast=forecast,
+        )
+        if run is not None and document_id is not None and run_id is not None:
+            _trace(
+                d,
+                "forecast_market",
+                {
+                    "series_id": series_id,
+                    "horizon": horizon,
+                    "document_id": document_id,
+                    "run_id": run_id,
+                },
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=run.text_sha256,
+                status=result.status,
+            )
         return result
 
     return mcp

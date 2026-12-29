@@ -23,6 +23,8 @@ KEY_NUMBERS = frozenset(
         "independent_seats",
     }
 )
+VOTES = frozenset({"voting_threshold", "trigger_holders"})
+VOTING_SHARE_RE = re.compile(r"%|\bper\s?cent\b|\d\s*/\s*\d", re.I)
 
 OcrReader = Callable[[bytes], str]
 
@@ -132,6 +134,10 @@ def overlaps(one: Span, other: Span) -> bool:
     return one.start < other.end and other.start < one.end
 
 
+def _states_a_key_number(name: str, quote: str) -> bool:
+    return name in KEY_NUMBERS or (name in VOTES and VOTING_SHARE_RE.search(quote) is not None)
+
+
 def ocr_key_numbers(clause: ExtractedClause, pages: Sequence[Page]) -> tuple[str, ...]:
     scanned = [
         page.span
@@ -142,7 +148,8 @@ def ocr_key_numbers(clause: ExtractedClause, pages: Sequence[Page]) -> tuple[str
         sorted(
             name
             for name, evidence in clause.evidence.items()
-            if name in KEY_NUMBERS and any(overlaps(evidence.span, page) for page in scanned)
+            if _states_a_key_number(name, evidence.quote)
+            and any(overlaps(evidence.span, page) for page in scanned)
         )
     )
 

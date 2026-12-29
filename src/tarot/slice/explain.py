@@ -35,11 +35,16 @@ PLAIN_SERIES = re.compile(
 
 SUPPLIED_BY_YOU = "supplied by you"
 CONFIRMED_BY_YOU = "confirmed by you"
+LEFT_OUT_BY_YOU = "left out by you"
+HAS_A_SERIES_NAME = "The preferred stock has a series name"
+YOU_SAID_NO_CAP = "you said the document states no cap"
 
 
 def origin(clause: ExtractedClause, name: str) -> str | None:
     if name in clause.user_supplied:
         return SUPPLIED_BY_YOU
+    if name in clause.user_left_out:
+        return LEFT_OUT_BY_YOU
     return CONFIRMED_BY_YOU if name in clause.user_confirmed else None
 
 
@@ -87,7 +92,12 @@ def _term_claims(clause: ExtractedClause) -> list[Claim]:
         said = f"{text}, {source}" if source else text
         return Claim(text=f"{said}{more}.", source=AttributeSource(name=name))
 
-    claims = [
+    claims = []
+    if "series" in clause.user_supplied:
+        is_plain = clause.series and PLAIN_SERIES.fullmatch(clause.series)
+        name = f"The series name is {clause.series}" if is_plain else HAS_A_SERIES_NAME
+        claims.append(attribute("series", name))
+    claims += [
         attribute(
             "multiple",
             f"The liquidation preference is {multiple}x the original issue price",
@@ -100,6 +110,8 @@ def _term_claims(clause: ExtractedClause) -> list[Claim]:
     no_cap = ""
     if not terms["participating"]:
         participation = "non-participating"
+    elif "participation_cap_multiple" in clause.user_left_out:
+        participation, no_cap = "participating", f"; {YOU_SAID_NO_CAP}"
     elif cap is None:
         participation, no_cap = "participating", "; no cap on participation was found"
     else:

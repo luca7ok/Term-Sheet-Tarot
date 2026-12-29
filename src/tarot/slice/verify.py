@@ -24,8 +24,11 @@ from tarot.schemas.reading import (
 from tarot.simulation.payout import COMMON
 from tarot.slice.explain import (
     CONFIRMED_BY_YOU,
+    HAS_A_SERIES_NAME,
     PLAIN_SERIES,
     SUPPLIED_BY_YOU,
+    YOU_SAID_NO_CAP,
+    origin,
     render_template,
 )
 
@@ -93,6 +96,11 @@ _FILLER = (
 )
 _FOUND = r"(?:found|stated|specified|identified)"
 _CAP = r"(?:participation\s+)?(?:cap|limit)\b(?!\s+table)"
+_NO_CAP_FOUND = (
+    rf"{_NOT}{_FILLER}(?:state|specify|mention)\s+(?:an?\s+|any\s+)?{_CAP}"
+    rf"|\bno\s+{_CAP}(?:\s+on\s+participation)?(?:\s+(?:is|was))?\s+{_FOUND}"
+    rf"|\b{_CAP}\s+(?:is|was)\s+not\s+{_FOUND}"
+)
 _THE_BENCHMARK = r"\s+(?:the\s+)?(?:benchmark|market|standard)\b"
 
 _Wording = tuple[str, Callable[[Any], bool]]
@@ -115,12 +123,8 @@ _WORDINGS: dict[str, tuple[_Wording, ...]] = {
         ),
     ),
     "participation_cap_multiple": (
-        (
-            rf"{_NOT}{_FILLER}(?:state|specify|mention)\s+(?:an?\s+|any\s+)?{_CAP}"
-            rf"|\bno\s+{_CAP}(?:\s+on\s+participation)?(?:\s+(?:is|was))?\s+{_FOUND}"
-            rf"|\b{_CAP}\s+(?:is|was)\s+not\s+{_FOUND}",
-            lambda value: value is None,
-        ),
+        (rf"\b{YOU_SAID_NO_CAP}\b", lambda value: value is None),
+        (_NO_CAP_FOUND, lambda value: value is None),
         (
             rf"\buncapped\b|\bunlimited\b|{_NOT}{_FILLER}(?:capped\b|{_CAP})",
             lambda value: False,
@@ -335,7 +339,7 @@ def _without_plain_series_name(text: str, sheet: FactSheet) -> str:
 
 
 def _attribute_numbers(sheet: FactSheet, names: Iterable[str]) -> list[Fraction]:
-    values = [getattr(sheet.clause.attributes, name) for name in names]
+    values = [getattr(sheet.clause.attributes, name, None) for name in names]
     return [Fraction(str(value)) for value in values if type(value) is float]
 
 
@@ -362,6 +366,12 @@ _OTHER_OWNER = re.compile(
     r"(?:has|have|gets?|receives?|ranks?|is|are)\b",
     re.IGNORECASE,
 )
+_ORIGIN_SUFFIX = re.compile(
+    rf"(?<!not)(?<!never)(?<!nor)(?<!n't), ({SUPPLIED_BY_YOU}|{CONFIRMED_BY_YOU})(?=[.,;]|$)",
+    re.IGNORECASE,
+)
+_ORIGIN_WORDS = re.compile(r"\b(?:supplied|confirmed)\W+by\W+you", re.IGNORECASE)
+_SAID_NO_CAP = re.compile(rf"(?:^|; ){YOU_SAID_NO_CAP}(?=[.;]|$)", re.IGNORECASE)
 _RULE_ID = re.compile(r"\bLP-\w+", re.IGNORECASE)
 
 
@@ -624,6 +634,11 @@ def _evidence_errors(claim: Claim, sheet: FactSheet, document_text: str) -> Iter
                 _phrases_first_match_wins(wordings, text)
             ):
                 yield f"the claim states nothing that rule {rule_id!r} supports"
+        case AttributeSource(name="series"):
+            series = sheet.clause.series or ""
+            written = series if PLAIN_SERIES.fullmatch(series) else HAS_A_SERIES_NAME
+            if not _mentions(written, _text_without_whole_quotes(claim, sheet)):
+                yield "the claim does not state the series name"
         case AttributeSource(name=name) | BenchmarkSource(key=name):
             if _allowed_numbers(claim, sheet):
                 if not has_number:
@@ -672,19 +687,54 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
             yield f"number {written[:40]!r} has the wrong unit"
 
 
+def _stated_attributes(claim: Claim, sheet: FactSheet) -> set[str]:
+    if isinstance(claim.source, AttributeSource):
+        return {claim.source.name}
+    text = _statement(claim, sheet)
+    roles = {_role(text, number) for number in _numbers(text)}
+    by_number = {
+        name
+        for name in _TERMS
+        if name in roles or (_BARE_RATIO in roles and name in _cited_attributes(claim))
+    }
+    by_wording = {
+        name for name, words in _WORDINGS.items() if any(_phrases_first_match_wins(words, text))
+    }
+    values = sheet.clause.attributes.model_dump(exclude_none=True)
+    return (by_number | by_wording) & values.keys()
+
+
+def _origin_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
+    if not isinstance(claim.source, AttributeSource | RuleSource):
+        return
+    text = _normalize(claim.text)
+    said = {match[1].lower() for match in _ORIGIN_SUFFIX.finditer(text)}
+    names = sorted(_stated_attributes(claim, sheet))
+    origins = {origin(sheet.clause, name) for name in names}
+    subject = f" on {', '.join(map(repr, names))}" if names else ""
+    if other := _ORIGIN_WORDS.search(_ORIGIN_SUFFIX.sub(" ", text)):
+        yield f"the claim may name an origin only as ', {SUPPLIED_BY_YOU}', not as {other[0]!r}"
+    elif wrong := sorted(said - origins):
+        yield f"the claim{subject} wrongly says {wrong[0]!r}"
+    elif len(origins) > 1:
+        yield f"the claim{subject} states values from different origins"
+    else:
+        for words in origins - said - {None}:
+            yield f"the claim{subject} does not say {words!r}"
+    text, no_cap_said = _SAID_NO_CAP.subn(" ", text)
+    left_out = "participation_cap_multiple" in sheet.clause.user_left_out
+    if re.search(r"\byou\s+said\b", text, re.IGNORECASE) or (no_cap_said and not left_out):
+        yield f"the claim wrongly says {YOU_SAID_NO_CAP!r}"
+    elif left_out and re.search(_NO_CAP_FOUND, text, re.IGNORECASE):
+        yield f"the claim does not say {YOU_SAID_NO_CAP!r}"
+
+
 def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
     match claim.source:
         case AttributeSource(name=name):
             clause = sheet.clause
             if name not in clause.evidence and name not in clause.user_supplied:
                 return f"attribute {name!r} is not stated in the document"
-            for words, names in (
-                (SUPPLIED_BY_YOU, clause.user_supplied),
-                (CONFIRMED_BY_YOU, clause.user_confirmed),
-            ):
-                if (name in names) != (words in claim.text):
-                    needed = "does not say" if name in names else "wrongly says"
-                    return f"the claim on {name!r} {needed} {words!r}"
         case RuleSource(rule_id=rule_id):
             if rule_id not in dict(sheet.rule_result.fired):
                 return f"rule {rule_id!r} did not fire"
@@ -743,6 +793,7 @@ def verify_paragraph(
     for claim in overlong:
         fail(Check.evidence, claim, f"the claim is longer than {_MAX_CLAIM_LENGTH} characters")
     for check, errors_of in (
+        (Check.citation, _origin_errors),
         (Check.evidence, partial(_evidence_errors, document_text=document_text)),
         (Check.number, _number_errors),
         (Check.polarity, _polarity_errors),
