@@ -108,6 +108,8 @@ def test_a_quote_that_runs_into_the_next_sentence_needs_review():
 def test_an_exception_that_may_hide_the_rest_of_the_list_needs_review():
     listed = "pay any dividend, other than dividends in Common Stock, incur debt or redeem shares"
     assert veto_status(["dividends"], listed) is Status.needs_review
+    listed = "incur debt, other than for the purchase, lease or redemption of equipment"
+    assert veto_status(["debt_above_threshold", "redemption"], listed) is Status.needs_review
 
 
 NVCA_LIST = (
@@ -166,6 +168,11 @@ def test_a_list_with_a_full_stop_after_each_item_is_read_as_one_list():
     assert veto_status(["amend_charter", "dividends"], listed) is Status.ok
 
 
+def test_an_exception_before_the_list_is_not_a_matter():
+    block = f"Except for a stock dividend, {CONSENT.format(MAJORITY, 'redeem any shares')}"
+    assert veto_status(["redemption"], "", "redeem any shares", block) is Status.ok
+
+
 def test_an_empty_veto_list_needs_a_sentence_without_any_known_matter():
     block = CONSENT.format(MAJORITY, "change its name")
     assert veto_status([], "", "shall not change its name", block) is Status.ok
@@ -209,6 +216,8 @@ def test_a_veto_that_the_preferred_do_not_hold_needs_review(block):
         "without the written consent of the Requisite Holders.",
         "Without the consent of the holders of a majority of the Preferred Stock (voting on an "
         "as-converted to Common Stock basis), the Company shall not pay any dividend.",
+        "Without the consent of the Preferred holders, the Company shall not: (a) pay any "
+        "dividend; or (b) change the budget that has the approval of the Board.",
         "Without the required consent of the Preferred holders, the Company shall not pay any "
         "dividend.",
         "The Company shall not pay any dividend without the consent of the Preferred holders. "
@@ -303,6 +312,10 @@ def test_common_wordings_of_a_threshold_are_accepted(value, quote, block):
         (
             "a majority of the Common Stock",
             "Without the consent of the Preferred holders and the holders of {}, it may not merge.",
+        ),
+        (
+            "the holders",
+            "Without the consent of {} of a majority of the Preferred, it may not merge.",
         ),
         ("a majority of the Board", "Without the consent of {}, no dividend goes to Preferred."),
     ],
@@ -403,6 +416,21 @@ def drag_score(holders, quote, block):
             40,
         ),
         (
+            [PREFERRED],
+            f"{OF_PREFERRED} approve",
+            "If {} a sale of the Company, each holder shall sell its shares. The fees of the "
+            "lawyers are paid by the Company, but only after the invoices are approved by the "
+            "Board.",
+            50,
+        ),
+        (
+            ["board", PREFERRED],
+            f"the Board and {OF_PREFERRED} approve",
+            "If {}, in a written notice that names the buyer, the price, the closing date and the "
+            "other main terms, a sale of the Company, each holder shall sell its shares.",
+            40,
+        ),
+        (
             ["board"],
             "Drag-along is triggered by the Board",
             "{}.",
@@ -474,6 +502,11 @@ def test_the_groups_that_approve_the_sale_are_accepted(holders, quote, block, po
         (
             ["board"],
             "the Board",
+            f"If {{}} and {OF_COMMON} approve the plan in writing, each holder is bound.",
+        ),
+        (
+            ["board"],
+            "the Board",
             "If {} and the Requisite Holders approve a sale, all holders shall sell.",
         ),
         (
@@ -531,6 +564,7 @@ def test_groups_that_may_each_force_a_sale_in_its_own_sentence_need_review():
         (True, "The Founders shall not be exempt from this Section", "{}."),
         (True, "exempt the Founders", "Nothing in this Section shall {}."),
         (True, "Founders are excluded", "None of the {} from this Section."),
+        (True, "holder of Common Stock is exempt from this Section", "No {}."),
         (True, "The Founders do not receive different terms", "{}."),
         (True, "The holders of Common Stock are also bound by this Section", "{}."),
         (

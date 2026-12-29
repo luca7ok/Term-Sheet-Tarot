@@ -129,7 +129,6 @@ _GROUP_CONSENTS = re.compile(
     rf"(?:(?P<preferred>{_PREFERRED})|(?P<other>{_OTHER_CLASS})){_CONSENT_AFTER_GROUP}",
     re.IGNORECASE,
 )
-_UNLESS_THE_BOARD = re.compile(r"\bunless\b[^;]*?\b(?:board|directors)\b[^;,]*", re.IGNORECASE)
 _LIST_START = re.compile(r":\s|\s\((?:i|a|1)\)\s", re.IGNORECASE)
 _HOLDERS = re.compile(r"\b(?:holders?|stockholders?|shareholders?|preferred)\b", re.IGNORECASE)
 
@@ -423,7 +422,6 @@ def _consenting_groups(text: str) -> set[str]:
 
 def _preferred_consent(sentence: str) -> bool:
     text = _LONG_EXCEPTION.sub(" ", _EXCEPTION_IN_BRACKETS.sub(" ", sentence))
-    text = _UNLESS_THE_BOARD.sub(" ", text)
     lead = _LIST_START.split(text)[0]
     for part in (lead, text):
         groups = _consenting_groups(re.sub(r"\([^()]*\)", " ", part))
@@ -440,13 +438,10 @@ def _unsupported_matters(value: Any, quote: str, sentence: str) -> str | None:
     if _NO_CONSENT_NEEDED.search(sentence) or not _preferred_consent(sentence):
         return "the sentence does not give the preferred holders a veto"
     for exception in (_SHORT_EXCEPTION, _LONG_EXCEPTION):
-        named = matters_named(quote, exception)
-        if not set(value) <= named:
+        if not set(value) <= matters_named(quote, exception):
             return "the quote does not name every matter in the value"
-        if named - set(value):
-            return "the quote names a matter that the value leaves out"
         if matters_named(sentence, exception) != set(value):
-            return "the list names a matter that the quote leaves out"
+            return "the list names a matter that the value leaves out"
     return None
 
 
