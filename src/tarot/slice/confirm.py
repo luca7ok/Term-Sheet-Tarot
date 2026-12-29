@@ -1,11 +1,12 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from pydantic import ValidationError
 
 from tarot.schemas.extraction import ATTRIBUTES, Evidence, ExtractedClause, attributes_to_review
-from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeValue, Status
+from tarot.simulation.payout import COMMON
+from tarot.slice.locate import _incompatible, _series_key
 from tarot.slice.rules import REQUIRED
 
 Choice = tuple[str, AttributeValue | None]
@@ -24,6 +25,8 @@ def _checked_value(clause: ExtractedClause, name: str, value: AttributeValue | N
     if name == SERIES:
         if value is not None and not (isinstance(value, str) and value.strip()):
             raise ChoiceRejected("series must be a name")
+        if value is not None and _series_key(value) == COMMON:
+            raise ChoiceRejected("series must name preferred stock, not the common")
         return value
     if name not in model.model_fields:
         raise ChoiceRejected(f"a {clause.clause_type} clause has no such attribute")
@@ -37,23 +40,51 @@ def _checked_value(clause: ExtractedClause, name: str, value: AttributeValue | N
         raise ChoiceRejected(f"{name}: {error.errors()[0]['msg']}") from error
 
 
-def _quoted(clause: ExtractedClause, name: str, value: Any, document_text: str) -> Evidence | None:
-    if name in clause.evidence and getattr(clause.attributes, name) == value:
-        return clause.evidence[name]
-    spans: list[Span] = [
-        span
+def _quoted_values(
+    clause: ExtractedClause, name: str, document_text: str
+) -> Iterator[tuple[Any, Evidence]]:
+    if name in clause.evidence:
+        yield getattr(clause.attributes, name), clause.evidence[name]
+    for conflict in clause.conflicts:
+        if conflict.attribute == name:
+            for value, span in conflict.pairs:
+                yield value, Evidence(quote=document_text[span.start : span.end], span=span)
+
+
+def _stated_values(clause: ExtractedClause, name: str) -> set[Any]:
+    conflicting = {
+        value
         for conflict in clause.conflicts
         if conflict.attribute == name
-        for found, span in conflict.pairs
-        if found == value
-    ]
-    if not spans:
-        return None
-    return Evidence(quote=document_text[spans[0].start : spans[0].end], span=spans[0])
+        for value, _ in conflict.pairs
+    }
+    return (conflicting | {getattr(clause.attributes, name)}) - {None}
+
+
+def _contradicts(one: ExtractedClause, other: ExtractedClause, name: str) -> bool:
+    series = {_series_key(one.series), _series_key(other.series)}
+    if one.clause_type is not other.clause_type or (len(series) == 2 and None not in series):
+        return False
+    ours, theirs = _stated_values(one, name), _stated_values(other, name)
+    return bool(ours and theirs) and _incompatible(ours | theirs)
+
+
+def contradictions(clause: ExtractedClause, others: Iterable[ExtractedClause]) -> tuple[str, ...]:
+    in_doubt = attributes_to_review(clause) | {c.attribute for c in clause.conflicts}
+    names = [name for name in type(clause.attributes).model_fields if name not in in_doubt]
+    return tuple(
+        f"{name} contradicts clause {other.clause_id!r}"
+        for other in others
+        for name in names
+        if _contradicts(clause, other, name)
+    )
 
 
 def settle(
-    original: ExtractedClause, choices: Iterable[Choice], document_text: str
+    original: ExtractedClause,
+    choices: Iterable[Choice],
+    document_text: str,
+    others: Sequence[ExtractedClause] = (),
 ) -> ExtractedClause:
     required = REQUIRED[original.clause_type]
     lacks_a_value = any(getattr(original.attributes, name) is None for name in required)
@@ -86,8 +117,15 @@ def settle(
             supplied.add(name)
             continue
         values[name] = value
-        if quoted := _quoted(original, name, value, document_text):
-            evidence[name] = quoted
+        sources = [original, *(c for c in others if _contradicts(original, c, name))]
+        quotes = [
+            quote
+            for source in sources
+            for found, quote in _quoted_values(source, name, document_text)
+            if found == value
+        ]
+        if quotes:
+            evidence[name] = quotes[0]
             confirmed.add(name)
         else:
             supplied.add(name)

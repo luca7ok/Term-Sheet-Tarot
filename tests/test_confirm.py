@@ -796,3 +796,113 @@ def test_a_series_name_that_the_user_left_out_is_marked_in_the_table(tmp_path):
     filing = filing_with(tmp_path, {"Section 4.1": reply}, ONE)
     _, lines, *_ = reading_of(filing, confirm(filing, "series", None))
     assert "Series: not stated (left out by you)" in lines[0]
+
+
+@pytest.mark.parametrize("name", ["common", " Common ", "Common Stock"])
+def test_the_common_stock_is_not_a_series_name(tmp_path, name):
+    reply = CONFLICT_REPLIES["Section 4.1"] | {"series": "Series Z"}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, ONE)
+    before = trace_bytes(filing)
+    text = refusal(filing.deps, "confirm_value", **HANDLES, attribute="series", value=name)
+    assert "series must name preferred stock, not the common" in text
+    assert trace_bytes(filing) == before
+
+
+UNNAMED = (
+    "Section 4.2 Liquidation Preference. The holders receive 1.5 times the original issue price "
+    "and do not participate."
+)
+UNNAMED_REPLY = {
+    "multiple": quoted(1.5, "1.5 times the original issue price"),
+    "participating": quoted(False, "do not participate"),
+}
+LP2 = "d/liquidation_preference/2"
+
+
+def test_a_value_that_the_contradicting_clause_states_keeps_its_quote(tmp_path):
+    replies = {"Section 4.1": CONFLICT_REPLIES["Section 4.1"], "Section 4.2": UNNAMED_REPLY}
+    filing = filing_with(tmp_path, replies, ONE, UNNAMED)
+
+    result = confirm(filing, "multiple", 1.5)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 35)
+    clause = result["clause"]
+    assert clause["evidence"]["multiple"]["quote"] == "1.5 times the original issue price"
+    assert (clause["user_confirmed"], "user_supplied" in clause) == (["multiple"], False)
+    scored = call(filing.deps, "score_clause", **HANDLES).structured_content
+    assert scored["result"]["score"] == 35
+
+
+def test_a_value_of_a_clause_that_did_not_cause_the_doubt_gives_no_quote(tmp_path):
+    series_b = HALF.replace("Series A", "Series B").replace("4.2", "4.3")
+    doubtful = CONFLICT_REPLIES["Section 4.1"] | {"multiple": quoted(1, "not in the section")}
+    replies = {
+        "Section 4.1": doubtful,
+        "Section 4.3": CONFLICT_REPLIES["Section 4.2"] | {"series": "Series B"},
+    }
+    filing = filing_with(tmp_path, replies, ONE, series_b)
+
+    result = confirm(filing, "multiple", 1.5)
+
+    assert result["clause"]["user_supplied"] == ["multiple"]
+    assert "multiple" not in result["clause"]["evidence"]
+
+
+def test_a_choice_that_contradicts_another_clause_wins_with_a_warning(tmp_path):
+    rejected = UNNAMED_REPLY | {"multiple": quoted(1.5, "not in the section")}
+    replies = {"Section 4.1": CONFLICT_REPLIES["Section 4.1"], "Section 4.2": rejected}
+    filing = filing_with(tmp_path, replies, ONE, UNNAMED)
+    unnamed = HANDLES | {"clause_id": LP2, "attribute": "multiple"}
+
+    def choose(value):
+        return call(filing.deps, "confirm_value", **unnamed, value=value).structured_content
+
+    result = choose(1.5)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 35)
+    assert result["warnings"] == [f"multiple contradicts clause {LP1!r}"]
+    assert traces.read("r1", filing.runs)[-1].output["warnings"] == result["warnings"]
+    named = call(filing.deps, "score_clause", **HANDLES).structured_content
+    assert (named["status"], named["result"]["score"]) == ("ok", 20)
+    assert choose(1)["warnings"] == []
+
+
+def test_the_warning_uses_what_the_user_chose_for_the_other_clause(tmp_path):
+    replies = {"Section 4.1": CONFLICT_REPLIES["Section 4.1"], "Section 4.2": UNNAMED_REPLY}
+    filing = filing_with(tmp_path, replies, ONE, UNNAMED)
+
+    assert confirm(filing, "multiple", 1)["warnings"] == [f"multiple contradicts clause {LP2!r}"]
+    assert confirm(filing, "multiple", 1.5)["warnings"] == []
+    unnamed = HANDLES | {"clause_id": LP2, "attribute": "multiple"}
+    second = call(filing.deps, "confirm_value", **unnamed, value=1.5).structured_content
+    assert (second["status"], second["warnings"]) == ("ok", [])
+
+
+@pytest.mark.parametrize(
+    ("series", "warnings"),
+    [("Series B Preferred Stock", [f"multiple contradicts clause {LP1!r}"]), ("Series C", [])],
+)
+def test_a_typed_series_name_is_compared_with_that_series_only(tmp_path, series, warnings):
+    series_b = CONFLICT_REPLIES["Section 4.1"] | {"series": "Series B"}
+    replies = {
+        "Section 4.1": series_b,
+        "Section 4.2": CONFLICT_REPLIES["Section 4.2"] | {"series": "Series Z"},
+    }
+    filing = filing_with(tmp_path, replies, ONE.replace("Series A", "Series B"), HALF)
+    unnamed = HANDLES | {"clause_id": LP2}
+    call(filing.deps, "confirm_value", **unnamed, attribute="multiple", value=1.5)
+
+    named = call(filing.deps, "confirm_value", **unnamed, attribute="series", value=series)
+
+    assert named.structured_content["status"] == "ok"
+    assert named.structured_content["warnings"] == warnings
+
+
+def test_two_named_series_with_different_terms_give_no_warning(tmp_path):
+    series_b = HALF.replace("Series A", "Series B")
+    replies = {
+        "Section 4.1": CONFLICT_REPLIES["Section 4.1"] | {"multiple": quoted(1, "not there")},
+        "Section 4.2": CONFLICT_REPLIES["Section 4.2"] | {"series": "Series B"},
+    }
+    filing = filing_with(tmp_path, replies, ONE, series_b)
+    assert confirm(filing, "multiple", 1)["warnings"] == []

@@ -71,7 +71,7 @@ from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
-from tarot.slice.confirm import Choice, ChoiceRejected, settle
+from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
@@ -174,6 +174,9 @@ class ScoreResult(_ClauseResult):
 
 class ConfirmResult(ScoreResult):
     clause: ExtractedClause
+    warnings: tuple[str, ...] = Field(
+        default=(), description="Values of this clause that contradict another clause of the run"
+    )
 
 
 class CompanyDataResult(TarotModel):
@@ -287,10 +290,25 @@ def _choices(run: _Run, clause_id: str) -> list[Choice]:
         raise ToolError(f"the choices for {clause_id!r} in run {run_id!r} are not valid") from error
 
 
+def _comparable_ids(run: _Run, clause_id: str) -> list[str]:
+    records = _newest_extraction(run)
+    clause_type = records[clause_id].output.get("clause_type")
+    return [
+        other
+        for other, record in records.items()
+        if other != clause_id
+        and record.output.get("clause_type") == clause_type
+        and "attributes" in record.output
+    ]
+
+
 def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
     clause = _extracted_clause(run, clause_id)
     choices = _choices(run, clause_id)
-    return settle(clause, choices, run.text) if choices else clause
+    if not choices:
+        return clause
+    others = [_extracted_clause(run, other) for other in _comparable_ids(run, clause_id)]
+    return settle(clause, choices, run.text, others)
 
 
 def _score(
@@ -622,7 +640,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Record the value that the user chose or typed for an attribute in doubt, and score the
         clause again once nothing is in doubt. Send only what the user said, never a guess. A value
         from the document keeps its quote, any other value is marked as supplied by the user. Null
-        means that the document does not state the attribute. The last choice counts."""
+        means that the document does not state the attribute. The last choice counts. Show the user
+        every warning: the choice is used, although another clause says something else."""
         d = deps()
         run = _open_run(d, document_id, run_id)
         extracted = _extracted_clause(run, clause_id)
@@ -633,9 +652,11 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             "attribute": attribute,
             "value": [*value] if isinstance(value, list) else value,
         }
+        other_ids = _comparable_ids(run, clause_id)
+        others = [_extracted_clause(run, other) for other in other_ids]
         try:
             choice = _CHOICE.validate_python((attribute, value))
-            clause = settle(extracted, [*_choices(run, clause_id), choice], run.text)
+            clause = settle(extracted, [*_choices(run, clause_id), choice], run.text, others)
         except ValidationError as error:
             raise ToolError(f"{attribute}: the value is not valid") from error
         except ChoiceRejected as error:
@@ -649,6 +670,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             reason=reason,
             result=scored,
             clause=clause,
+            warnings=contradictions(clause, [_stored_clause(run, other) for other in other_ids]),
         )
         _trace(
             d,
