@@ -7,7 +7,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from tarot.ingest.ocr import OcrReader, ocr_key_numbers, overlaps
+from tarot.ingest.ocr import VOTES, VOTING_SHARE_RE, OcrReader, ocr_key_numbers, overlaps
 from tarot.schemas import Page, Span, Status
 from tarot.schemas.extraction import Evidence, ExtractedClause
 from tarot.schemas.ocr import Comparison, OcrReading
@@ -207,9 +207,10 @@ def _compare(
         )
     if match is None:
         return not_compared("the second reading has no number between the same words")
-    if number.value is None:
+    same_text = name in VOTES and match.written == number.written
+    if number.value is None and not same_text:
         return not_compared("the first reading is unclear", match.written)
-    if match.value is None:
+    if match.value is None and not same_text:
         return not_compared(f'the second reading is unclear: "{match.written}"', match.written)
     return OcrReading(
         attribute=name,
@@ -228,17 +229,21 @@ def _can_state(name: str, number: _PageNumber) -> bool:
     return number.is_money or name != "original_issue_price"
 
 
+def _is_quoted_value(name: str, number: _PageNumber, value: Fraction | None) -> bool:
+    if value is None:
+        return VOTING_SHARE_RE.search(number.written) is not None
+    return value in number.values and _can_state(name, number)
+
+
 def _quoted_numbers(
-    name: str, page_text: str, page: Span, evidence: Evidence, value: Fraction
+    name: str, page_text: str, page: Span, evidence: Evidence, value: Fraction | None
 ) -> tuple[list[_PageNumber], list[_PageNumber]]:
     start = max(evidence.span.start, page.start) - page.start
     stop = min(evidence.span.end, page.end) - page.start
     first, last = len(_normalize(page_text[:start])), len(_normalize(page_text[:stop]))
     numbers = _page_numbers(_normalize(page_text))
     quoted = [
-        n
-        for n in numbers
-        if n.start < last and n.stop > first and value in n.values and _can_state(name, n)
+        n for n in numbers if n.start < last and n.stop > first and _is_quoted_value(name, n, value)
     ]
     return quoted, numbers
 
@@ -251,7 +256,7 @@ def _readings(
     read_again: Callable[[str], PageReading],
 ) -> list[OcrReading]:
     evidence = clause.evidence[name]
-    value = Fraction(str(getattr(clause.attributes, name)))
+    value = None if name in VOTES else Fraction(str(getattr(clause.attributes, name)))
     readings: list[OcrReading] = []
     ocr_pages = []
     found_on_digital_page = False
