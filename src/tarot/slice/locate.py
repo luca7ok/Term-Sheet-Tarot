@@ -20,6 +20,7 @@ from tarot.schemas.extraction import (
 )
 from tarot.schemas.status import AttributeConflict, Status
 from tarot.slice.extract import extract_span
+from tarot.slice.verify import _SERIES, _normalize
 
 _FALLBACK_QUERIES: dict[ClauseType, str] = {
     ClauseType.liquidation_preference: (
@@ -35,9 +36,11 @@ _FALLBACK_QUERIES: dict[ClauseType, str] = {
     ),
 }
 _FALLBACK_HITS = 5
+_INVESTOR_SEATS = "investor_seats"
 _SECTION_NUMBER = re.compile(r"(?:section )?(\d+(?:\.\d+)*)", re.IGNORECASE)
 _STOCK_SUFFIX = re.compile(r"( (preferred|stock|shares))+$")
 _MOST_SPECIFIC_SENIORITY = StatedSeniority.pari_passu_with_preferred
+_NAMED_SERIES = re.compile(rf"{_SERIES.pattern}(?:(?:,|,? (?:and|or)) [A-Z]{{1,2}}\d*\b(?:-\w+)*)*")
 _COMPATIBLE_SENIORITY = {StatedSeniority.senior_to_common, _MOST_SPECIFIC_SENIORITY}
 
 
@@ -136,6 +139,36 @@ def _series_contradicting_unnamed(
     }
 
 
+def _series_that_elect(clause: ExtractedClause) -> frozenset[str]:
+    quote = _normalize(clause.evidence[_INVESTOR_SEATS].quote)
+    if re.search(r"\bother\b", quote, re.IGNORECASE):
+        return frozenset()
+    return frozenset(name.casefold() for name in _NAMED_SERIES.findall(quote))
+
+
+def _hold_seats_that_may_add_up(
+    merged: tuple[ExtractedClause, ...], stated: list[ExtractedClause]
+) -> tuple[ExtractedClause, ...]:
+    electors = {_series_that_elect(c) for c in stated if _INVESTOR_SEATS in c.evidence}
+    counted = sum(_INVESTOR_SEATS in clause.evidence for clause in stated)
+    unclear = any(clause.status is Status.needs_review for clause in stated)
+    same_series = len(electors) == 1 and frozenset() not in electors
+    if len(stated) == 1 or not (unclear or (counted > 1 and not same_series)):
+        return merged
+    different_series = len(electors) > 1 and frozenset() not in electors
+
+    def held(clause: ExtractedClause) -> ExtractedClause:
+        conflicts = tuple(
+            conflict
+            for conflict in clause.conflicts
+            if not (different_series and conflict.attribute == _INVESTOR_SEATS)
+        )
+        status = Status.conflict_detected if conflicts else Status.needs_review
+        return clause.model_copy(update={"status": status, "conflicts": conflicts})
+
+    return tuple(held(clause) for clause in merged)
+
+
 def _merge_and_flag_contradictions(
     groups: dict[str | None, list[ExtractedClause]], base_id: str, clause_type: ClauseType
 ) -> tuple[ExtractedClause, ...]:
@@ -215,4 +248,7 @@ def extract_document(
     groups: dict[str | None, list[ExtractedClause]] = {}
     for clause in stated:
         groups.setdefault(_series_key(clause.series), []).append(clause)
-    return _merge_and_flag_contradictions(groups, base_id, clause_type)
+    merged = _merge_and_flag_contradictions(groups, base_id, clause_type)
+    if clause_type is ClauseType.board_composition:
+        return _hold_seats_that_may_add_up(merged, stated)
+    return merged
