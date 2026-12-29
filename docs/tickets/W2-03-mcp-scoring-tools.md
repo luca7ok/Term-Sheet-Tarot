@@ -1,6 +1,6 @@
 # W2-03: Expose `score_clause` and `simulate_payout` with run traces
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** An MCP client can score a clause and simulate its payout using only `document_id`, `run_id` and `clause_id`. Every call is replayable from its trace.
 

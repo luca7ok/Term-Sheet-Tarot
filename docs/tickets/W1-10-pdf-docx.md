@@ -1,6 +1,6 @@
 # W1-10: Ingest digital PDF and DOCX files
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A user can upload a term sheet as a PDF or DOCX and search it like an HTML filing.
 
