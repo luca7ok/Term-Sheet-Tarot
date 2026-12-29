@@ -478,6 +478,11 @@ def test_the_groups_that_approve_the_sale_are_accepted(holders, quote, block, po
             f"may be amended from time to time, and {OF_COMMON} approve a sale, each holder shall "
             "sell its shares.",
         ),
+        (
+            ["board"],
+            "the Board",
+            f"If {{}} (provided that {OF_COMMON} also approve) approves a sale, all shall sell.",
+        ),
         (["board"], "the Board", "If {} does not approve a sale of the Company, no one may sell."),
     ],
 )

@@ -187,7 +187,8 @@ _NOT_COUNTED = re.compile(
     r"\((?:(?:the|each|collectively|together),?\s+)*\"[^()]*\)"
     r"|\b(?:whether or not|with or without|(?:regardless|irrespective) of whether|even if)\b"
     r"[^.,;)]*"
-    r"|\bbut not\b[^.,;)]*",
+    r"|\bbut not\b[^.,;)]*"
+    r"|\((?:other than|except|excluding)\b(?:[^()]|\([^()]*\))*\)",
     re.IGNORECASE,
 )
 _VOTING_SHARE = (
@@ -475,9 +476,8 @@ def _unsupported_threshold(
 
 
 def _unsupported_holders(value: Any, quote: str, before: str, after: str) -> str | None:
-    block, start, stop = before + quote + after, len(before), len(before + quote)
-    for pattern in (_EXCEPTION_IN_BRACKETS, _NOT_COUNTED):
-        block = pattern.sub(lambda match: " " * len(match[0]), block)
+    start, stop = len(before), len(before + quote)
+    block = _NOT_COUNTED.sub(lambda match: " " * len(match[0]), before + quote + after)
     mentions = _trigger_mentions(block)
     quoted = [m for m in mentions if m.start < stop and m.stop > start]
     if not quoted:
