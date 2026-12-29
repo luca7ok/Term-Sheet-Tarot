@@ -1,5 +1,7 @@
 # Term Sheet Tarot — Project Instructions
 
+@AGENTS.md
+
 ## Commands
 - Test: `pytest` (single file: `pytest tests/test_<name>.py`)
 - Lint & format: `ruff check .` / `ruff format --check .`
@@ -33,5 +35,5 @@
 
 ## Protected Paths (Ask Before Editing)
 - `data/golden/**`
-- `pyproject.toml` (a ticket that names a dependency may add it), `ruff.toml`, `.claude/hooks/**`
+- `pyproject.toml` (a ticket that names a dependency may add it), `ruff.toml`, `.claude/settings.json`
 - Existing test assertions (unless fixing a verified bug in the test itself)
