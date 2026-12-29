@@ -397,6 +397,18 @@ def drag_score(holders, quote, block):
             40,
         ),
         (
+            ["board", PREFERRED],
+            f"may be forced by the Board and {OF_PREFERRED}",
+            "A sale of the company {}.",
+            40,
+        ),
+        (
+            ["board"],
+            "Drag-along is triggered by the Board",
+            "{}.",
+            40,
+        ),
+        (
             [PREFERRED],
             "the holders of at least 60% of the Common Stock issued or issuable upon conversion of "
             "the Preferred Stock",

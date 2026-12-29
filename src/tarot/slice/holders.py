@@ -245,7 +245,8 @@ _APPROVES = re.compile(
 )
 _APPROVED_BY = re.compile(
     r"\b(?:approv(?:al|ed)|consent(?:ed\s+to)?|request(?:ed)?|elect(?:ion|ed)|votes?|required"
-    r"|propos(?:al|ed)|direct(?:ion|ed)|authori[sz](?:ation|ed)|accepted|demand|instruct(?:ions?|ed))"
+    r"|propos(?:al|ed)|direct(?:ion|ed)|authori[sz](?:ation|ed)|accepted|demand|instruct(?:ions?|ed)"
+    r"|forced|triggered|caused|initiated|compelled)"
     r"(?:\s+in\s+writing)?\s+(?:of|by|from)\b",
     re.IGNORECASE,
 )
