@@ -329,6 +329,7 @@ def test_the_command_reports_counts_and_fails_when_something_is_open(
     deps, tmp_path, monkeypatch, capsys
 ):
     ingest(deps, "walrus-deal")
+    deps.runs.mkdir()
     monkeypatch.setenv("TAROT_DB", str(tmp_path / "t.db"))
     monkeypatch.setenv("TAROT_UPLOAD_DIR", str(deps.upload_dir))
     monkeypatch.setattr(retention, "QdrantClient", lambda url: deps.qdrant)
@@ -465,12 +466,41 @@ def test_the_command_fails_when_a_place_does_not_exist(deps, tmp_path, missing, 
         del settings[missing]
     with empty_index() as url:
         run = daily_command(home, **settings, QDRANT_URL=url)
-    assert run.returncode != 0
+    assert (run.returncode, run.stdout) == (1, "")
     assert f"error: {message}: set {missing}" in run.stderr
     assert "Traceback" not in run.stderr
     assert list(home.iterdir()) == []
     assert not (tmp_path / "nowhere").exists()
     assert (deps.runs / "r1/trace.jsonl").exists()
+
+
+@pytest.mark.parametrize("is_due", [True, False])
+@pytest.mark.parametrize("is_set", [True, False])
+def test_a_missing_runs_folder_stops_the_command_before_it_changes_anything(
+    deps, tmp_path, is_set, is_due
+):
+    ingest(deps, "walrus-deal")
+    if is_due:
+        set_upload_time(deps, datetime(2020, 1, 1, tzinfo=UTC))
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = {"TAROT_DB": tmp_path / "t.db", "TAROT_UPLOAD_DIR": deps.upload_dir}
+    if is_set:
+        settings["TAROT_RUNS_DIR"] = deps.runs
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with empty_index() as url:
+        stopped = daily_command(home, **settings, QDRANT_URL=url)
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+        assert list(home.iterdir()) == []
+        assert not deps.runs.exists()
+        (deps.runs if is_set else home / "runs").mkdir()
+        after = daily_command(home, **settings, QDRANT_URL=url)
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert stopped.stderr == (
+        "error: the runs folder does not exist: set TAROT_RUNS_DIR to its absolute path,"
+        " or create the folder if this is a new installation\n"
+    )
+    assert (after.returncode, json.loads(after.stdout)["deleted"]) == (0, int(is_due))
 
 
 @pytest.mark.parametrize("tool", ["ingest_document", "load_company_data"])

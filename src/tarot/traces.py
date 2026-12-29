@@ -8,8 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from tarot.schemas import RunId, TraceRecord
 
-RUNS_SETTING = "TAROT_RUNS_DIR"
-RUNS = Path(os.environ.get(RUNS_SETTING, "runs"))
+RUNS = Path(os.environ.get("TAROT_RUNS_DIR", "runs"))
 _DOCUMENT_ID = re.compile(rb'"document_id":("(?:[^"\\]|\\.)*")')
 _RUN_ID: TypeAdapter[str] = TypeAdapter(RunId)
 

@@ -689,13 +689,13 @@ def main() -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     database = Path(os.environ.get("TAROT_DB", "data/tarot.db"))
     upload_dir = Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads"))
-    no_runs = None if traces.RUNS.is_dir() else _missing("the runs folder", traces.RUNS_SETTING)
     if not database.is_file():
         raise SystemExit(_missing("the database", "TAROT_DB"))
     if not upload_dir.is_dir():
         raise SystemExit(_missing("the upload folder", "TAROT_UPLOAD_DIR"))
-    if no_runs and traces.RUNS_SETTING in os.environ:
-        raise SystemExit(no_runs)
+    if not traces.RUNS.is_dir():
+        missing = _missing("the runs folder", "TAROT_RUNS_DIR")
+        raise SystemExit(f"{missing}, or create the folder if this is a new installation")
     try:
         store = Store(database)
     except sqlite3.Error as error:
@@ -708,8 +708,6 @@ def main() -> int:
     )
     result = expire_uploads(places, datetime.now(UTC))
     print(result.model_dump_json())
-    if no_runs and result.deleted:
-        raise SystemExit(f"{no_runs}, then run this again to delete the run traces")
     return 1 if result.not_finished else 0
 
 
