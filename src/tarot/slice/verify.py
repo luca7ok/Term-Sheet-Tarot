@@ -27,6 +27,7 @@ from tarot.slice.explain import (
     PLAIN_SERIES,
     SUPPLIED_BY_YOU,
     YOU_SAID_NO_CAP,
+    origin,
     render_template,
 )
 
@@ -364,6 +365,11 @@ _OTHER_OWNER = re.compile(
     r"(?:has|have|gets?|receives?|ranks?|is|are)\b",
     re.IGNORECASE,
 )
+_ORIGIN_SUFFIX = re.compile(
+    rf"(?<!not)(?<!never)(?<!nor)(?<!n't), ({SUPPLIED_BY_YOU}|{CONFIRMED_BY_YOU})(?=[.,;]|$)",
+    re.IGNORECASE,
+)
+_ORIGIN_WORDS = re.compile(r"\b(?:supplied|confirmed)\W+by\W+you", re.IGNORECASE)
 _SAID_NO_CAP = re.compile(rf"(?:^|; ){YOU_SAID_NO_CAP}(?=[.;]|$)", re.IGNORECASE)
 _RULE_ID = re.compile(r"\bLP-\w+", re.IGNORECASE)
 
@@ -675,14 +681,46 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
             yield f"number {written[:40]!r} has the wrong unit"
 
 
-def _no_cap_error(claim: Claim, sheet: FactSheet) -> str | None:
-    text, said = _SAID_NO_CAP.subn(" ", _normalize(claim.text))
+def _stated_attributes(claim: Claim, sheet: FactSheet) -> set[str]:
+    if isinstance(claim.source, AttributeSource):
+        return {claim.source.name}
+    text = _statement(claim, sheet)
+    roles = {_role(text, number) for number in _numbers(text)}
+    by_number = {
+        name
+        for name in _TERMS
+        if name in roles or (_BARE_RATIO in roles and name in _cited_attributes(claim))
+    }
+    by_wording = {
+        name for name, words in _WORDINGS.items() if any(_phrases_first_match_wins(words, text))
+    }
+    values = sheet.clause.attributes.model_dump(exclude_none=True)
+    return (by_number | by_wording) & values.keys()
+
+
+def _origin_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
+    if not isinstance(claim.source, AttributeSource | RuleSource):
+        return
+    text = _normalize(claim.text)
+    said = {match[1].lower() for match in _ORIGIN_SUFFIX.finditer(text)}
+    names = sorted(_stated_attributes(claim, sheet))
+    origins = {origin(sheet.clause, name) for name in names}
+    subject = f" on {', '.join(map(repr, names))}" if names else ""
+    if other := _ORIGIN_WORDS.search(_ORIGIN_SUFFIX.sub(" ", text)):
+        yield f"the claim may name an origin only as ', {SUPPLIED_BY_YOU}', not as {other[0]!r}"
+    elif wrong := sorted(said - origins):
+        yield f"the claim{subject} wrongly says {wrong[0]!r}"
+    elif len(origins) > 1:
+        yield f"the claim{subject} states values from different origins"
+    else:
+        for words in origins - said - {None}:
+            yield f"the claim{subject} does not say {words!r}"
+    text, no_cap_said = _SAID_NO_CAP.subn(" ", text)
     left_out = "participation_cap_multiple" in sheet.clause.user_left_out
-    if re.search(r"\byou\s+said\b", text, re.IGNORECASE) or (said and not left_out):
-        return f"the claim wrongly says {YOU_SAID_NO_CAP!r}"
-    if left_out and re.search(_NO_CAP_FOUND, text, re.IGNORECASE):
-        return f"the claim does not say {YOU_SAID_NO_CAP!r}"
-    return None
+    if re.search(r"\byou\s+said\b", text, re.IGNORECASE) or (no_cap_said and not left_out):
+        yield f"the claim wrongly says {YOU_SAID_NO_CAP!r}"
+    elif left_out and re.search(_NO_CAP_FOUND, text, re.IGNORECASE):
+        yield f"the claim does not say {YOU_SAID_NO_CAP!r}"
 
 
 def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
@@ -691,18 +729,9 @@ def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
             clause = sheet.clause
             if name not in clause.evidence and name not in clause.user_supplied:
                 return f"attribute {name!r} is not stated in the document"
-            for words, names in (
-                (SUPPLIED_BY_YOU, clause.user_supplied),
-                (CONFIRMED_BY_YOU, clause.user_confirmed),
-            ):
-                if (name in names) != (words in claim.text):
-                    needed = "does not say" if name in names else "wrongly says"
-                    return f"the claim on {name!r} {needed} {words!r}"
-            return _no_cap_error(claim, sheet)
         case RuleSource(rule_id=rule_id):
             if rule_id not in dict(sheet.rule_result.fired):
                 return f"rule {rule_id!r} did not fire"
-            return _no_cap_error(claim, sheet)
         case BenchmarkSource(key=key):
             if key not in BENCHMARK[sheet.clause.clause_type].model_fields_set:
                 return f"benchmark {key!r} does not exist"
@@ -758,6 +787,7 @@ def verify_paragraph(
     for claim in overlong:
         fail(Check.evidence, claim, f"the claim is longer than {_MAX_CLAIM_LENGTH} characters")
     for check, errors_of in (
+        (Check.citation, _origin_errors),
         (Check.evidence, partial(_evidence_errors, document_text=document_text)),
         (Check.number, _number_errors),
         (Check.polarity, _polarity_errors),

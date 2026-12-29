@@ -12,7 +12,7 @@ from tarot.ingest.chunk import chunk
 from tarot.ontology.clauses import ClauseType
 from tarot.schemas import Span, Status, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause, held_for_review
-from tarot.schemas.reading import AttributeSource, Claim, Paragraph
+from tarot.schemas.reading import AttributeSource, Claim, Paragraph, RuleSource
 from tarot.schemas.status import AttributeConflict
 from tarot.slice.__main__ import _lines
 from tarot.slice.confirm import ChoiceRejected, settle
@@ -672,3 +672,85 @@ def test_the_critic_checks_who_said_that_there_is_no_cap(tmp_path, leave_out):
     assert (passes(found), passes(said)) == (not leave_out, leave_out)
     assert not passes(denied)
     assert passes("The preferred stock is participating.")
+
+
+ABOUT_MULTIPLE = AttributeSource(name="multiple")
+MULT, PART, CAP_RULE, BASE = (
+    RuleSource(rule_id=f"LP-{n}") for n in ("MULT", "PART", "CAP", "BASE")
+)
+
+
+@pytest.fixture(scope="module")
+def typed_and_quoted(tmp_path_factory):
+    typed = filing_with(tmp_path_factory.mktemp("typed"), {}, CAPPED)
+    confirm(typed, "multiple", 2)
+    confirm(typed, CAP, 3)
+    typed_result = confirm(typed, "participating", True)
+    reply = CAPPED_REPLY | {"multiple": quoted(2, "2x the original issue price")}
+    text = CAPPED.replace("one times", "2x")
+    quoted_filing = filing_with(tmp_path_factory.mktemp("quoted"), {"Section 4.1": reply}, text)
+    clause = traces.read("r1", quoted_filing.runs)[0].output
+    return reading_of(typed, typed_result)[2:], reading_of(quoted_filing, {"clause": clause})[2:]
+
+
+def failures_of(sheet_and_text, wording, source):
+    paragraph = Paragraph(claims=(Claim(text=wording, source=source),), is_fallback=False)
+    report = verify_paragraph(paragraph, *sheet_and_text, lambda _: None)
+    return [failure.message for failure in report.failures]
+
+
+@pytest.mark.parametrize(
+    ("wording", "source"),
+    [
+        ("The document states a 2x liquidation preference, which adds 30 points.", MULT),
+        ("The term sheet says the preferred stock is participating, which adds 20 points.", PART),
+        ("The preferred stock is participating, so the risk score is 65.", BASE),
+        ("The 3x cap lowers the score by 5 points.", CAP_RULE),
+    ],
+)
+def test_a_rule_claim_must_say_that_a_value_was_typed(typed_and_quoted, wording, source):
+    typed, quoted_in_the_document = typed_and_quoted
+    assert "does not say 'supplied by you'" in failures_of(typed, wording, source)[0]
+    assert failures_of(quoted_in_the_document, wording, source) == []
+
+
+@pytest.mark.parametrize(
+    ("wording", "source"),
+    [
+        ("The liquidation preference is 2x, supplied by you, which adds 30 points.", MULT),
+        ("The participating preferred stock adds 20 points, supplied by you.", PART),
+        ("The preference, supplied by you, is 2x.", ABOUT_MULTIPLE),
+        ("This rule adds 30 points.", MULT),
+        ("The risk score is 65.", BASE),
+    ],
+)
+def test_a_claim_with_the_exact_suffix_or_without_a_typed_value_passes(
+    typed_and_quoted, wording, source
+):
+    assert failures_of(typed_and_quoted[0], wording, source) == []
+
+
+@pytest.mark.parametrize(
+    ("wording", "source"),
+    [
+        ("The term sheet states a 2x liquidation preference, not supplied by you.", ABOUT_MULTIPLE),
+        ("The preference is 2x, supplied by you, but never supplied by you.", ABOUT_MULTIPLE),
+        ("The preference is 2x, and not, supplied by you.", ABOUT_MULTIPLE),
+        ("The preference is 2x, supplied by your lawyer.", ABOUT_MULTIPLE),
+        ("A 2x preference, which was not supplied by you, adds 30 points.", MULT),
+        ("This rule adds 30 points, supplied by you.", MULT),
+    ],
+)
+def test_the_origin_must_be_the_exact_suffix(typed_and_quoted, wording, source):
+    assert "supplied by you" in failures_of(typed_and_quoted[0], wording, source)[0]
+
+
+def test_a_rule_claim_may_not_mix_a_typed_value_with_a_quoted_one(tmp_path):
+    reply = CAPPED_REPLY | {CAP: quoted(9, "up to three times the original issue price")}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, CAPPED)
+    read = reading_of(filing, confirm(filing, CAP, 2.5))[2:]
+
+    mixed = "The preferred stock is participating with a 2.5x cap, supplied by you, for -5 points."
+    assert "values from different origins" in failures_of(read, mixed, CAP_RULE)[0]
+    alone = "The 2.5x cap, supplied by you, lowers the score by 5 points."
+    assert failures_of(read, alone, CAP_RULE) == []
