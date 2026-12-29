@@ -179,6 +179,9 @@ def seasonal_naive(values: Sequence[float], horizon: int) -> list[float]:
 
 
 def timestral_forecaster() -> Forecaster:
+    local = Path(MODEL).absolute()
+    if local.exists():
+        raise RuntimeError(f"{local} would replace the pinned model: move or rename it")
     forecaster = importlib.import_module("timestral").TimestralForecaster
     numpy = importlib.import_module("numpy")
     model = forecaster.from_pretrained(MODEL, device="cpu", revision=MODEL_REVISION)

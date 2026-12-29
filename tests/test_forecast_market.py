@@ -302,6 +302,28 @@ def test_the_model_is_pinned_and_stays_on_the_cpu(monkeypatch):
         timestral_forecaster()
 
 
+@pytest.mark.parametrize("kind", ["folder", "file"])
+def test_a_local_copy_never_replaces_the_pinned_model(tmp_path, monkeypatch, kind):
+    monkeypatch.setitem(
+        sys.modules, "timestral", SimpleNamespace(TimestralForecaster=FakeTimestral)
+    )
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace())
+    monkeypatch.setattr(FakeTimestral, "loaded", None)
+    monkeypatch.chdir(tmp_path)
+    local = tmp_path / "mistralai/Timestral-209M"
+    if kind == "folder":
+        local.mkdir(parents=True)
+    else:
+        local.parent.mkdir()
+        local.write_text("")
+    with pytest.raises(RuntimeError, match="move or rename"):
+        timestral_forecaster()
+    assert FakeTimestral.loaded is None
+    local.rename(tmp_path / "elsewhere")
+    timestral_forecaster()
+    assert FakeTimestral.loaded is not None
+
+
 def forecasting_deps(tmp_path):
     deps = make_deps(tmp_path)
     deps.load_forecaster = lambda: fake_model
