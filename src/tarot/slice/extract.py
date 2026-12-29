@@ -412,8 +412,8 @@ _DILUTIVE_ISSUE = (
     r"(?:[\s,]+(?:and|or|if|when|whenever|while|that|there|of|an?|any|all|the|this|its|such|each"
     r"|is|are|be|has|have|been|corporation|company|issuer|subsidiar(?:y|ies)|shall|should|will"
     r"|may|does|deemed|effects?|makes?|to|at|in|time|times|from|on|after|before|prior|following"
-    r"|date|closing|effective|filing|first|initial|original|issue|series [\w-]+|preferred|common"
-    r"|stock|new|future|subsequent|later|further|other|additional|hereafter|subsequently|equity"
+    r"|date|closing|effective|filing|first|initial|original|issu(?:e|ance)|series [\w-]+|preferred"
+    r"|common|stock|new|future|subsequent|later|further|other|additional|hereafter|subsequently|equity"
     r"|convertible|shares?|securities|options|outstanding|remains?|price|per|round|financing"
     r"|offering)\b)*?"
     r"[\s,]+(?:issu(?:e[sd]?|ing|ances?)\b(?!\s+(?:date|price)\b)|s(?:ells?|old)\b|grants?\b"
@@ -423,10 +423,13 @@ _DILUTIVE_ISSUE = (
 _DENIED = re.compile(rf"{_NOT}\b", re.IGNORECASE)
 _CONDITION = re.compile(
     r"(?<!\bas )\b(?:if|when|whenever|in the event|in (?:the )?case)\b"
-    rf"(?!{_DILUTIVE_ISSUE}| any[,)])"
+    r"(?! of (?:[\w-]+,? ){0,4}?(?:rights|options|warrants|securities)\b)"
+    rf"(?!{_DILUTIVE_ISSUE}| any(?:[,)]| (?:received|paid|payable)\b))"
     rf"|(?:^|[,;])\s*should\b(?!{_DILUTIVE_ISSUE})"
-    rf"|\bupon\b(?!{_DILUTIVE_ISSUE}|(?: \w+)? (?:conversion|exercise|exchange)\b)"
-    r"|\b(?:unless|until|during|provided,? (?:however,? )?that|provided,? however)\b"
+    rf"|\bupon\b(?!{_DILUTIVE_ISSUE}| which\b"
+    r"|(?: [\w-]+){0,2}? (?:conversion|exercise|exchange|split|dividend|combination)\b)"
+    r"|\b(?:unless|until|during|provided,? (?:however,? )?that(?! for (?:the )?purposes?)"
+    r"|provided,? however(?!,? that))\b"
     r"|\b(?:so|as) long as\b(?![^.;,]*\boutstanding\b)"
     r"|\bexcept\b(?! as (?:otherwise )?(?:provided|set forth|described)\b"
     r"|[^.;,]{0,60}\b(?:issu\w+|shares|stock|securities|options|exclu\w+|excepti\w+|carve))"
@@ -436,7 +439,8 @@ _CONDITION = re.compile(
 )
 _HARMLESS_NOT = re.compile(
     rf"{_NO_PAY_TO_PLAY}|\b(?:without|for no)(?: any)? consideration\b|\bwhether or not\b"
-    r"|\bwithout limitation\b|\bnot (?:limited to|including)\b|\b(?:no|not) (?:less|more) than\b"
+    r"|\bwithout (?:limitation|regard to)\b|\bnot (?:limited to|including)\b"
+    r"|\b(?:no|not) (?:less|more) than\b"
     r"|\bnot (?:\w+ ){0,3}?(?:exempt\w*|excluded|permitted)\b",
     re.IGNORECASE,
 )

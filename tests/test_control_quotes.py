@@ -187,6 +187,15 @@ def test_a_negated_or_conditional_method_needs_review(sentence):
         "conversion price, the conversion price is reduced on a full ratchet basis.",
         "If additional shares of Common Stock are issued for less than the conversion price, the "
         "conversion price adjusts on a full ratchet basis.",
+        "If the Corporation shall issue, on or after the date upon which any shares of Series B "
+        "Preferred were first issued, any Additional Stock for less than the conversion price, "
+        "the conversion price adjusts on a full ratchet basis.",
+        "If at any time or from time to time after the Original Issuance Date, the Corporation "
+        "shall issue Additional Shares (other than upon a stock split) for a consideration, if any "
+        "received, below the conversion price (determined, in the case of rights, options or "
+        "warrants, without regard to later adjustments), the conversion price adjusts on a full "
+        "ratchet basis, provided that for purposes of this section all options count as "
+        "exercised.",
         "If a later round is priced below the conversion price, the conversion price adjusts on a "
         "full ratchet basis.",
         "Upon any dilutive issuance, the conversion price shall be reduced on "
