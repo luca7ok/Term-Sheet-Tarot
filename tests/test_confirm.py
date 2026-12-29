@@ -567,3 +567,49 @@ def test_a_conflict_recorded_without_its_doubts_puts_every_attribute_in_doubt(tm
 def test_a_conflict_without_other_doubts_records_that_there_are_none(conflict):
     (record,) = traces.read("r1", conflict.runs)
     assert record.output["to_review"] == []
+
+
+def test_a_partly_filled_missing_clause_says_what_is_still_needed(tmp_path):
+    filing = filing_with(tmp_path, {}, ONE)
+
+    first = confirm(filing, "multiple", 2)
+
+    assert first["status"] == "missing_evidence"
+    assert first["clause"]["to_review"] == ["participating"]
+    assert first["reason"] == "not settled yet: participating"
+    scored = call(filing.deps, "score_clause", **HANDLES).structured_content
+    assert (scored["status"], scored["reason"]) == ("missing_evidence", first["reason"])
+
+
+def test_the_reason_leaves_out_what_the_user_has_settled(tmp_path):
+    reply = CAPPED_REPLY | {
+        "multiple": quoted(2, "one times the original issue price"),
+        CAP: quoted(4, "up to three times the original issue price"),
+    }
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, CAPPED)
+    notes = [
+        'Check by hand: multiple on page 1 was read as "1x" and as "7x"',
+        f'Check by hand: {CAP} on page 2 was read as "a multiple of 3" and as "8"',
+    ]
+    path = filing.runs / "r1" / "trace.jsonl"
+    record = json.loads(path.read_text())
+    record["input"]["notes"] = notes
+    path.write_text(json.dumps(record) + "\n")
+    untouched = call(filing.deps, "score_clause", **HANDLES).structured_content
+    assert untouched["reason"] == "; ".join(notes)
+
+    result = confirm(filing, "multiple", 1)
+
+    assert result["reason"] == f"not settled yet: {CAP}; {notes[1]}"
+    assert confirm(filing, CAP, 3)["reason"] is None
+
+
+def test_a_note_about_a_settled_and_an_open_value_is_left_out_of_the_reason(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {}, "Section 4.1 Liquidation. one x and")
+    note = f"Check by hand: multiple, {CAP} read from a scanned page by one OCR reader only"
+    stored = held(clause_id=LP1, to_review=["multiple", "participating", CAP])
+    record_clauses(filing, [stored.model_dump(mode="json")], notes=[note])
+
+    result = confirm(filing, "multiple", 2)
+
+    assert result["reason"] == f"not settled yet: participating, {CAP}"

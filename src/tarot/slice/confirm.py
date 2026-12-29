@@ -105,7 +105,7 @@ def settle(
     elif not to_review:
         status = Status.ok
     elif original.status is Status.missing_evidence:
-        status, to_review = Status.missing_evidence, set()
+        status = Status.missing_evidence
     else:
         status = Status.needs_review
     return ExtractedClause(

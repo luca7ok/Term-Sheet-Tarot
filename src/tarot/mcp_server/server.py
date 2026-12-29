@@ -60,7 +60,13 @@ from tarot.schemas import (
     sha256_hex,
 )
 from tarot.schemas.company import KpiSeries
-from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
+from tarot.schemas.extraction import (
+    ATTRIBUTES,
+    ExtractedClause,
+    StatedSeniority,
+    attributes_to_review,
+    to_gold,
+)
 from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
@@ -298,9 +304,17 @@ def _score(
         return Status.needs_review, str(error), None
 
 
-def _held_reason(run: _Run, clause_id: str) -> str | None:
-    notes = _newest_extraction(run)[clause_id].input.get("notes")
-    return "; ".join(map(str, notes)) if isinstance(notes, list) and notes else None
+def _held_reason(run: _Run, clause_id: str, clause: ExtractedClause) -> str | None:
+    recorded = _newest_extraction(run)[clause_id].input.get("notes")
+    notes = [str(note) for note in recorded] if isinstance(recorded, list) else []
+    if not (clause.user_supplied or clause.user_confirmed):
+        return "; ".join(notes) or None
+    still_open = attributes_to_review(clause) | {c.attribute for c in clause.conflicts}
+    settled = ATTRIBUTES[clause.clause_type].model_fields.keys() - still_open
+    unsettled_notes = [
+        note for note in notes if settled.isdisjoint(re.findall(r"\w+", note.partition('"')[0]))
+    ]
+    return "; ".join([f"not settled yet: {', '.join(sorted(still_open))}", *unsettled_notes])
 
 
 def _is_preference(record: TraceRecord) -> bool:
@@ -581,7 +595,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = _score(clause, _held_reason(run, clause_id))
+        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
         result = ScoreResult(
             document_id=document_id,
             run_id=run_id,
@@ -626,7 +640,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(f"{attribute}: the value is not valid") from error
         except ChoiceRejected as error:
             raise ToolError(str(error)) from error
-        status, reason, scored = _score(clause, _held_reason(run, clause_id))
+        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
         result = ConfirmResult(
             document_id=document_id,
             run_id=run_id,
@@ -667,7 +681,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         clause = _stored_clause(run, clause_id)
         status, reason, payout = clause.status, None, None
         if status is not Status.ok:
-            reason = _held_reason(run, clause_id)
+            reason = _held_reason(run, clause_id, clause)
         if status is Status.ok and _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         elif status is Status.ok:

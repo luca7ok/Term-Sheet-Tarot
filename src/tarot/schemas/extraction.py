@@ -179,7 +179,7 @@ class ExtractedClause(TarotModel):
     to_review: tuple[str, ...] | None = Field(
         default=None,
         exclude_if=_is_not_recorded,
-        description="Attributes in doubt, apart from those listed in conflicts. "
+        description="Attributes in doubt or still needed, apart from those listed in conflicts. "
         "Null if an older run did not record them, so any attribute can be in doubt",
     )
     user_supplied: tuple[str, ...] = Field(
@@ -223,8 +223,8 @@ class ExtractedClause(TarotModel):
         unknown = set(self.to_review or ()) - {"series", *ATTRIBUTES[self.clause_type].model_fields}
         if unknown:
             raise ValueError(f"unknown attributes to review: {sorted(unknown)}")
-        if self.to_review and self.status in (Status.ok, Status.missing_evidence):
-            raise ValueError(f"{self.status} allows no attributes to review")
+        if self.to_review and self.status is Status.ok:
+            raise ValueError("ok allows no attributes to review")
         return self
 
     @model_validator(mode="after")
