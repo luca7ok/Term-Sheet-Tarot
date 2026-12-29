@@ -22,6 +22,12 @@ embed = [
 documents = [
     "docling>=2.159.2",
 ]
+forecast = [
+    "timestral",
+]
+
+[tool.uv.sources]
+timestral = { git = "https://github.com/mistralai/timestral.git", rev = "a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" }
 
 [dependency-groups]
 dev = [
