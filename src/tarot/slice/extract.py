@@ -1042,6 +1042,9 @@ def extract_span(
         status = Status.ok
     else:
         status = Status.missing_evidence
+    doubtful = {*checked.errors, *supplied_but_unresolved}
+    known = {"series", *model.model_fields}
+    to_review = doubtful & known if doubtful <= known else known - {"series"} | doubtful & known
     return ExtractedClause(
         document_id=document_id,
         clause_id=clause_id,
@@ -1051,4 +1054,5 @@ def extract_span(
         spans=(span,),
         attributes=model.model_validate(checked.values),
         evidence=checked.evidence,
+        to_review=tuple(sorted(to_review)),
     )

@@ -33,6 +33,21 @@ PLAIN_SERIES = re.compile(
 )
 
 
+SUPPLIED_BY_YOU = "supplied by you"
+CONFIRMED_BY_YOU = "confirmed by you"
+LEFT_OUT_BY_YOU = "left out by you"
+HAS_A_SERIES_NAME = "The preferred stock has a series name"
+YOU_SAID_NO_CAP = "you said the document states no cap"
+
+
+def origin(clause: ExtractedClause, name: str) -> str | None:
+    if name in clause.user_supplied:
+        return SUPPLIED_BY_YOU
+    if name in clause.user_left_out:
+        return LEFT_OUT_BY_YOU
+    return CONFIRMED_BY_YOU if name in clause.user_confirmed else None
+
+
 def build_fact_sheet(
     clause: ExtractedClause, rule_result: RuleResult, payout: PayoutResult | None = None
 ) -> FactSheet:
@@ -71,36 +86,50 @@ def _term_claims(clause: ExtractedClause) -> list[Claim]:
     multiple = _number(terms["multiple"])
     benchmark = BENCHMARK[clause.clause_type].model_dump()
     cap = terms["participation_cap_multiple"]
-    claims = [
-        _attribute(
+
+    def attribute(name: str, text: str, more: str = "") -> Claim:
+        source = origin(clause, name)
+        said = f"{text}, {source}" if source else text
+        return Claim(text=f"{said}{more}.", source=AttributeSource(name=name))
+
+    claims = []
+    if "series" in clause.user_supplied:
+        is_plain = clause.series and PLAIN_SERIES.fullmatch(clause.series)
+        name = f"The series name is {clause.series}" if is_plain else HAS_A_SERIES_NAME
+        claims.append(attribute("series", name))
+    claims += [
+        attribute(
             "multiple",
-            f"The liquidation preference is {multiple}x the original issue price.",
+            f"The liquidation preference is {multiple}x the original issue price",
         ),
         Claim(
             text=f"The benchmark liquidation preference is {_number(benchmark['multiple'])}x.",
             source=BenchmarkSource(key="multiple"),
         ),
     ]
+    no_cap = ""
     if not terms["participating"]:
         participation = "non-participating"
+    elif "participation_cap_multiple" in clause.user_left_out:
+        participation, no_cap = "participating", f"; {YOU_SAID_NO_CAP}"
     elif cap is None:
-        participation = "participating; no cap on participation was found"
+        participation, no_cap = "participating", "; no cap on participation was found"
     else:
         participation = "participating"
-    claims.append(_attribute("participating", f"The preferred stock is {participation}."))
+    claims.append(attribute("participating", f"The preferred stock is {participation}", no_cap))
     if cap is not None:
         limit = f"{_number(cap)}x the original issue price"
-        text = f"With participation, total proceeds are capped at {limit}."
-        claims.append(_attribute("participation_cap_multiple", text))
+        text = f"With participation, total proceeds are capped at {limit}"
+        claims.append(attribute("participation_cap_multiple", text))
     if terms["seniority"] is not None:
-        text = f"The preferred stock {_SENIORITY[terms['seniority']]}."
-        claims.append(_attribute("seniority", text))
+        text = f"The preferred stock {_SENIORITY[terms['seniority']]}"
+        claims.append(attribute("seniority", text))
     if terms["dividends_included"] is not None:
-        text = f"The preference {_DIVIDENDS[terms['dividends_included']]}."
-        claims.append(_attribute("dividends_included", text))
+        text = f"The preference {_DIVIDENDS[terms['dividends_included']]}"
+        claims.append(attribute("dividends_included", text))
     if terms["original_issue_price"] is not None:
-        text = f"The original issue price is {_number(terms['original_issue_price'])} per share."
-        claims.append(_attribute("original_issue_price", text))
+        text = f"The original issue price is {_number(terms['original_issue_price'])} per share"
+        claims.append(attribute("original_issue_price", text))
     return claims
 
 
@@ -134,10 +163,6 @@ def _payout_claims(payout: PayoutResult) -> list[Claim]:
 def _holder_name(holder: str) -> str:
     is_plain = holder == COMMON or PLAIN_SERIES.fullmatch(holder)
     return holder if is_plain else "the preferred stock"
-
-
-def _attribute(name: str, text: str) -> Claim:
-    return Claim(text=text, source=AttributeSource(name=name))
 
 
 def _number(value: float | Decimal) -> str:

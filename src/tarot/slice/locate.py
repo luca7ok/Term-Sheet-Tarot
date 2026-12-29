@@ -17,6 +17,8 @@ from tarot.schemas.extraction import (
     ExtractedClause,
     ExtractedType,
     StatedSeniority,
+    attributes_to_review,
+    held_for_review,
 )
 from tarot.schemas.status import AttributeConflict, Status
 from tarot.slice.extract import extract_span
@@ -88,18 +90,20 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
             )
 
     cap, participating = "participation_cap_multiple", "participating"
-    contradicted = cap in values and values.get(participating) is False
-    if contradicted:
-        for name in (cap, participating):
+    to_review = {name for clause in clauses for name in attributes_to_review(clause)}
+    if cap in stated and values.get(participating) is False:
+        for name in {cap, participating} & values.keys():
             del values[name], evidence[name]
+            to_review.add(name)
     try:
         attributes = model.model_validate(values)
     except ValidationError:
-        attributes, evidence, contradicted = model(), {}, True
+        attributes, evidence = model(), {}
+        to_review |= values.keys()
 
     if conflicts:
         status = Status.conflict_detected
-    elif contradicted or any(clause.status is Status.needs_review for clause in clauses):
+    elif to_review:
         status = Status.needs_review
     else:
         status = Status.ok
@@ -113,30 +117,35 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
         attributes=attributes,
         evidence=evidence,
         conflicts=tuple(conflicts),
+        to_review=tuple(sorted(to_review - {conflict.attribute for conflict in conflicts})),
     )
 
 
-def _contradict(
+def _contradictions(
     one: list[ExtractedClause], other: list[ExtractedClause], clause_type: ClauseType
-) -> bool:
+) -> set[str]:
     def stated(clauses: list[ExtractedClause], name: str) -> set[Any]:
         return {getattr(clause.attributes, name) for clause in clauses} - {None}
 
-    return any(
-        (ours := stated(one, name))
+    return {
+        name
+        for name in ATTRIBUTES[clause_type].model_fields
+        if (ours := stated(one, name))
         and (theirs := stated(other, name))
         and _incompatible(ours | theirs)
-        for name in ATTRIBUTES[clause_type].model_fields
-    )
+    }
 
 
 def _series_contradicting_unnamed(
     groups: dict[str | None, list[ExtractedClause]], clause_type: ClauseType
-) -> set[str]:
+) -> dict[str | None, set[str]]:
     unnamed = groups.get(None, [])
-    return {
-        key for key, group in groups.items() if key and _contradict(unnamed, group, clause_type)
+    found: dict[str | None, set[str]] = {
+        key: names
+        for key, group in groups.items()
+        if key and (names := _contradictions(unnamed, group, clause_type))
     }
+    return found | {None: set().union(*found.values())} if found else {}
 
 
 def _series_that_elect(clause: ExtractedClause) -> frozenset[str]:
@@ -164,7 +173,11 @@ def _hold_seats_that_may_add_up(
             if not (different_series and conflict.attribute == _INVESTOR_SEATS)
         )
         status = Status.conflict_detected if conflicts else Status.needs_review
-        return clause.model_copy(update={"status": status, "conflicts": conflicts})
+        in_doubt = attributes_to_review(clause) | {_INVESTOR_SEATS}
+        to_review = tuple(sorted(in_doubt - {conflict.attribute for conflict in conflicts}))
+        return clause.model_copy(
+            update={"status": status, "conflicts": conflicts, "to_review": to_review}
+        )
 
     return tuple(held(clause) for clause in merged)
 
@@ -172,14 +185,11 @@ def _hold_seats_that_may_add_up(
 def _merge_and_flag_contradictions(
     groups: dict[str | None, list[ExtractedClause]], base_id: str, clause_type: ClauseType
 ) -> tuple[ExtractedClause, ...]:
-    contradicting = _series_contradicting_unnamed(groups, clause_type)
-    to_review = contradicting | {None} if contradicting else set()
+    to_review = _series_contradicting_unnamed(groups, clause_type)
 
     def merged(number: int, key: str | None) -> ExtractedClause:
         clause = _merge(groups[key], f"{base_id}/{number}")
-        if key in to_review and clause.status is Status.ok:
-            return clause.model_copy(update={"status": Status.needs_review})
-        return clause
+        return held_for_review(clause, to_review.get(key, ()))
 
     return tuple(merged(number, key) for number, key in enumerate(groups, 1))
 

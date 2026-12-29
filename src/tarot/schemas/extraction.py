@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
@@ -154,6 +155,14 @@ def attributes_of(clause_type: ClauseType, value: object) -> object:
     return model.model_validate(value)
 
 
+def _is_empty(names: tuple[str, ...]) -> bool:
+    return not names
+
+
+def _is_not_recorded(names: tuple[str, ...] | None) -> bool:
+    return names is None
+
+
 class ExtractedClause(TarotModel):
     document_id: str = Field(min_length=1)
     clause_id: str = Field(min_length=1)
@@ -167,6 +176,27 @@ class ExtractedClause(TarotModel):
     evidence: dict[str, Evidence] = Field(default_factory=dict)
     conflicts: tuple[AttributeConflict, ...] = ()
     confidence: float | None = Field(default=None, ge=0, le=1, strict=True)
+    to_review: tuple[str, ...] | None = Field(
+        default=None,
+        exclude_if=_is_not_recorded,
+        description="Attributes in doubt or still needed, apart from those listed in conflicts. "
+        "Null if an older run did not record them, so any attribute can be in doubt",
+    )
+    user_supplied: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_is_empty,
+        description="Attributes that the user typed, so they have no quote",
+    )
+    user_confirmed: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_is_empty,
+        description="Attributes that the user chose from values in the document",
+    )
+    user_left_out: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_is_empty,
+        description="Attributes that the document does not state, according to the user",
+    )
 
     @field_validator("attributes", mode="before")
     @classmethod
@@ -183,9 +213,27 @@ class ExtractedClause(TarotModel):
     @model_validator(mode="after")
     def _evidence_matches_attributes(self) -> Self:
         stated = self.attributes.model_dump(exclude_none=True).keys()
-        if stated != self.evidence.keys():
-            names = sorted(stated ^ self.evidence.keys())
-            raise ValueError(f"attributes and evidence disagree on {names}")
+        typed = set(self.user_supplied) - {"series"}
+        if both := typed & self.evidence.keys():
+            raise ValueError(f"user-supplied attributes have no quote, unlike {sorted(both)}")
+        sourced = typed | self.evidence.keys()
+        if stated != sourced:
+            raise ValueError(f"attributes and evidence disagree on {sorted(stated ^ sourced)}")
+        if not set(self.user_confirmed) <= self.evidence.keys():
+            raise ValueError("a confirmed attribute keeps its quote")
+        if kept := set(self.user_left_out) & (stated | ({"series"} if self.series else set())):
+            raise ValueError(f"attributes that the user left out have a value: {sorted(kept)}")
+        return self
+
+    @model_validator(mode="after")
+    def _review_names_are_attributes(self) -> Self:
+        known = {"series", *ATTRIBUTES[self.clause_type].model_fields}
+        if unknown := set(self.to_review or ()) - known:
+            raise ValueError(f"unknown attributes to review: {sorted(unknown)}")
+        if unknown := set(self.user_left_out) - known:
+            raise ValueError(f"unknown attributes left out: {sorted(unknown)}")
+        if self.to_review and self.status is Status.ok:
+            raise ValueError("ok allows no attributes to review")
         return self
 
     @model_validator(mode="after")
@@ -207,11 +255,30 @@ class ExtractedClause(TarotModel):
             raise ValueError("conflicts are required for conflict_detected and only for it")
         if self.status is Status.missing_evidence and self.evidence:
             raise ValueError("missing_evidence allows no attributes and no evidence")
-        if self.status is Status.ok and not self.evidence:
+        if self.status is Status.ok and not self.evidence and not self.user_supplied:
             raise ValueError("ok needs at least one attribute")
-        if self.status is Status.ok and not self.spans:
+        if self.status is Status.ok and self.evidence and not self.spans:
             raise ValueError("ok needs at least one clause span")
         return self
+
+
+def attributes_to_review(clause: ExtractedClause) -> set[str]:
+    conflicting = {conflict.attribute for conflict in clause.conflicts}
+    if (conflicting and clause.to_review is None) or (
+        clause.status is Status.needs_review and not clause.to_review
+    ):
+        return ATTRIBUTES[clause.clause_type].model_fields.keys() - conflicting
+    return set(clause.to_review or ())
+
+
+def held_for_review(clause: ExtractedClause, names: Iterable[str]) -> ExtractedClause:
+    in_doubt = attributes_to_review(clause)
+    added = set(names) - in_doubt - {conflict.attribute for conflict in clause.conflicts}
+    if not added or clause.status is Status.missing_evidence:
+        return clause
+    status = Status.needs_review if clause.status is Status.ok else clause.status
+    to_review = tuple(sorted(added | in_doubt))
+    return clause.model_copy(update={"status": status, "to_review": to_review})
 
 
 _GOLD_SENIORITY = {
