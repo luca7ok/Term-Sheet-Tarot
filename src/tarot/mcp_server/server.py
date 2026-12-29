@@ -26,6 +26,7 @@ from tarot.ingest.parse import (
     Store,
     load_or_parse,
 )
+from tarot.ingest.second_reader import read_page_again
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
@@ -62,6 +63,7 @@ class Deps:
     check_policy: Callable[[str, Policy], PolicyResult]
     runs: Path
     ocr: OcrReader | None = None
+    second_ocr: OcrReader | None = None
 
 
 def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
@@ -83,6 +85,7 @@ def default_deps() -> Deps:
         check_policy,
         traces.RUNS,
         read_page,
+        read_page_again,
     )
 
 

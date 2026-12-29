@@ -119,23 +119,29 @@ def read_page(png: bytes, http: httpx.Client | None = None) -> str:
     return markdown_to_text("\n\n".join(page.markdown.text for page in pages))
 
 
-def _overlaps(one: Span, other: Span) -> bool:
+def overlaps(one: Span, other: Span) -> bool:
     return one.start < other.end and other.start < one.end
 
 
-def review_ocr_numbers(
-    clause: ExtractedClause, pages: Sequence[Page]
-) -> tuple[ExtractedClause, tuple[str, ...]]:
+def ocr_key_numbers(clause: ExtractedClause, pages: Sequence[Page]) -> tuple[str, ...]:
     scanned = [
         page.span
         for page in pages
         if page.engine is PageEngine.paddleocr_vl and page.span is not None
     ]
-    read_once = sorted(
-        name
-        for name, evidence in clause.evidence.items()
-        if name in KEY_NUMBERS and any(_overlaps(evidence.span, page) for page in scanned)
+    return tuple(
+        sorted(
+            name
+            for name, evidence in clause.evidence.items()
+            if name in KEY_NUMBERS and any(overlaps(evidence.span, page) for page in scanned)
+        )
     )
+
+
+def review_ocr_numbers(
+    clause: ExtractedClause, pages: Sequence[Page]
+) -> tuple[ExtractedClause, tuple[str, ...]]:
+    read_once = ocr_key_numbers(clause, pages)
     if not read_once:
         return clause, ()
     note = f"Check by hand: {', '.join(read_once)} read from a scanned page by one OCR reader only"
