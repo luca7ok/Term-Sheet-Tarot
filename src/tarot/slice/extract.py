@@ -82,7 +82,7 @@ def _reply_schema(model: type[ClauseAttributes]) -> dict[str, Any]:
     attributes = model.model_json_schema()
     properties: dict[str, Any] = {"series": {"type": ["string", "null"]}}
     for name, prop in attributes["properties"].items():
-        non_null_schema = prop["anyOf"][0]
+        non_null_schema = {k: v for k, v in prop["anyOf"][0].items() if k != "uniqueItems"}
         properties[name] = {
             "type": "object",
             "properties": {
