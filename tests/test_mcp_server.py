@@ -9,6 +9,7 @@ import anyio
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
+from test_rules_control import clause
 from test_slice import (
     BAD_QUOTE_REPLY,
     ONE_X,
@@ -24,6 +25,7 @@ from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
 from tarot.mcp_server.server import Deps, build_server
+from tarot.ontology.clauses import ClauseType
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import (
     ChunkingVariant,
@@ -663,6 +665,52 @@ def test_only_ok_clauses_of_other_types_are_matched(tmp_path):
     result = call(deps, "query_graph", document_id="d", run_id="r1").structured_content
 
     assert result == {"patterns": [], "expansions": {}, "not_checked": ["c1"]}
+
+
+def test_extracted_clauses_of_every_type_are_matched(tmp_path):
+    deps = make_deps(tmp_path)
+    clauses = [
+        clause(ClauseType.anti_dilution, method="full_ratchet", pay_to_play=False),
+        clause(ClauseType.board_composition, investor_seats=1, common_seats=2, independent_seats=0),
+        clause(
+            ClauseType.drag_along,
+            trigger_holders=["preferred_majority"],
+            founder_carve_outs=False,
+        ),
+        clause(
+            ClauseType.protective_provisions,
+            veto_matters=["dividends"],
+            voting_threshold="majority",
+        ),
+        clause(ClauseType.drag_along, trigger_holders=["preferred_majority"]),
+    ]
+    write_run(deps, tmp_path, *(item.model_dump(mode="json") for item in clauses))
+
+    result = call(deps, "query_graph", document_id="d", run_id="r1").structured_content
+
+    assert {hit["id"] for hit in result["patterns"]} == {
+        "full_ratchet_no_pay_to_play",
+        "drag_without_common",
+    }
+    assert set(result["expansions"]) == {
+        "anti_dilution",
+        "board_composition",
+        "drag_along",
+        "protective_provisions",
+    }
+    assert result["not_checked"] == ["c5"]
+
+
+def test_a_stored_clause_that_breaks_its_schema_is_refused(tmp_path):
+    deps = make_deps(tmp_path)
+    stored = clause(ClauseType.drag_along, trigger_holders=["board"], founder_carve_outs=False)
+    output = stored.model_dump(mode="json")
+    output["attributes"]["trigger_holders"] = []
+    write_run(deps, tmp_path, output)
+
+    text = refusal(deps, "query_graph", document_id="d", run_id="r1")
+
+    assert "clause 'c1' in run 'r1' is not valid" in text
 
 
 def test_a_clause_that_is_not_a_liquidation_preference_cannot_be_scored_yet(tmp_path):
