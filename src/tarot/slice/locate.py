@@ -91,8 +91,8 @@ def _merge(clauses: list[ExtractedClause], clause_id: str) -> ExtractedClause:
 
     cap, participating = "participation_cap_multiple", "participating"
     to_review = {name for clause in clauses for name in attributes_to_review(clause)}
-    if cap in values and values.get(participating) is False:
-        for name in (cap, participating):
+    if cap in stated and values.get(participating) is False:
+        for name in {cap, participating} & values.keys():
             del values[name], evidence[name]
             to_review.add(name)
     try:

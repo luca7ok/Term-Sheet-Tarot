@@ -423,3 +423,23 @@ def test_a_clause_that_lacks_a_required_value_can_be_completed(tmp_path):
     assert (result["status"], result["result"]["score"]) == ("ok", 20)
     assert result["clause"]["user_supplied"] == ["participating", "seniority"]
     assert result["clause"]["evidence"]["multiple"]["quote"].startswith("one times")
+
+
+def test_two_caps_and_non_participation_leave_every_side_open(tmp_path):
+    half = CAPPED.replace("4.1", "4.3").replace("three times", "two times")
+    cap = {CAP: quoted(2, "up to two times the original issue price")}
+    replies = {
+        "Section 4.1": CAPPED_REPLY | {"participating": None},
+        "Section 4.2": NOT_CAPPED_REPLY,
+        "Section 4.3": CAPPED_REPLY | {"participating": None} | cap,
+    }
+    filing = filing_with(tmp_path, replies, CAPPED, NOT_CAPPED, half)
+
+    first = confirm(filing, CAP, 3)
+    assert (first["status"], first["result"]) == ("needs_review", None)
+    assert first["clause"]["to_review"] == ["participating"]
+    capped = confirm(filing, "participating", True)
+    assert (capped["status"], capped["result"]["score"]) == ("ok", 35)
+    confirm(filing, CAP, None)
+    uncapped = confirm(filing, "participating", False)
+    assert (uncapped["status"], uncapped["result"]["score"]) == ("ok", 20)
