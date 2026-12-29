@@ -409,24 +409,29 @@ _ONLY_SOMETIMES = re.compile(
 )
 _NEAR = 80
 _DILUTIVE_ISSUE = (
-    r"(?:[\s,]+(?:and|or|if|when|whenever|that|of|an?|any|the|this|its|such|each|is|has|have|been"
-    r"|corporation|company|issuer|subsidiar(?:y|ies)|shall|should|will|may|does|deemed|to|at|time"
-    r"|times|from|on|after|before|prior|following|date|closing|effective|filing|first|initial"
-    r"|original|issue|series [\w-]+|preferred|common|stock|new|future|subsequent|later|further"
-    r"|other|additional|hereafter|subsequently|equity|convertible|shares|securities|options)\b)*?"
+    r"(?:[\s,]+(?:and|or|if|when|whenever|while|that|there|of|an?|any|all|the|this|its|such|each"
+    r"|is|are|be|has|have|been|corporation|company|issuer|subsidiar(?:y|ies)|shall|should|will"
+    r"|may|does|deemed|effects?|makes?|to|at|in|time|times|from|on|after|before|prior|following"
+    r"|date|closing|effective|filing|first|initial|original|issue|series [\w-]+|preferred|common"
+    r"|stock|new|future|subsequent|later|further|other|additional|hereafter|subsequently|equity"
+    r"|convertible|shares?|securities|options|outstanding|remains?|price|per|round|financing"
+    r"|offering)\b)*?"
     r"[\s,]+(?:issu(?:e[sd]?|ing|ances?)\b(?!\s+(?:date|price)\b)|s(?:ells?|old)\b|grants?\b"
-    r"|dilutive\b|down[- ]+round|sales? of (?:\w+ ){0,3}?(?:shares|stock|securities)\b)"
+    r"|dilutive\b|down[- ]+round|sales? of (?:\w+ ){0,3}?(?:shares|stock|securities)\b"
+    r"|(?:priced )?(?:lower|less|below)\b[^.;,\d]{0,40}?\b(?:conversion|issue|issuance) price\b)"
 )
+_DENIED = re.compile(rf"{_NOT}\b", re.IGNORECASE)
 _CONDITION = re.compile(
     r"(?<!\bas )\b(?:if|when|whenever|in the event|in (?:the )?case)\b"
     rf"(?!{_DILUTIVE_ISSUE}| any[,)])"
+    rf"|(?:^|[,;])\s*should\b(?!{_DILUTIVE_ISSUE})"
     rf"|\bupon\b(?!{_DILUTIVE_ISSUE}|(?: \w+)? (?:conversion|exercise|exchange)\b)"
     r"|\b(?:unless|until|during|provided,? (?:however,? )?that|provided,? however)\b"
     r"|\b(?:so|as) long as\b(?![^.;,]*\boutstanding\b)"
     r"|\bexcept\b(?! as (?:otherwise )?(?:provided|set forth|described)\b"
     r"|[^.;,]{0,60}\b(?:issu\w+|shares|stock|securities|options|exclu\w+|excepti\w+|carve))"
     r"|\bsubject to\b[^.;,]{0,40}\b(?:approval|consent|condition|completion|achiev\w+)\b"
-    r"|\b(?:milestones?|breach\w*|defaults?|miss(?:es|ed|ing)?|months?|years?|anniversary)\b",
+    r"|\b(?:milestones?|breach\w*|defaults?|miss(?:es|ed|ing)?|refus\w+|months?|years?|anniversary)\b",
     re.IGNORECASE,
 )
 _HARMLESS_NOT = re.compile(
@@ -482,10 +487,52 @@ _SHARED_AFTER = re.compile(
     r"^[^;,]{0,40}?\b(?:together|jointly)\s+with\s+(?:the\s+)?(?:holders|common|preferred)\b",
     re.IGNORECASE,
 )
-_LIMITED_NONE = re.compile(r"^\W*(?:who|that|which|shall|may|is|are)\b", re.IGNORECASE)
-_COUNTED_SEATS = (
-    r"\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b[^.;]{0,30}?"
-    r"\b(?:directors?|members?|individuals?|persons?)\b"
+_LIMITED_NONE = re.compile(
+    r"^\W*(?!(?:(?:shall|may|will|is|are) (?:be )?)?(?:elected|designated|appointed|chosen)"
+    r"(?: by\b|\W*$))"
+    r"(?:who|that|which|whose|shall|may|will|can|must|is|are|has|have|elected|designated"
+    r"|appointed|chosen)\b",
+    re.IGNORECASE,
+)
+_COMMON_GROUP = r"\bcommon\b"
+_PREFERRED_GROUP = r"\b(?:preferred|series)\b"
+_JOINT_SEATS = {
+    name: re.compile(
+        rf"\b(?:vot\w+|act\w+|together|jointly|along) (?:together |jointly )?with\b[^.;,]{{0,80}}?"
+        rf"(?:{other}|\bother\b|\ball\b|\bvoting stock\b)(?![^.;,]{{0,40}}{own})"
+        r"|\b(?:and|or) (?:the )?(?:holders )?(?:of )?(?:any|all|each|every) other "
+        r"(?:class|series|holders?|stockholders?|shares|stock|voting|capital|outstanding)\w*\b"
+        rf"(?![^.;,]{{0,40}}{own})",
+        re.IGNORECASE,
+    )
+    for name, own, other in (
+        ("investor_seats", _PREFERRED_GROUP, _COMMON_GROUP),
+        ("common_seats", _COMMON_GROUP, _PREFERRED_GROUP),
+    )
+}
+_JOINED_AFTER = {
+    name: re.compile(
+        rf"^(?: (?:stock|shares))*,? (?:and|or) (?:(?:the|holders|shares|of|all|outstanding) )*"
+        rf"{other}"
+        r"(?![^.;]{0,120}?\b(?:elect|designate|appoint|choose|nominate)\b)",
+        re.IGNORECASE,
+    )
+    for name, other in (("investor_seats", _COMMON_GROUP), ("common_seats", _PREFERRED_GROUP))
+}
+_VOTES_APART = re.compile(r"\bnot (?:voting )?(?:together|jointly)\b[^.;,]*", re.IGNORECASE)
+_VOTING_TOGETHER = re.compile(r"\b(?:voting|acting) (?:together|jointly)\b", re.IGNORECASE)
+_HARMLESS_NOT_ON_SEATS = re.compile(
+    r"\bnot (?:as|together|jointly|including|limited|later)\b|\bno later\b"
+    r"|\bwithout (?:limitation|regard)\b",
+    re.IGNORECASE,
+)
+_SEAT_NUMBER = r"one|two|three|four|five|six|seven|eight|nine|ten|\d+"
+_SEATS_FOLLOW = r"\b[^.;]{0,30}?\b(?:directors?|members?|individuals?|persons?)\b"
+_COUNTED_SEATS = rf"\b(?:an?|{_SEAT_NUMBER}){_SEATS_FOLLOW}"
+_OTHER_COUNT = re.compile(
+    rf"\b(?:{_SEAT_NUMBER}){_SEATS_FOLLOW}"
+    r"|\b(?:elected|designated|appointed|chosen) by\b[^.;,]*,|;",
+    re.IGNORECASE,
 )
 _VOTES_IN = r"\b(?:elect|designate|appoint|choose|nominate)\b[^.;]{0,30}?"
 _SEATS_OF = {
@@ -521,7 +568,7 @@ def _limited_by_sentence(
         if _CONDITION.search(sentence):
             return True
         if value not in (AntiDilutionMethod.none, False):
-            denied = re.search(_NOT, _blank(_HARMLESS_NOT, sentence), re.IGNORECASE)
+            denied = _DENIED.search(_blank(_HARMLESS_NOT, sentence))
             return denied is not None or _CANCELLED.search(near) is not None
         stated = _NO_PAY_TO_PLAY if name == "pay_to_play" else _NO_ANTI_DILUTION
         tails = [
@@ -534,16 +581,45 @@ def _limited_by_sentence(
         else:
             limited = any(_FOR_SOME_HOLDERS.search(tail) for tail in tails)
         return limited or _ONLY_SOMETIMES.search(near) is not None
-    if name == "independent_seats" and value == 0:
-        return _LIMITED_NONE.match(after) is not None
     if name in _SEAT_NAMES:
         return bool(
             _NOT_A_STANDING_SEAT.search(quote)
             or _ONLY_AFTER_AN_EVENT.search(before)
             or (name != "independent_seats" and _SHARED_BEFORE.search(before))
             or _SHARED_AFTER.search(after)
+            or (value == 0 and _no_seats_is_limited(before, quote, after))
+            or (value != 0 and _seats_are_denied(before, quote))
+            or _seats_are_joint(name, before, quote, after)
         )
     return False
+
+
+def _no_seats_is_limited(before: str, quote: str, after: str) -> bool:
+    sentence, start, stop = before + quote + after, len(before), len(before + quote)
+    return any(
+        _LIMITED_NONE.search(sentence[match.end() :])
+        for match in _NO_SEATS.finditer(sentence)
+        if match.start() < stop and match.end() > start
+    )
+
+
+def _seats_are_denied(before: str, quote: str) -> bool:
+    clause = re.split(r"[,;]", before)[-1]
+    stated = _blank(_HARMLESS_NOT_ON_SEATS, clause + quote)
+    return _DENIED.search(stated) is not None
+
+
+def _seats_are_joint(name: str, before: str, quote: str, after: str) -> bool:
+    """Looks at the text up to the neighbouring seat counts, as those have their own voters."""
+    if name not in _JOINT_SEATS:
+        return False
+    before = _OTHER_COUNT.split(before)[-1]
+    joined = _JOINED_AFTER[name].search(after)
+    after = _OTHER_COUNT.split(after)[0]
+    others = _SEAT_HOLDERS["common_seats" if name == "investor_seats" else "investor_seats"]
+    named_before = _VOTING_TOGETHER.search(quote) and re.search(others, before, re.IGNORECASE)
+    statement = _blank(_VOTES_APART, before + quote + after)
+    return bool(joined or named_before or _JOINT_SEATS[name].search(statement))
 
 
 def _names_another_method(name: str, value: AttributeValue, block: str) -> bool:
@@ -577,10 +653,57 @@ _NO_SEATS = re.compile(
     r"\bno\b(?:\s+[\w-]+){0,3}?\s+(?:directors?|members?|seats?|designees?)\b", re.IGNORECASE
 )
 _SEAT_RANGE_BEFORE = re.compile(
-    r"\b(?:up to|at least|at most|(?:not|no) (?:more|fewer|less) than|(?:maximum|minimum) of)\W*$",
+    r"\b(?:up to|at least|at most|(?:more|fewer|less) than|as (?:many|few) as|all but|not to exceed"
+    r"|not exceeding|(?:not|no) (?:more|fewer|less) than|(?:maximum|minimum) of"
+    r"|(?:majority|some|half|most|part|portion) of(?: the)?)\W*$",
     re.IGNORECASE,
 )
-_SEAT_RANGE_AFTER = re.compile(r"\W*(?:or (?:more|fewer|less)|and up)\b", re.IGNORECASE)
+_SEAT_RANGE_AFTER = re.compile(
+    r"(?: (?:directors?|members?|seats?))?\W*"
+    r"(?:or (?:more|fewer|less)|and up|at (?:the )?(?:most|least)|maximum|minimum)\b",
+    re.IGNORECASE,
+)
+
+
+_ONLY_SOME_OF_THEM = re.compile(
+    r"\b(?:includ\w+|majority|some|half|part|portion|most|those|(?<!each )(?<!all )(?<!both )"
+    r"of (?:whom|which))\b",
+    re.IGNORECASE,
+)
+_ANOTHER_STATEMENT = re.compile(r"\b(?:has|have|had|shall|will|consists?|is|are)\b", re.IGNORECASE)
+_HOLDER_ELECTS = {
+    name: re.compile(
+        rf"{holder}[^.;]*\b(?:elect|designat|appoint|choos|chosen|nominat)\w*(?P<gap>[^.;]*)$",
+        re.IGNORECASE,
+    )
+    for name, holder in _SEAT_HOLDERS.items()
+}
+_ELECTED_BY_HOLDER = {
+    name: re.compile(
+        r"^(?P<gap>[^.;]*?)\b(?:elected|designated|appointed|chosen|nominated)\b[^.;]*?\bby\b"
+        rf"[^.;]*?{holder}",
+        re.IGNORECASE,
+    )
+    for name, holder in _SEAT_HOLDERS.items()
+}
+
+
+def _states_the_seats(name: str, quote: str) -> bool:
+    """Accepts only one statement: who elects how many, or how many are elected by whom."""
+    groups = list(_number_groups(_blank(_SERIES, quote)))
+    if not groups:
+        return re.search(r"[.;]\s*\w", quote) is None
+    before, after = quote[: groups[0][0]], quote[groups[0][1] :]
+    if name == "independent_seats":
+        between = re.split(_INDEPENDENT, after)[0]
+        if between == after:
+            between = re.split(_INDEPENDENT, before)[-1]
+        return not (re.search(r"[.;]", between) or _ONLY_SOME_OF_THEM.search(between))
+    if active := _HOLDER_ELECTS[name].search(before):
+        gap = active["gap"]
+        return not (_ONLY_SOME_OF_THEM.search(gap) or _ANOTHER_STATEMENT.search(gap))
+    passive = _ELECTED_BY_HOLDER[name].search(after)
+    return passive is not None and not _ONLY_SOME_OF_THEM.search(passive["gap"])
 
 
 def _seat_holder(quote: str) -> str | None:
@@ -655,10 +778,13 @@ def _unsupported(
             return "the quote does not name who elects these seats, or names someone else"
         if name != "independent_seats" and value != 0 and not _ELECTS.search(alone):
             return "the quote does not say that this group elects these seats"
+        named = alone
         alone, sentence = _blank(_SERIES, alone), _blank(_SERIES, sentence)
         for counts in (_seat_counts(alone, 0, len(alone)), _seat_counts(sentence, start, stop)):
             if counts != [Fraction(str(value))]:
                 return "the quote does not clearly state this number of seats"
+        if not _states_the_seats(name, named):
+            return "the quote does not say in one statement who elects this number of seats"
     if name in _CHOICES:
         in_quote_only = _choices_left(name, alone, 0, len(alone))
         in_sentence_too = _choices_left(name, sentence, start, stop)

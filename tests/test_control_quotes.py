@@ -152,6 +152,9 @@ def test_a_method_that_the_block_repeats_is_scored():
         "Preferred Stock so request.",
         "If the Corporation issues shares below the conversion price after a missed milestone, "
         "the conversion price adjusts on a full ratchet basis.",
+        "Should the revenue of the Company fall, the conversion price adjusts on a full ratchet "
+        "basis.",
+        "The Company refuses to grant full ratchet protection.",
         "Upon a change of control, the conversion price adjusts on a full ratchet basis.",
         "During the first 18 months, the conversion price adjusts on a full ratchet basis.",
         "Provided that the Company has a positive cash flow, the conversion price adjusts on a "
@@ -181,6 +184,10 @@ def test_a_negated_or_conditional_method_needs_review(sentence):
         "If and whenever on or after the Original Issue Date the Company issues or sells, or is "
         "deemed to have issued or sold, any shares for no consideration or for less than the "
         "conversion price, the conversion price is reduced on a full ratchet basis.",
+        "If additional shares of Common Stock are issued for less than the conversion price, the "
+        "conversion price adjusts on a full ratchet basis.",
+        "If a later round is priced below the conversion price, the conversion price adjusts on a "
+        "full ratchet basis.",
         "Upon any dilutive issuance, the conversion price shall be reduced on "
         "a full ratchet basis.",
         "The Series A Preferred has full ratchet protection, subject to customary exceptions.",
@@ -315,3 +322,293 @@ def test_no_protection_with_a_pay_to_play_is_scored():
         "pay_to_play": quoted(True, "a pay-to-play provision applies"),
     }
     assert_scored(AD, block, reply, 5)
+
+
+PREFERRED_TWO = "The holders of Preferred Stock elect two directors."
+
+
+def seat_block(first, second=COMMON_ONE):
+    return f"{first} {second} {INDEPENDENT_ONE}"
+
+
+def seats_of(investor, common=(1, "Common Stock elect one director")):
+    return board_reply(investor, common, (1, "one independent director"))
+
+
+@pytest.mark.parametrize(
+    ("block", "reply"),
+    [
+        (
+            "The holders of Preferred Stock shall elect three directors and the holders of Common "
+            f"Stock shall elect one director. {INDEPENDENT_ONE}",
+            seats_of(
+                (3, "Preferred Stock shall elect three directors"),
+                (3, "three directors and the holders of Common Stock shall elect"),
+            ),
+        ),
+        (
+            "One director shall be elected by the holders of Series A Preferred. Three directors "
+            f"shall be elected by the holders of Common Stock. {INDEPENDENT_ONE}",
+            seats_of(
+                (3, "Series A Preferred. Three directors shall be elected"),
+                (3, "Three directors shall be elected by the holders of Common Stock"),
+            ),
+        ),
+        (
+            "One director shall be elected by the holders of Series A Preferred, three directors "
+            f"shall be elected by the holders of Common Stock. {INDEPENDENT_ONE}",
+            seats_of(
+                (3, "elected by the holders of Series A Preferred, three directors"),
+                (3, "three directors shall be elected by the holders of Common Stock"),
+            ),
+        ),
+        (
+            f"{PREFERRED_TWO} {COMMON_ONE} One director is independent. Two directors live "
+            "in Ohio.",
+            board_reply(
+                (2, "Preferred Stock elect two directors"),
+                (1, "Common Stock elect one director"),
+                (2, "independent. Two directors"),
+            ),
+        ),
+    ],
+)
+def test_a_quote_across_two_statements_needs_review(block, reply):
+    assert_held(BC, block, reply)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "The Board shall have five directors, including those elected by the holders of "
+            "Preferred Stock.",
+            "five directors, including those elected by the holders of Preferred Stock",
+        ),
+        (
+            "Five directors, a majority of whom are elected by the holders of Preferred Stock.",
+            "Five directors, a majority of whom are elected by the holders of Preferred Stock",
+        ),
+        (
+            "Five directors, some of whom are elected by the holders of Preferred Stock.",
+            "Five directors, some of whom are elected by the holders of Preferred Stock",
+        ),
+        (
+            "The holders of Preferred Stock elect a majority of the five directors.",
+            "Preferred Stock elect a majority of the five directors",
+        ),
+        (
+            "A majority of five directors is elected by the holders of Preferred Stock.",
+            "five directors is elected by the holders of Preferred Stock",
+        ),
+    ],
+)
+def test_the_board_size_is_not_a_seat_count(sentence, quote):
+    assert_held(BC, seat_block(sentence), seats_of((5, quote)))
+
+
+def test_the_board_size_is_not_an_independent_seat_count():
+    block = f"{PREFERRED_TWO} {COMMON_ONE} Five directors, a majority of whom are independent."
+    reply = seats_of((2, "Preferred Stock elect two directors"))
+    reply["independent_seats"] = quoted(5, "Five directors, a majority of whom are independent")
+    assert_held(BC, block, reply)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "Two directors shall be elected by the holders of a majority of the Preferred Stock.",
+            "Two directors shall be elected by the holders of a majority of the Preferred Stock",
+        ),
+        (
+            "Two members of the Board, each of whom shall be elected by the holders of Preferred "
+            "Stock.",
+            "Two members of the Board, each of whom shall be elected by the holders of Preferred",
+        ),
+        (
+            "The holders of Preferred Stock, exclusively and as a separate class, shall be "
+            "entitled to elect to the Board two (2) directors.",
+            "Preferred Stock, exclusively and as a separate class, shall be entitled to elect to "
+            "the Board two (2) directors",
+        ),
+        (
+            "The holders of Preferred Stock have the right to designate two directors.",
+            "holders of Preferred Stock have the right to designate two directors",
+        ),
+        (
+            "Two directors to be nominated and elected by the holders of Preferred Stock.",
+            "Two directors to be nominated and elected by the holders of Preferred Stock",
+        ),
+    ],
+)
+def test_common_wording_of_a_seat_count_is_scored(sentence, quote):
+    assert_scored(BC, seat_block(sentence), seats_of((2, quote)), 20)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "value", "quote"),
+    [
+        (
+            "The holders of Preferred Stock shall not be entitled to elect three directors.",
+            3,
+            "Preferred Stock shall not be entitled to elect three directors",
+        ),
+        (
+            "In no event shall the holders of Preferred Stock elect three directors.",
+            3,
+            "Preferred Stock elect three directors",
+        ),
+        (
+            "Three directors shall never be elected by the holders of Preferred Stock.",
+            3,
+            "Three directors shall never be elected by the holders of Preferred Stock",
+        ),
+        *(
+            (
+                f"The holders of Preferred Stock elect {words} directors.",
+                2,
+                f"Preferred Stock elect {words} directors",
+            )
+            for words in (
+                "more than two",
+                "fewer than two",
+                "less than two",
+                "as many as two",
+                "all but two",
+                "not to exceed two",
+                "a maximum of two",
+                "two or more",
+                "two (3)",
+            )
+        ),
+        (
+            "The holders of Preferred Stock elect two directors or more.",
+            2,
+            "Preferred Stock elect two directors",
+        ),
+        (
+            "The holders of Preferred Stock elect two directors at most.",
+            2,
+            "Preferred Stock elect two directors",
+        ),
+        (
+            "No Preferred Stock director may be removed without cause.",
+            0,
+            "No Preferred Stock director",
+        ),
+    ],
+)
+def test_a_negated_or_open_ended_seat_count_needs_review(sentence, value, quote):
+    assert_held(BC, seat_block(sentence), seats_of((value, quote)))
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        ("No common director may be removed without cause.", "No common director"),
+        ("No common director may be removed without cause.", "No common director may be removed"),
+        ("No common director has been elected yet.", "No common director"),
+        ("No common directors shall be elected without consent.", "No common directors"),
+    ],
+)
+def test_a_rule_about_common_directors_does_not_state_zero_seats(sentence, quote):
+    block = seat_block("The holders of Preferred Stock elect three directors.", sentence)
+    assert_held(BC, block, seats_of((3, "Preferred Stock elect three directors"), (0, quote)))
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        ("There are no common directors.", "no common directors"),
+        (
+            "No directors shall be elected by the holders of Common Stock.",
+            "No directors shall be elected by the holders of Common Stock",
+        ),
+        (
+            "The holders of Common Stock have no right to elect directors.",
+            "Common Stock have no right to elect directors",
+        ),
+    ],
+)
+def test_a_clear_statement_of_zero_common_seats_is_scored(sentence, quote):
+    block = seat_block("The holders of Preferred Stock elect three directors.", sentence)
+    reply = seats_of((3, "Preferred Stock elect three directors"), (0, quote))
+    assert_scored(BC, block, reply, 45)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "The holders of Common Stock and any other class of voting stock, voting together as a "
+            "single class, shall elect two directors.",
+            "Common Stock and any other class of voting stock, voting together as a single class, "
+            "shall elect two directors",
+        ),
+        (
+            "Two directors shall be elected by the holders of Common Stock, voting with the "
+            "holders of Preferred Stock as a single class.",
+            "Two directors shall be elected by the holders of Common Stock",
+        ),
+        (
+            "Two directors shall be elected by the holders of Common Stock and Preferred Stock, "
+            "voting together as a single class.",
+            "Two directors shall be elected by the holders of Common Stock",
+        ),
+        (
+            "The holders of Preferred Stock, the holders of Common Stock, voting together as a "
+            "single class, shall elect two directors.",
+            "Common Stock, voting together as a single class, shall elect two directors",
+        ),
+        (
+            "The holders of Common Stock shall elect two directors, voting together with all other "
+            "stockholders.",
+            "Common Stock shall elect two directors",
+        ),
+    ],
+)
+def test_jointly_elected_seats_are_not_common_seats(sentence, quote):
+    reply = seats_of((2, "Preferred Stock elect two directors"), (2, quote))
+    assert_held(BC, seat_block(PREFERRED_TWO, sentence), reply)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "Two directors shall be elected by the holders of Preferred Stock and any other class "
+            "of voting stock.",
+            "Two directors shall be elected by the holders of Preferred Stock",
+        ),
+        (
+            "The holders of Preferred Stock, voting together with the holders of the Corporation's "
+            "Common Stock, elect two directors.",
+            "Preferred Stock, voting together with the holders of the Corporation's Common Stock, "
+            "elect two directors",
+        ),
+    ],
+)
+def test_jointly_elected_seats_are_not_investor_seats(sentence, quote):
+    assert_held(BC, seat_block(sentence), seats_of((2, quote)))
+
+
+@pytest.mark.parametrize(
+    ("investor", "common"),
+    [
+        (
+            "holders of Preferred Stock, voting together as a single class, elect two directors",
+            "holders of Common Stock, voting as a single class, elect two directors",
+        ),
+        (
+            "holders of Series A Preferred and any other series of Preferred Stock, voting "
+            "together as a single class, elect two directors",
+            "holders of Common Stock, voting separately and not together with any other class, "
+            "elect two directors",
+        ),
+    ],
+)
+@pytest.mark.parametrize("joined", [". The ", ", and the "])
+def test_a_class_that_votes_alone_is_scored(investor, common, joined):
+    block = f"The {investor}{joined}{common}. {INDEPENDENT_ONE}"
+    assert_scored(BC, block, seats_of((2, investor), (2, common)), 20)
