@@ -154,11 +154,13 @@ def run_slice(
             )
 
         stated = clause.model_dump(mode="json")
-        source = {
+        source: dict[str, Any] = {
             "content_hash": parsed.document.content_hash,
             "variant": deps.variant.value,
             "clauses": len(clauses),
         }
+        if ocr_notes:
+            source["notes"] = list(ocr_notes)
         record("extract", source, stated, clause.status)
         if clause.status is not Status.ok:
             quotes = tuple(
