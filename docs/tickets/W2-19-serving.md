@@ -19,6 +19,9 @@ From `docs/arhitecture.md`, read only: §7.2.
 ## Rules
 
 - Check the vLLM documentation for current flags. Pin the image and model revisions.
+  - **Exception: the OCR models are not pinned by revision.** PaddleX 3.8 downloads them itself and has no setting for the revision.
+  - The risk: a fresh `paddlex-cache` volume gets the version that is published that day. A changed model can read a key number differently, and nothing reports that the model changed.
+  - Settle this when the servers first run on the 5090. One way is to download the models at a chosen revision and point `model_dir` in the pipeline at them.
 - Set `--gpu-memory-utilization` for each server so the total stays within the 32 GB of the RTX 5090, with at least 3 GB free while OCR runs.
 - Bind ports to `127.0.0.1`, like the existing `docker-compose.yml`.
 - It must start with no adapters, because the slice needs the untuned model before LoRA A exists.
