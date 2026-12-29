@@ -35,6 +35,7 @@ from tarot.schemas.ocr import Comparison, OcrReading
 from tarot.schemas.status import AttributeConflict
 from tarot.slice.run import run_slice
 
+pytestmark = pytest.mark.usefixtures("pdf_reader")
 TEXT = "Holders of Series A Preferred receive 1.5x the original issue price before any payment."
 
 
