@@ -1,0 +1,463 @@
+import json
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import httpx
+import pytest
+from pydantic import ValidationError
+from test_mcp_server import call, make_deps, refusal
+from test_slice import ONE_X, ONE_X_REPLY, FilingWithFakeModel, quoted
+
+from tarot import traces
+from tarot.ingest.parse import parse_and_store
+from tarot.ingest.second_reader import PageReading
+from tarot.llm import LlmClient
+from tarot.schemas import DocumentSource, Page, PageEngine, Span, Status, TraceRecord
+from tarot.schemas.deal import DealTerm, DealTermName
+from tarot.slice.deal import DealRejected, extract_deal, supply, typed_value
+
+FULL = """TERM SHEET
+Company: Acme Robotics, Inc.
+Round: Series A Preferred Stock financing
+Investment Amount: $2,000,000 in new money
+Pre-Money Valuation: $8,000,000 on a fully diluted basis
+Post-Money Valuation: $10,000,000 at closing
+Price Per Share: $1.25 for each share
+Shares sold at closing: 1,600,000 shares of new stock
+Fully Diluted Shares: 8,000,000 in total
+"""
+REPLY = {
+    "company_name": quoted("Acme Robotics, Inc.", "Company: Acme Robotics, Inc."),
+    "round": quoted("Series A", "Round: Series A"),
+    "series": quoted("Series A", "Series A Preferred Stock"),
+    "invested": quoted("2000000", "Investment Amount: $2,000,000"),
+    "pre_money": quoted("8000000", "Pre-Money Valuation: $8,000,000"),
+    "post_money": quoted("10000000", "Post-Money Valuation: $10,000,000"),
+    "share_price": quoted("1.25", "Price Per Share: $1.25"),
+    "shares_purchased": quoted("1600000", "Shares sold at closing: 1,600,000 shares"),
+    "fully_diluted_shares": quoted("8000000", "Fully Diluted Shares: 8,000,000"),
+}
+VALUATIONS = ("pre_money", "post_money")
+
+
+class Chunk:
+    def __init__(self, text, start):
+        self.text, self.span = text, Span(start=start, end=start + len(text))
+
+
+def model(*replies):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        reply = replies[min(len(requests), len(replies)) - 1]
+        content = reply if isinstance(reply, str) else json.dumps(reply)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return LlmClient(httpx.Client(transport=httpx.MockTransport(handler))), requests
+
+
+def read(text, *replies, pages=(), read_again=None):
+    client, requests = model(*replies)
+    deal, readings = extract_deal(
+        text,
+        [Chunk(text, 0)],
+        document_id="d",
+        client=client,
+        count_tokens=lambda t: len(t.split()),
+        pages=pages,
+        read_again=read_again,
+    )
+    return deal, readings, requests
+
+
+def without(text, reply, *names):
+    lines = {"pre_money": "Pre-Money", "post_money": "Post-Money", "invested": "Investment"}
+    kept = [x for x in text.splitlines() if not any(x.startswith(lines[n]) for n in names)]
+    return "\n".join(kept) + "\n", {k: v for k, v in reply.items() if k not in names}
+
+
+def test_a_full_term_sheet_gives_every_term_with_its_quote():
+    deal, _, requests = read(FULL, REPLY)
+
+    assert (deal.status, deal.missing, deal.conflict) == (Status.ok, (), None)
+    assert deal.ownership == Decimal("0.2")
+    for name, term in deal.terms.items():
+        assert term.status is Status.ok
+        assert term.stated.value == REPLY[name]["value"]
+        assert term.stated.evidence.is_verbatim(FULL)
+        assert not term.user_supplied
+    assert deal.terms["invested"].stated.currency == "USD"
+    assert deal.terms["shares_purchased"].stated.currency is None
+    assert len(requests) == 1
+
+
+def test_no_valuation_is_listed_as_missing_and_ownership_is_not_computed():
+    deal, _, _ = read(*without(FULL, REPLY, *VALUATIONS))
+    assert deal.missing == VALUATIONS
+    assert deal.status is Status.missing_evidence
+    assert (deal.ownership, deal.ownership_reason) == (None, "the valuation is not stated")
+
+
+@pytest.mark.parametrize(
+    "written", ["$5 million", "$5,000,000", "US$5.0M", "USD 5,000,000", "5 million dollars"]
+)
+def test_the_same_amount_written_in_different_ways(written):
+    text = f"Investment Amount: {written} at closing\n"
+    reply = {"invested": quoted("5000000", f"Investment Amount: {written}")}
+    stated = read(text, reply)[0].terms["invested"].stated
+    assert (stated.value, stated.currency) == ("5000000", "USD")
+
+
+def test_an_amount_written_in_words_and_digits_is_one_amount():
+    quote = "Investment Amount: Five Million Dollars ($5,000,000)"
+    deal, _, _ = read(f"{quote}\n", {"invested": quoted("5000000", quote)})
+    assert deal.terms["invested"].stated.value == "5000000"
+
+
+def test_disagreeing_numbers_are_a_conflict_until_one_is_corrected():
+    text = FULL.replace("$10,000,000", "$11,000,000")
+    reply = REPLY | {"post_money": quoted("11000000", "Post-Money Valuation: $11,000,000")}
+    deal, _, _ = read(text, reply)
+
+    assert deal.status is Status.conflict_detected
+    assert deal.conflict.stated_post_money == Decimal(11_000_000)
+    assert deal.conflict.computed_post_money == Decimal(10_000_000)
+    assert deal.missing == ("invested", "pre_money", "post_money")
+    assert deal.ownership is None
+    fixed = supply(deal, [("post_money", typed_value(deal, "post_money", "10000000", None))])
+    assert (fixed.status, fixed.conflict, fixed.missing) == (Status.ok, None, ())
+    assert fixed.ownership == Decimal("0.2")
+    kept = supply(deal, [("post_money", typed_value(deal, "post_money", "11000000", None))])
+    assert kept.status is Status.conflict_detected
+
+
+@pytest.mark.parametrize(
+    ("pre", "invested", "post", "status"),
+    [
+        ("$8M", "$2.4M", "$10M", Status.ok),
+        ("$8M", "$2.5M", "$10M", Status.ok),
+        ("$8M", "$2.6M", "$10M", Status.conflict_detected),
+        ("$8.0M", "$2.4M", "$10.0M", Status.conflict_detected),
+        ("$8,000,000", "$2,000,000", "$10,000,001", Status.conflict_detected),
+    ],
+)
+def test_only_rounding_in_the_last_stated_digit_is_allowed(pre, invested, post, status):
+    written = {
+        "pre_money": f"Pre-Money: {pre}",
+        "invested": f"Investment: {invested}",
+        "post_money": f"Post-Money: {post}",
+    }
+    reply = {n: quoted(q.split("$")[1].replace("M", " million"), q) for n, q in written.items()}
+    deal, _, _ = read("\n".join(written.values()) + "\n", reply)
+    found = Status.conflict_detected if deal.conflict else Status.ok
+    assert found is status
+
+
+def test_ownership_from_pre_money_and_the_invested_amount_is_exact():
+    deal, _, _ = read(*without(FULL, REPLY, "post_money"))
+    assert deal.ownership == Decimal("0.2")
+    assert deal.missing == ()
+
+
+def test_an_investment_above_the_post_money_valuation_gives_no_ownership():
+    text, reply = without(FULL, REPLY, "pre_money")
+    text = text.replace("$2,000,000", "$12,000,000")
+    reply["invested"] = quoted("12000000", "Investment Amount: $12,000,000")
+    deal, _, _ = read(text, reply)
+    assert deal.ownership is None
+    assert deal.status is Status.needs_review
+    assert deal.missing == ("invested", "post_money")
+
+
+@pytest.mark.parametrize("replies", [{}, {"pre_money": quoted("8000000", "Valuation: $8,000,000")}])
+def test_a_plain_valuation_needs_review_and_can_be_named_by_the_user(replies):
+    text = "Investment Amount: $2,000,000\nValuation: $8,000,000\n"
+    reply = {"invested": quoted("2000000", "Investment Amount: $2,000,000")} | replies
+    deal, _, _ = read(text, reply)
+
+    for name in VALUATIONS:
+        assert deal.terms[name].status is Status.needs_review
+        assert "pre-money or post-money" in deal.terms[name].reason
+        assert name in deal.missing
+    assert deal.ownership is None
+    named = supply(deal, [("pre_money", typed_value(deal, "pre_money", "8000000", None))])
+    assert named.terms["pre_money"].stated.evidence.is_verbatim(text)
+    assert not named.terms["pre_money"].user_supplied
+    assert named.ownership == Decimal("0.2")
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "quote"),
+    [
+        ("invested", "500000", "Investment Amount: $5,000,000"),
+        ("invested", "5000", "Investment Amount: $5,000"),
+        ("invested", "5000000", "Investment Amount: up to $5,000,000"),
+        ("invested", "3000000", "Investment Amount: $3,000,000"),
+        ("invested", "8000000", "Pre-Money Valuation: $8,000,000"),
+        ("invested", "20", "Investment Amount: 20%"),
+        ("post_money", "8000000", "Pre-Money Valuation: $8,000,000"),
+        ("pre_money", "8000000", "$8,000,000"),
+        ("pre_money", "8000000", "Pre-Money Valuation: $8,000,000 or $9,000,000"),
+        ("share_price", "2.5", "Conversion price per share: $2.50"),
+        ("shares_purchased", "1600000", "Shares sold: $1,600,000"),
+        ("shares_purchased", "15", "Shares sold: 1.5 shares"),
+        ("company_name", "the Company", "the Company"),
+        ("company_name", "Beta LLC", "Company: Acme"),
+        ("company_name", "Big Ventures LP", "Big Ventures LP"),
+        ("invested", "1000000", "aggregate of $1,000,000 of notes"),
+        ("invested", "25000", "aggregate costs of $25,000"),
+        ("share_price", "0.0001", "par value $0.0001 per share"),
+        ("round", "Growth", "Round: Growth"),
+        ("invested", "5000000", "not in the text"),
+    ],
+)
+def test_a_quote_that_does_not_state_its_value_needs_review(name, value, quote):
+    text = (
+        "Investment Amount: $5,000,000\nInvestment Amount: up to $5,000,000\n"
+        "Investment Amount: $3,000,000 to $4,000,000\nInvestment Amount: 20%\n"
+        "Pre-Money Valuation: $8,000,000 or $9,000,000\nConversion price per share: $2.50\n"
+        "Shares sold: $1,600,000\nShares sold: 1.5 shares\nCompany: Acme\nthe Company\n"
+        "Round: Growth\nInvestor: Big Ventures LP, lead investor in the Company\n"
+        "An aggregate of $1,000,000 of notes will convert\nThe Company pays aggregate costs of "
+        "$25,000\npar value $0.0001 per share\n"
+    )
+    deal, _, requests = read(text, {name: quoted(value, quote)})
+    assert deal.terms[name].status is Status.needs_review
+    assert deal.terms[name].reason
+    assert len(requests) == 2
+
+
+def test_a_wrong_reply_is_corrected_once():
+    wrong = REPLY | {"invested": quoted("200000", "Investment Amount: $2,000,000")}
+    deal, _, requests = read(FULL, wrong, REPLY)
+    assert deal.status is Status.ok
+    assert "invested: the value is not the amount" in requests[1]["messages"][-1]["content"]
+
+
+def test_a_value_that_changes_between_replies_needs_review():
+    text = FULL + "Investment Amount: $3,000,000\n"
+    broken = {"round": quoted("x", "y")}
+    second = REPLY | {"invested": quoted("3000000", "Investment Amount: $3,000,000")}
+    deal, _, _ = read(text, REPLY | broken, second)
+    assert deal.terms["invested"].status is Status.needs_review
+
+
+def test_an_unusable_reply_leaves_every_term_in_review():
+    deal, _, _ = read(FULL, "not json")
+    assert {term.status for term in deal.terms.values()} == {Status.needs_review}
+
+
+def test_two_parts_of_a_long_document_that_disagree_are_a_conflict():
+    first = "Investment Amount: $2,000,000\n"
+    second = "Investment Amount: $3,000,000\n"
+    text = first + second
+    client, _ = model(
+        {"invested": quoted("2000000", first.strip())},
+        {"invested": quoted("3000000", second.strip())},
+    )
+    deal, _ = extract_deal(
+        text,
+        [Chunk(first, 0), Chunk(second, len(first))],
+        document_id="d",
+        client=client,
+        count_tokens=lambda _: 2000,
+    )
+    term = deal.terms["invested"]
+    assert term.status is Status.conflict_detected
+    assert [c.value for c in term.candidates] == ["2000000", "3000000"]
+    chosen = supply(deal, [("invested", typed_value(deal, "invested", "3000000", "USD"))])
+    assert chosen.terms["invested"].stated.evidence.quote == second.strip()
+
+
+def test_another_currency_is_shown_as_stated():
+    text = FULL.replace("$", "\u20ac")
+    reply = json.loads(json.dumps(REPLY, ensure_ascii=False).replace("$", "\u20ac"))
+    deal, _, _ = read(text, reply)
+    assert deal.terms["invested"].stated.currency == "EUR"
+    assert deal.terms["invested"].stated.value == "2000000"
+    assert deal.ownership == Decimal("0.2")
+
+
+def test_amounts_in_two_currencies_give_no_ownership():
+    text, reply = without(FULL, REPLY, "post_money")
+    text = text.replace("Amount: $", "Amount: \u20ac")
+    reply["invested"] = quoted("2000000", "Investment Amount: \u20ac2,000,000")
+    deal, _, _ = read(text, reply)
+    assert deal.ownership is None
+    assert "different currencies" in deal.ownership_reason
+
+
+@pytest.mark.parametrize(
+    ("again", "status"),
+    [
+        (FULL, Status.ok),
+        (FULL.replace("$2,000,000", "$7,000,000"), Status.needs_review),
+        (None, Status.needs_review),
+    ],
+)
+def test_a_number_from_a_scanned_page_is_read_twice(again, status):
+    page = Page(
+        number=1,
+        engine=PageEngine.paddleocr_vl,
+        span=Span(start=0, end=len(FULL)),
+        image="a" * 64 + "-page-1.png",
+    )
+    reader = None if again is None else lambda image: PageReading(text=again)
+    deal, readings, _ = read(FULL, REPLY, pages=(page,), read_again=reader)
+    assert deal.terms["invested"].status is status
+    assert deal.terms["company_name"].status is Status.ok
+    assert bool(readings) is (again is not None)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "currency", "message"),
+    [
+        ("invested", "a lot", None, "must be one amount"),
+        ("invested", "0", "USD", "must be one amount above zero"),
+        ("invested", "-5", "USD", "must be one amount above zero"),
+        ("invested", "$5", "EUR", "written in USD, not in EUR"),
+        ("invested", "5", "XXX", "not a known currency"),
+        ("invested", "5", None, "say which currency"),
+        ("shares_purchased", "1.5", None, "whole number"),
+        ("company_name", "  ", None, "must not be blank"),
+    ],
+)
+def test_a_typed_value_that_is_refused(name, value, currency, message):
+    deal, _, _ = read("Nothing here.\n", {})
+    with pytest.raises(DealRejected, match=message):
+        typed_value(deal, DealTermName(name), value, currency)
+
+
+def test_a_term_that_is_not_in_doubt_cannot_be_changed():
+    deal, _, _ = read(FULL, REPLY)
+    with pytest.raises(DealRejected, match="not in doubt"):
+        supply(deal, [("invested", typed_value(deal, "invested", "3000000", None))])
+
+
+def test_a_term_must_say_where_its_value_comes_from():
+    typed = {"value": "5", "currency": "USD"}
+    with pytest.raises(ValidationError, match="has a quote unless"):
+        DealTerm(status="ok", stated=typed)
+    with pytest.raises(ValidationError, match="if and only if it is ok"):
+        DealTerm(status="needs_review", stated=typed, user_supplied=True)
+
+
+RUN = {"document_id": "d", "run_id": "r1"}
+
+
+def stored(tmp_path, text, reply):
+    deps = make_deps(tmp_path)
+    (tmp_path / "d.txt").write_text(text)
+    parse_and_store(deps.store, tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    deps.llm, _ = model(reply)
+    return deps
+
+
+def test_tools_extract_and_then_record_what_the_user_types(tmp_path):
+    text, reply = without(FULL, REPLY, *VALUATIONS)
+    deps = stored(tmp_path, text, reply)
+    first = call(deps, "extract_deal_terms", **RUN).structured_content["deal"]
+    assert first["missing"] == [*VALUATIONS]
+
+    typed = {"name": "post_money", "value": "10000000"}
+    second = call(deps, "supply_deal_term", **RUN, **typed).structured_content["deal"]
+    assert second["terms"]["post_money"]["user_supplied"] is True
+    assert second["terms"]["post_money"]["stated"]["currency"] == "USD"
+    assert second["ownership"] == "0.2"
+    last = call(deps, "supply_deal_term", **RUN, name="post_money", value="$20 million")
+    assert last.structured_content["deal"]["ownership"] == "0.1"
+    records = traces.read("r1", deps.runs)
+    assert [r.step for r in records] == [
+        "extract_deal_terms",
+        "supply_deal_term",
+        "supply_deal_term",
+    ]
+    assert records[0].output["deal"] == first
+    assert records[1].input == RUN | typed | {"currency": None}
+
+
+def test_a_refused_deal_value_logs_nothing(tmp_path):
+    deps = stored(tmp_path, FULL, REPLY)
+    assert "has no deal terms" in refusal(
+        stored_run(deps), "supply_deal_term", **RUN, name="invested", value="5"
+    )
+    call(deps, "extract_deal_terms", **RUN)
+    before = traces.read("r1", deps.runs)
+    for name, value in (("invested", "3000000"), ("exit_value", "5")):
+        assert call(deps, "supply_deal_term", **RUN, name=name, value=value).is_error
+    assert traces.read("r1", deps.runs) == before
+
+
+def stored_run(deps):
+    record = TraceRecord(
+        run_id="r1",
+        document_id="d",
+        step="note",
+        status=Status.ok,
+        input={},
+        output={},
+        created_at=datetime.now(UTC),
+    )
+    traces.append(record, deps.runs)
+    return deps
+
+
+def test_a_model_that_is_down_stores_nothing(tmp_path):
+    deps = stored(tmp_path, FULL, REPLY)
+
+    def down(request):
+        raise httpx.ConnectError("refused")
+
+    deps.llm = LlmClient(httpx.Client(transport=httpx.MockTransport(down)))
+    assert "language model is unavailable" in refusal(deps, "extract_deal_terms", **RUN)
+    assert not deps.runs.exists()
+
+
+CLAUSE = RUN | {"clause_id": "d/liquidation_preference/1", "exit_value": "10000000"}
+
+
+@pytest.mark.parametrize(
+    ("deal_text", "reply", "status", "reason"),
+    [
+        (*without(FULL, REPLY), "ok", None),
+        (
+            *without(FULL, REPLY, *VALUATIONS),
+            "missing_evidence",
+            "payout skipped: the valuation is not stated",
+        ),
+        (
+            *without(FULL, REPLY, "invested"),
+            "missing_evidence",
+            "payout skipped: the invested amount is not settled",
+        ),
+    ],
+)
+def test_the_payout_uses_the_deal_terms_or_says_why_not(tmp_path, deal_text, reply, status, reason):
+    sections = (ONE_X, "Section 9 Deal. Terms.\n" + deal_text)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, *sections)
+    filing.run()
+    filing.deps.llm, _ = model(reply)
+    before = call(filing.deps, "simulate_payout", **CLAUSE).structured_content
+    assert "this run has no deal terms" in before["reason"]
+    assert not call(filing.deps, "extract_deal_terms", **RUN).is_error
+
+    result = call(filing.deps, "simulate_payout", **CLAUSE).structured_content
+    assert (result["status"], result["reason"]) == (status, reason)
+    if status == "ok":
+        assert Decimal(result["result"]["payouts"]["Series A"]) == 2_000_000
+        used = traces.read("r1", filing.runs)[-1].input
+        assert (used["invested"], used["ownership"]) == ("2000000", "0.2")
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "quote"),
+    [
+        ("invested", "4000000", "aggregate purchase price of $4,000,000"),
+        ("pre_money", "20000000", "pre-money valuation of $20 million"),
+        ("company_name", "Acme, Inc.", "Acme, Inc., a Delaware corporation"),
+    ],
+)
+def test_wording_from_running_text_is_accepted(name, value, quote):
+    text = f"The parties agree on {quote} as described here.\n"
+    assert read(text, {name: quoted(value, quote)})[0].terms[name].stated.value == value
