@@ -71,6 +71,20 @@ def test_a_forecast_has_21_rising_quantiles_for_each_next_quarter():
     assert result.unit == "percent"
 
 
+def test_the_model_and_the_baseline_get_the_history_from_old_to_new(tmp_path):
+    seen = []
+
+    def model(values, horizon):
+        seen.append((list(values), horizon))
+        return fake_model(values, horizon)
+
+    values = {"2024-Q1": "9", "2025-Q1": "4", "2024-Q3": "2", "2024-Q2": "1", "2024-Q4": "3"}
+    path = write(tmp_path, *(row(quarter, value) for quarter, value in values.items()))
+    result = forecast_market("down_round_share", 6, model, path)
+    assert seen == [([9, 1, 2, 3, 4], 6)]
+    assert [q.seasonal_naive for q in result.quarters] == [1, 2, 3, 4, 1, 2]
+
+
 def test_two_runs_give_identical_output():
     first, second = (
         forecast_market("down_round_share", 4, fake_model, FIXTURE).model_dump_json()
@@ -81,6 +95,12 @@ def test_two_runs_give_identical_output():
 
 def test_an_unknown_series_gives_no_forecast():
     assert forecast_market("no_such_series", 4, fake_model, FIXTURE) is None
+
+
+@pytest.mark.parametrize(("horizon", "last"), [(1, "2026-Q1"), (40, "2035-Q4")])
+def test_the_shortest_and_the_longest_horizon_are_accepted(horizon, last):
+    quarters = forecast_market("down_round_share", horizon, fake_model, FIXTURE).quarters
+    assert (len(quarters), quarters[-1].quarter) == (horizon, last)
 
 
 @pytest.mark.parametrize("horizon", [0, -1, 41])
@@ -322,6 +342,31 @@ def test_a_local_copy_never_replaces_the_pinned_model(tmp_path, monkeypatch, kin
     local.rename(tmp_path / "elsewhere")
     timestral_forecaster()
     assert FakeTimestral.loaded is not None
+
+
+def test_the_adapter_returns_the_first_series_of_the_first_batch(monkeypatch):
+    asked = []
+    right, wrong = [[1.0, 2.0], [3.0, 4.0]], [[9.0, 9.0], [9.0, 9.0]]
+    quantiles = {
+        (0, 0): SimpleNamespace(tolist=lambda: right),
+        (0, 1): SimpleNamespace(tolist=lambda: wrong),
+        (1, 0): SimpleNamespace(tolist=lambda: wrong),
+    }
+
+    def forecast(context, horizon):
+        asked.append((context, horizon))
+        return SimpleNamespace(quantiles=quantiles)
+
+    class Model:
+        @staticmethod
+        def from_pretrained(name, **options):
+            return SimpleNamespace(quantile_levels=QUANTILE_LEVELS, forecast=forecast)
+
+    numpy = SimpleNamespace(asarray=lambda values, dtype: (list(values), dtype))
+    monkeypatch.setitem(sys.modules, "timestral", SimpleNamespace(TimestralForecaster=Model))
+    monkeypatch.setitem(sys.modules, "numpy", numpy)
+    assert timestral_forecaster()([5.0, 6.0, 7.0], 2) == right
+    assert asked == [(([5.0, 6.0, 7.0], "float32"), 2)]
 
 
 def forecasting_deps(tmp_path):
