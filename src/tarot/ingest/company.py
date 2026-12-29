@@ -521,7 +521,11 @@ def _class_errors(rows: Sequence[tuple[int, CapTableRow]]) -> list[RowError]:
     first: dict[str, tuple[int, CapTableRow]] = {}
     errors: list[RowError] = []
     for number, row in rows:
-        first_number, same_class = first.setdefault(row.share_class, (number, row))
+        name = row.share_class.strip().casefold()
+        first_number, same_class = first.setdefault(name, (number, row))
+        if row.share_class != same_class.share_class:
+            message = f"row {first_number} writes this class as {_short(same_class.share_class)!r}"
+            errors.append(RowError(row=number, column="share_class", message=message))
         errors += [
             RowError(row=number, column=column, message=f"row {first_number} has another value")
             for column, value, wanted in zip(

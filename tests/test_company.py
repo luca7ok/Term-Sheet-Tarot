@@ -145,6 +145,23 @@ def test_one_share_class_has_one_set_of_terms():
     assert rejected(lines(CAP_HEADER, PREFERRED, other), CAP) == [(3, "liquidation_multiple")]
 
 
+@pytest.mark.parametrize("name", ["Series A ", " Series A", "series a", "SERIES A"])
+def test_one_share_class_is_written_one_way(name):
+    same = PREFERRED.replace("Fund,Series A", f"Bo,{name}")
+    assert rejected(lines(CAP_HEADER, PREFERRED, same), CAP) == [(3, "share_class")]
+    other = same.replace(",3,1", ",3,2")
+    assert rejected(lines(CAP_HEADER, PREFERRED, other), CAP) == [
+        (3, "share_class"),
+        (3, "seniority_rank"),
+    ]
+
+
+def test_a_share_class_is_stored_as_written():
+    rows = (PREFERRED.replace("Series A", "Series A "), PREFERRED.replace("Series A", "Series A-1"))
+    table = parse(lines(CAP_HEADER, *rows), CAP)
+    assert [row.share_class for row in table.rows] == ["Series A ", "Series A-1"]
+
+
 @pytest.mark.parametrize(
     ("header", "place"),
     [
