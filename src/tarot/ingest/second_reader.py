@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from tarot.ingest.ocr import OcrReader, ocr_key_numbers, overlaps
-from tarot.schemas import Page, Span, Status
-from tarot.schemas.extraction import Evidence, ExtractedClause
+from tarot.schemas import Page, Span
+from tarot.schemas.extraction import Evidence, ExtractedClause, held_for_review
 from tarot.schemas.ocr import Comparison, OcrReading
 from tarot.slice.extract import _REFERENCE, _UNIT, _blank, _number_groups
 from tarot.slice.verify import _NOT_MONEY, _SERIES, _normalize
@@ -301,6 +301,6 @@ def compare_ocr_numbers(
         for reading in _readings(name, clause, document_text, pages, read_again)
     )
     notes = tuple(_note(r) for r in readings if r.comparison is not Comparison.agree)
-    if notes and clause.status is Status.ok:
-        clause = clause.model_copy(update={"status": Status.needs_review})
-    return clause, notes, readings
+    doubtful = {r.attribute for r in readings if r.comparison is not Comparison.agree}
+    reviewed = clause if clause.conflicts else held_for_review(clause, doubtful)
+    return reviewed, notes, readings

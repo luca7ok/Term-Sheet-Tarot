@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from tarot.schemas import Page, PageEngine, Span, Status
-from tarot.schemas.extraction import ExtractedClause
+from tarot.schemas import Page, PageEngine, Span
+from tarot.schemas.extraction import ExtractedClause, held_for_review
 
 DEFAULT_URL = "http://localhost:8080"
 TIMEOUT_SECONDS = 300
@@ -154,6 +154,4 @@ def review_ocr_numbers(
     if not read_once:
         return clause, ()
     note = f"Check by hand: {', '.join(read_once)} read from a scanned page by one OCR reader only"
-    if clause.status is not Status.ok:
-        return clause, (note,)
-    return clause.model_copy(update={"status": Status.needs_review}), (note,)
+    return held_for_review(clause, read_once), (note,)
