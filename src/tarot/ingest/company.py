@@ -7,7 +7,6 @@ import zipfile
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from difflib import get_close_matches
 from enum import StrEnum
 from itertools import chain, product
 from typing import Any, NamedTuple
@@ -329,8 +328,7 @@ def _suggest(missing: Sequence[str], unknown: Sequence[str]) -> dict[str, str]:
     suggested: dict[str, str] = {}
     for column in unknown:
         plain = re.sub(r"[^a-z0-9]+", "_", column.lower()).strip("_")
-        close = get_close_matches(plain, left, n=1, cutoff=0.75)
-        wanted = plain if plain in left else _ALIASES.get(plain) or (close[0] if close else None)
+        wanted = plain if plain in left else _ALIASES.get(plain)
         if wanted in left:
             suggested[column] = wanted
             left.remove(wanted)

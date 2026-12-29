@@ -209,6 +209,40 @@ def test_a_renamed_column_loads_only_with_the_confirmed_mapping():
 
 
 @pytest.mark.parametrize(
+    ("column", "header"),
+    [
+        ("participating", "Non-Participating"),
+        ("participating", "not participating"),
+        ("invested", "unvested"),
+        ("invested", "uninvested"),
+        ("shares", "sharez"),
+    ],
+)
+def test_a_column_that_only_looks_like_a_template_name_is_not_suggested(column, header):
+    with pytest.raises(CompanyDataRejected) as caught:
+        parse(lines(CAP_HEADER.replace(column, header), PREFERRED), CAP)
+    assert caught.value.suggested_mapping == {}
+
+
+@pytest.mark.parametrize(
+    ("column", "header"),
+    [
+        ("share_class", "Share Class"),
+        ("share_class", "Series"),
+        ("shares", "Number of shares"),
+        ("invested", "Amount Invested"),
+        ("liquidation_multiple", "Liquidation Preference"),
+        ("participating", "PARTICIPATING"),
+        ("seniority_rank", "Seniority"),
+    ],
+)
+def test_a_column_with_a_known_other_name_is_suggested(column, header):
+    with pytest.raises(CompanyDataRejected) as caught:
+        parse(lines(CAP_HEADER.replace(column, header), PREFERRED), CAP)
+    assert caught.value.suggested_mapping == {header: column}
+
+
+@pytest.mark.parametrize(
     ("mapping", "message"),
     [
         ({"Shareholder": "holder", "shares": "holder"}, "two columns would become 'holder'"),
