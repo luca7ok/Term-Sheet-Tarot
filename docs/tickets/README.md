@@ -35,7 +35,9 @@ If E2 is cut, precedent search (W2-11) is cut with it, and the 30 precedent ques
 
 ## Where to start
 
-Do these first, because most other work waits for them: W1-12, W1-13, W2-03 and W1-10. W2-03 and W1-10 both change `ingest_document`, so the one that merges second updates from `main` first.
+The GitHub issue of each open ticket shows who works on it and what still blocks it.
+
+Do these first, because most other work waits for them: W2-01, which the Wave 2 chain to the reading page needs, and W2-19, which most Wave 3 runs need. W1-15 and W1-16 finish Wave 1.
 
 People can start now on:
 
@@ -67,11 +69,11 @@ People can start now on:
 | [W1-07](W1-07-slice-cli.md) Run the liquidation preference slice end to end | done | W0-03, W1-04, W1-06, W1-09 |
 | [W1-08](W1-08-document-id-guard.md) Stop uploads from overwriting other documents | done | W0-01 |
 | [W1-09](W1-09-injection-screen.md) Screen uploads with Shieldstral and quarantine flagged files | done | W0-02, W1-08 |
-| [W1-10](W1-10-pdf-docx.md) Ingest digital PDF and DOCX files | ready-for-agent | W0-01, W1-09 |
-| [W1-11](W1-11-eval-harness.md) Build the evaluation harness and rerun E1 through it | ready-for-agent | W0-01 |
-| [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value | ready-for-agent | W1-03 |
-| [W1-13](W1-13-conflict-rules.md) Fix the unnamed-series and seniority conflict rules | ready-for-agent | W1-04 |
-| [W1-14](W1-14-unnumbered-headings.md) Find headings without numbers | ready-for-agent | none |
+| [W1-10](W1-10-pdf-docx.md) Ingest digital PDF and DOCX files | done | W0-01, W1-09 |
+| [W1-11](W1-11-eval-harness.md) Build the evaluation harness and rerun E1 through it | done | W0-01 |
+| [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value | done | W1-03 |
+| [W1-13](W1-13-conflict-rules.md) Fix the unnamed-series and seniority conflict rules | done | W1-04 |
+| [W1-14](W1-14-unnumbered-headings.md) Find headings without numbers | done | none |
 | [W1-15](W1-15-ocr-pages.md) Read scanned pages with OCR | ready-for-agent | W1-09, W1-10 |
 | [W1-16](W1-16-ocr-second-reader.md) Re-read key OCR numbers with a second engine | ready-for-agent | W1-12, W1-13, W1-15 |
 
@@ -81,7 +83,7 @@ People can start now on:
 | --- | --- | --- |
 | [W2-01](W2-01-rules-anti-dilution-board.md) Extract and score anti-dilution and board composition | ready-for-agent | W1-01, W1-04, W1-12, W1-13 |
 | [W2-02](W2-02-rules-drag-protective.md) Extract and score drag-along and protective provisions | ready-for-agent | W2-01 |
-| [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces | ready-for-agent | W0-03, W1-01, W1-02, W1-08 |
+| [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces | done | W0-03, W1-01, W1-02, W1-08 |
 | [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses` | ready-for-agent | W2-02, W2-03 |
 | [W2-05](W2-05-draw-spread.md) Draw the three-card spread | ready-for-agent | W1-05, W2-02, W2-03, W2-07 |
 | [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors | ready-for-agent | W0-02, W1-08 |
