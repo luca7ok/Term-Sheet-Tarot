@@ -1,5 +1,6 @@
 import csv
 import io
+import tracemalloc
 import zipfile
 from datetime import datetime
 from decimal import Decimal
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font
 from pydantic import ValidationError
 from test_mcp_server import call, make_deps, refusal
 
@@ -288,6 +290,175 @@ def test_an_unreadable_empty_or_too_large_file_is_rejected(data, suffix):
 def test_a_workbook_that_unpacks_too_large_is_rejected(monkeypatch):
     monkeypatch.setattr(company, "MAX_UNPACKED_BYTES", 1000)
     assert rejected(kpi_book(None), KPI, suffix=".xlsx") == [(1, "file")]
+
+
+SHEET = "xl/worksheets/sheet1.xml"
+END = b"</sheetData>"
+
+
+def patched(data, part, old, new):
+    out = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(data)) as before,
+        zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as after,
+    ):
+        for name in before.namelist():
+            content = before.read(name)
+            if name == part:
+                assert old in content
+                content = content.replace(old, new, 1)
+            after.writestr(name, content)
+    return out.getvalue()
+
+
+def after_the_rows(xml):
+    return patched(kpi_book(None), SHEET, END, END + xml)
+
+
+def merged(*refs):
+    ranges = b"".join(b'<mergeCell ref="%s"/>' % ref.encode() for ref in refs)
+    return after_the_rows(b"<mergeCells>" + ranges + b"</mergeCells>")
+
+
+def styled_far_away(book):
+    for sheet in [book.active, *(book.create_sheet() for _ in range(15))]:
+        sheet["AX5001"].font = Font(bold=True)
+
+
+def peak_megabytes(read):
+    tracemalloc.start()
+    try:
+        read()
+        return tracemalloc.get_traced_memory()[1] / 1e6
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        merged("A3:A1048576"),
+        merged("A3:B1048576"),
+        after_the_rows(b'<hyperlinks><hyperlink ref="A3:B1048576" location="x"/></hyperlinks>'),
+        kpi_book(styled_far_away),
+    ],
+    ids=["merged column", "merged columns", "linked columns", "sixteen sheets"],
+)
+def test_a_small_workbook_that_spans_many_cells_loads_in_little_memory(data):
+    assert len(data) < 20_000
+    assert peak_megabytes(lambda: parse(data, KPI, suffix=".xlsx")) < 100
+
+
+def with_rows(xml):
+    return patched(kpi_book(None), SHEET, END, xml + END)
+
+
+def many_strings(xml, cells=b""):
+    kind = b"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+    part = b'<Override PartName="/xl/sharedStrings.xml" ContentType="' + kind + b'"/></Types>'
+    out = io.BytesIO(patched(with_rows(cells), "[Content_Types].xml", b"</Types>", part))
+    with zipfile.ZipFile(out, "a", zipfile.ZIP_DEFLATED) as book:
+        book.writestr("xl/sharedStrings.xml", STRINGS + xml + b"</sst>")
+    return out.getvalue()
+
+
+STRINGS = b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+REPEATED = b"".join(
+    b'<row r="%d"><c r="F%d" t="s"><v>0</v></c></row>' % (row, row) for row in range(3, 1003)
+)
+LONG_TAG = b'<row r="3"><c ' + b" ".join(b'a%d=""' % i for i in range(20_000)) + b"/></row>"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        with_rows(b"<row>" + b"<c/>" * 500_000 + b"</row>"),
+        with_rows(b"<row>" + b"<v/>" * 500_000 + b"</row>"),
+        with_rows(b"<row><c>" + b"<v/>" * 500_000 + b"</c></row>"),
+        with_rows(b"<row/>" * 2_000_000),
+        with_rows(b'<row r="999999999999"/>'),
+        with_rows(LONG_TAG),
+        patched(kpi_book(None), "xl/styles.xml", b"</cellXfs>", b"<xf/>" * 500_000 + b"</cellXfs>"),
+        many_strings(b"<si/>" * 500_000),
+        many_strings(b"<si><t>" + b"a" * 1_000_000 + b"</t></si>", REPEATED),
+        patched(merged(*["A3:AX5001"] * 1000), SHEET, END, b'<row r="5001"><c/></row>' + END),
+        kpi_book(lambda book: [book.create_sheet() for _ in range(company.MAX_SHEETS)]),
+        patched(kpi_book(None), SHEET, b"<worksheet", b"<!DOCTYPE x []><worksheet"),
+    ],
+    ids=[
+        "cells",
+        "values in a row",
+        "values in a cell",
+        "rows",
+        "a far row number",
+        "a long tag",
+        "styles",
+        "strings",
+        "one long string in many cells",
+        "overlapping merges",
+        "sheets",
+        "a document type",
+    ],
+)
+def test_a_small_workbook_that_would_need_much_memory_is_refused(data):
+    assert len(data) < 200_000
+    places = []
+    peak = peak_megabytes(lambda: places.extend(rejected(data, KPI, suffix=".xlsx")))
+    assert places == [(1, "file")]
+    assert peak < 100
+
+
+@pytest.mark.parametrize("cell", ["AY2", "A5002", "AY5002"])
+def test_a_cell_past_the_limits_is_refused_and_never_dropped(cell):
+    data = kpi_book(lambda book: book.active.__setitem__(cell, "oops"))
+    assert rejected(data, KPI, suffix=".xlsx") == [(1, "file")]
+    inside = read_grid(kpi_book(lambda book: book.active.__setitem__("AX5001", "oops")), ".xlsx")
+    assert (len(inside), len(inside[-1]), inside[-1][-1]) == (5001, 50, "oops")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        b'<row r="3"><c r="F3"><v>1</v></c><c r="A3"/></row>',
+        b'<row r="2"><c r="F2"><v>1</v></c></row>',
+        b'<row r="3"><c r="F4"><v>1</v></c></row>',
+    ],
+    ids=["cells out of order", "a row twice", "a cell of another row"],
+)
+def test_a_workbook_with_contradicting_places_is_refused(rows):
+    assert rejected(with_rows(rows), KPI, suffix=".xlsx") == [(1, "file")]
+
+
+def test_a_full_sheet_with_styles_and_merged_cells_beside_the_table_loads():
+    def change(book):
+        sheet = book.active
+        for row in months(5000 - 1)[1:]:
+            sheet.append([typed(cell) for cell in row.split(",")])
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        sheet.merge_cells("G1:J3")
+        sheet.column_dimensions["A"].width = 30
+        book.create_sheet("Notes")["A1"].font = Font(bold=True)
+
+    data = xlsx([KPI_HEADER.split(","), [typed(cell) for cell in months(1)[0].split(",")]], change)
+    trailing = patched(data, SHEET, END, b'<row r="1048576" ht="12.8"/>' + END)
+    series = parse(trailing, KPI, suffix=".xlsx")
+    assert (len(series.months), series.months[-1].cash) == (4999, 1000 - 4998)
+
+
+def test_a_merged_title_above_the_table_is_rejected_with_its_place():
+    def change(book):
+        book.active.insert_rows(1)
+        book.active["A1"] = "Acme KPIs"
+        book.active.merge_cells("A1:D1")
+
+    places = rejected(kpi_book(change), KPI, suffix=".xlsx")
+    assert (1, "Acme KPIs") in places
+    assert (1, "month") in places
+
+
+def test_a_value_hidden_under_a_merged_cell_is_not_loaded():
+    assert rejected(merged("C2:D2"), KPI, suffix=".xlsx") == [(2, "cash")]
 
 
 def test_a_byte_order_mark_and_empty_lines_at_the_end_are_fine():
