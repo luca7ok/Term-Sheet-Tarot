@@ -74,11 +74,17 @@ def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
             (folder / page.image).write_bytes(parsed.page_images[page.number])
 
 
+def _allows_cpu(setting: str) -> bool:
+    if setting not in ("0", "1"):
+        raise ValueError(f"TAROT_EMBED_ALLOW_CPU must be 0 or 1, not {setting!r}")
+    return setting == "1"
+
+
 def default_deps() -> Deps:
     return Deps(
         Store(Path(os.environ.get("TAROT_DB", "data/tarot.db"))),
         QdrantClient(url=os.environ.get("QDRANT_URL", "http://localhost:6333")),
-        qwen_embedder(),
+        qwen_embedder(allow_cpu=_allows_cpu(os.environ.get("TAROT_EMBED_ALLOW_CPU", "0"))),
         qwen_token_counter(),
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
