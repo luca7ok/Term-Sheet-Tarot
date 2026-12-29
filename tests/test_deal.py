@@ -633,6 +633,10 @@ def test_a_currency_just_after_the_quote_counts():
         ("Target Investment Amount: $5,000,000", "Investment Amount: $5,000,000"),
         ("The Investors will invest up to\n$5,000,000 in financing", "$5,000,000 in financing"),
         ("The Investors will invest up\nto $5,000,000 in financing", "$5,000,000 in financing"),
+        (
+            "The Investors will invest up to\nFive Million Dollars ($5,000,000) in financing",
+            "Five Million Dollars ($5,000,000) in financing",
+        ),
         ("Invest approx.\nUSD 5,000,000 in financing", "USD 5,000,000 in financing"),
         ("Invest an amount not to exceed\n\n$5,000,000 in financing", "$5,000,000 in financing"),
     ],
@@ -1354,19 +1358,27 @@ def test_a_new_extraction_lists_the_values_that_no_longer_count(tmp_path):
     assert call(deps, "extract_deal_terms", **RUN).structured_content["dropped"] == []
 
 
-def test_a_stored_deal_value_that_is_no_longer_valid_names_the_way_out(tmp_path):
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [('"8,000,000"', '"8.000.000"'), ('"name":"pre_money"', '"name":"invested"')],
+)
+def test_a_stored_deal_value_that_is_no_longer_valid_names_the_way_out(tmp_path, before, after):
     text, reply = without(FULL, REPLY, *VALUATIONS)
-    deps = stored(tmp_path, text, reply)
-    call(deps, "extract_deal_terms", **RUN)
+    filing = payout_filing(tmp_path, text, reply)
+    call(filing.deps, "extract_deal_terms", **RUN)
     typed = {"name": "pre_money", "value": "8,000,000", "currency": "USD"}
-    call(deps, "supply_deal_term", **RUN, **typed)
-    path = deps.runs / "r1" / "trace.jsonl"
-    path.write_text(path.read_text().replace('"8,000,000"', '"8.000.000"'))
+    call(filing.deps, "supply_deal_term", **RUN, **typed)
+    path = filing.runs / "r1" / "trace.jsonl"
+    assert before in path.read_text()
+    path.write_text(path.read_text().replace(before, after))
 
-    message = "extract the deal terms again"
-    assert message in refusal(deps, "supply_deal_term", **RUN, name="post_money", value="$1")
-    again = call(deps, "extract_deal_terms", **RUN).structured_content
-    assert again["dropped"] == [typed | {"value": "8.000.000"}]
+    message = "no longer valid"
+    other = {"name": "post_money", "value": "$1"}
+    assert message in refusal(filing.deps, "supply_deal_term", **RUN, **other)
+    assert message in refusal(filing.deps, "simulate_payout", **CLAUSE)
+    again = call(filing.deps, "extract_deal_terms", **RUN).structured_content
+    [dropped] = again["dropped"]
+    assert dropped == json.loads(json.dumps(typed, separators=(",", ":")).replace(before, after))
 
 
 @pytest.mark.parametrize("name", ["shares_purchased", "fully_diluted_shares"])
@@ -1409,3 +1421,18 @@ def test_deleting_the_document_deletes_what_the_user_typed(tmp_path):
     assert holding("12345678") == ["trace.jsonl"]
     assert call(deps, "delete_document", document_id="d").structured_content["status"] == "deleted"
     assert holding("12345678") == holding("12,345,678") == holding("Acme Robotics") == []
+
+
+@pytest.mark.parametrize("name", VALUATIONS)
+def test_a_quote_that_names_both_valuations_settles_neither(name):
+    quote = "Pre-Money and Post-Money Valuation: $8,000,000"
+    deal, _, _ = read(f"{quote}\n", {name: quoted("8000000", quote)})
+    assert deal.terms[name].status is Status.needs_review
+
+
+def test_a_long_run_of_filler_words_does_not_stall_the_reader():
+    quote = "$2,000,000 in aggregate"
+    deal, _, _ = read(f"fees {'the a ' * 20}x {quote}\n", {"invested": quoted("2000000", quote)})
+    assert deal.terms["invested"].status is Status.ok
+    deal, _, _ = read(f"{quote} {'the a ' * 30}end\n", {"invested": quoted("2000000", quote)})
+    assert deal.terms["invested"].status is Status.ok

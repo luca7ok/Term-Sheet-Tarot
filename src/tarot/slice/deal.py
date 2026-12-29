@@ -166,7 +166,7 @@ _COUNTED = re.compile(
 _JOIN = r"[\s(\"-]*(?:(?:in|of)\s)?"
 _FILLER = (
     r"(?:the|an?|its|new|valuation|price|per|shares?|purchase|issue|issuance|original|amount"
-    r"|preference|value|total|aggregate|stock)\s*"
+    r"|preference|value|total|aggregate|stock)\b"
 )
 _LINK_WORDS = "of|is|at|equal|to|be|shall|will|initially|rate"
 _AT_ONE_CLOSING = re.compile(
@@ -321,7 +321,7 @@ def _reject_other_subject(
     after = text[amount.outer_stop :]
     if at + 1 < len(all_amounts):
         after = text[amount.outer_stop : all_amounts[at + 1].outer_start]
-    attached = rf"{_JOIN}(?:{_FILLER}|of\s)*(?:{forbidden})"
+    attached = rf"{_JOIN}(?:{_FILLER}\s*|of\s)*(?:{forbidden})"
     names_the_next = rf"{attached}(?:{_JOIN}(?:{_FILLER}))*[\s:(]*(?:(?:of|is|at)\s)?"
     follows = re.match(attached, after, re.IGNORECASE)
     if at + 1 < len(all_amounts) and re.fullmatch(names_the_next, after, re.IGNORECASE):
