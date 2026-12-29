@@ -247,7 +247,7 @@ def test_malformed_rule_is_rejected(load, rule, message):
     "overrides, message",
     [
         ({"extra": 1}, r"extra\n  Extra inputs are not permitted"),
-        ({"clause_type": "drag_along"}, r"clause_type\n  Input should be"),
+        ({"clause_type": "founder_vesting"}, r"clause_type\n  Input should be"),
         ({"version": ""}, r"version\n  String should have at least 1 character"),
         ({"version": 0.1}, r"version\n  Input should be a valid string"),
         ({"benchmark": {"multipel": 1.0}}, r"multipel\n  Extra inputs are not permitted"),

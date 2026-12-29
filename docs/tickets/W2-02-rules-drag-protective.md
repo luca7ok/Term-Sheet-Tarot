@@ -1,6 +1,6 @@
 # W2-02: Extract and score drag-along and protective provisions
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** All five clause types that have gold labels can be extracted and scored.
 

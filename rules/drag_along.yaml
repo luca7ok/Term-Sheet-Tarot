@@ -1,0 +1,9 @@
+# Draft weights, to be calibrated in E8 (Week 12).
+clause_type: drag_along
+version: "0.1-draft"
+benchmark: {trigger_holders: [board, preferred_majority, common_majority], founder_carve_outs: false}
+rules:
+  - {id: DA-BASE,      when: "true",                                     points: 20}
+  - {id: DA-NO-COMMON, when: "'common_majority' not in trigger_holders", points: 20}
+  - {id: DA-NO-BOARD,  when: "'board' not in trigger_holders",           points: 10}
+  - {id: DA-CARVE-OUT, when: "founder_carve_outs == true",               points: -10}

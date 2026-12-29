@@ -1,7 +1,14 @@
 from enum import StrEnum
 from typing import Annotated, Self
 
-from pydantic import Field, StrictBool, StrictInt, StrictStr, model_validator
+from pydantic import (
+    Field,
+    PlainSerializer,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 
 from tarot.schemas.base import TarotModel
 from tarot.schemas.span import Span
@@ -17,8 +24,14 @@ class Status(StrEnum):
     needs_review = "needs_review"
 
 
+SORTED_IN_JSON = PlainSerializer(sorted, return_type=list[str], when_used="json")
+
 AttributeValue = (
-    StrictBool | StrictInt | Annotated[float, Field(strict=True, allow_inf_nan=False)] | StrictStr
+    StrictBool
+    | StrictInt
+    | Annotated[float, Field(strict=True, allow_inf_nan=False)]
+    | StrictStr
+    | Annotated[frozenset[StrictStr], SORTED_IN_JSON]
 )
 
 

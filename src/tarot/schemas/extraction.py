@@ -8,12 +8,17 @@ from tarot.ontology.clauses import (
     AntiDilutionMethod,
     BoardComposition,
     ClauseType,
+    DragAlong,
+    DragHolder,
     LiquidationPreference,
+    ProtectiveProvisions,
     Seniority,
+    VetoMatter,
+    VotingThreshold,
 )
 from tarot.schemas.base import TarotModel
 from tarot.schemas.span import Span
-from tarot.schemas.status import AttributeConflict, Status
+from tarot.schemas.status import SORTED_IN_JSON, AttributeConflict, Status
 
 PositiveNumber = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
 SeatCount = Annotated[int, Field(ge=0, strict=True)]
@@ -103,16 +108,38 @@ class BoardCompositionAttributes(TarotModel):
         return investor > common + independent
 
 
+class DragAlongAttributes(TarotModel):
+    trigger_holders: (
+        Annotated[frozenset[DragHolder], Field(min_length=1), SORTED_IN_JSON] | None
+    ) = None
+    founder_carve_outs: StrictBool | None = None
+
+
+class ProtectiveProvisionsAttributes(TarotModel):
+    veto_matters: Annotated[frozenset[VetoMatter], SORTED_IN_JSON] | None = None
+    voting_threshold: VotingThreshold | None = None
+
+
 ClauseAttributes = (
-    LiquidationPreferenceAttributes | AntiDilutionAttributes | BoardCompositionAttributes
+    LiquidationPreferenceAttributes
+    | AntiDilutionAttributes
+    | BoardCompositionAttributes
+    | DragAlongAttributes
+    | ProtectiveProvisionsAttributes
 )
 ExtractedType = Literal[
-    ClauseType.liquidation_preference, ClauseType.anti_dilution, ClauseType.board_composition
+    ClauseType.liquidation_preference,
+    ClauseType.anti_dilution,
+    ClauseType.board_composition,
+    ClauseType.drag_along,
+    ClauseType.protective_provisions,
 ]
 ATTRIBUTES: dict[ClauseType, type[ClauseAttributes]] = {
     ClauseType.liquidation_preference: LiquidationPreferenceAttributes,
     ClauseType.anti_dilution: AntiDilutionAttributes,
     ClauseType.board_composition: BoardCompositionAttributes,
+    ClauseType.drag_along: DragAlongAttributes,
+    ClauseType.protective_provisions: ProtectiveProvisionsAttributes,
 }
 
 
@@ -196,7 +223,14 @@ _GOLD_SENIORITY = {
 
 def to_gold(
     clause: ExtractedClause, sole_series: bool
-) -> LiquidationPreference | AntiDilution | BoardComposition | None:
+) -> (
+    LiquidationPreference
+    | AntiDilution
+    | BoardComposition
+    | DragAlong
+    | ProtectiveProvisions
+    | None
+):
     # a clause that is not ok may have lost its cap, and cap=None means uncapped in the ontology
     if clause.status is not Status.ok:
         return None
@@ -213,6 +247,14 @@ def to_gold(
             return BoardComposition(
                 investor_seats=investor, common_seats=common, independent_seats=independent
             )
+        case DragAlongAttributes(
+            trigger_holders=frozenset() as holders, founder_carve_outs=bool() as carved_out
+        ):
+            return DragAlong(trigger_holders=holders, founder_carve_outs=carved_out)
+        case ProtectiveProvisionsAttributes(
+            veto_matters=frozenset() as matters, voting_threshold=VotingThreshold() as threshold
+        ):
+            return ProtectiveProvisions(veto_matters=matters, voting_threshold=threshold)
         case LiquidationPreferenceAttributes():
             return _liquidation_gold(clause.attributes, sole_series)
     return None
