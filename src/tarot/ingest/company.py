@@ -349,6 +349,9 @@ def _columns(
     for target in mapping.values():
         if mapped.count(target) > 1:
             raise MappingRejected(f"two columns would become {target!r}")
+    for source in mapping:
+        if source in wanted:
+            raise MappingRejected(f"{source!r} already has a template name")
     errors: list[RowError] = []
     unknown: list[str] = []
     columns: list[str | None] = []

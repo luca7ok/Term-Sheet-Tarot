@@ -256,6 +256,14 @@ def test_a_wrong_mapping_is_refused(mapping, message):
         parse(lines(SHAREHOLDER, COMMON), CAP, mapping)
 
 
+@pytest.mark.parametrize(
+    "mapping", [{"revenue": "burn", "burn": "revenue"}, {"revenue": "revenue"}]
+)
+def test_a_mapping_may_not_rename_a_template_column(mapping):
+    with pytest.raises(MappingRejected, match="'revenue' already has a template name"):
+        parse(lines(KPI_HEADER, "2025-01,100,5,900"), KPI, mapping)
+
+
 @pytest.mark.parametrize("value", ["$5", "n/a"])
 def test_a_mapping_does_not_make_a_bad_cell_valid(value):
     data = lines(SHAREHOLDER, f"Ana,common,5,{value},none,none,none,none")
