@@ -1,0 +1,10 @@
+# Draft weights, to be calibrated in E8 (Week 12).
+clause_type: anti_dilution
+version: "0.1-draft"
+benchmark: {method: broad_based_weighted_average, pay_to_play: false}
+rules:
+  - {id: AD-BASE,    when: "true",                                     points: 20}
+  - {id: AD-NARROW,  when: "method == 'narrow_based_weighted_average'", points: 15}
+  - {id: AD-RATCHET, when: "method == 'full_ratchet'",                  points: 25}
+  - {id: AD-NONE,    when: "method == 'none'",                          points: -10}
+  - {id: AD-P2P,     when: "pay_to_play == true",                       points: -5}

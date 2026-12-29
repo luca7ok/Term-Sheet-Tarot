@@ -1,6 +1,6 @@
 # W1-15: Read scanned pages with OCR
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A user can upload a scanned or mixed PDF. PDFium reads the pages with a text layer, PaddleOCR-VL reads the others, and the pages are merged in order.
 

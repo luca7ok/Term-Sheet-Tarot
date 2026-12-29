@@ -13,7 +13,16 @@ from tarot.schemas.extraction import ExtractedClause
 DEFAULT_URL = "http://localhost:8080"
 TIMEOUT_SECONDS = 300
 IMAGE_FILE_TYPE = 1
-KEY_NUMBERS = frozenset({"multiple", "participation_cap_multiple", "original_issue_price"})
+KEY_NUMBERS = frozenset(
+    {
+        "multiple",
+        "participation_cap_multiple",
+        "original_issue_price",
+        "investor_seats",
+        "common_seats",
+        "independent_seats",
+    }
+)
 
 OcrReader = Callable[[bytes], str]
 

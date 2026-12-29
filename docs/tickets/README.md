@@ -74,20 +74,20 @@ People can start now on:
 | [W1-12](W1-12-quote-supports-value.md) Check that a quote supports its value | done | W1-03 |
 | [W1-13](W1-13-conflict-rules.md) Fix the unnamed-series and seniority conflict rules | done | W1-04 |
 | [W1-14](W1-14-unnumbered-headings.md) Find headings without numbers | done | none |
-| [W1-15](W1-15-ocr-pages.md) Read scanned pages with OCR | ready-for-agent | W1-09, W1-10 |
-| [W1-16](W1-16-ocr-second-reader.md) Re-read key OCR numbers with a second engine | ready-for-agent | W1-12, W1-13, W1-15 |
+| [W1-15](W1-15-ocr-pages.md) Read scanned pages with OCR | done | W1-09, W1-10 |
+| [W1-16](W1-16-ocr-second-reader.md) Re-read key OCR numbers with a second engine | done | W1-12, W1-13, W1-15 |
 
 ## Wave 2: remaining tools, agents and notebooks
 
 | Ticket | Status | Blocked by |
 | --- | --- | --- |
-| [W2-01](W2-01-rules-anti-dilution-board.md) Extract and score anti-dilution and board composition | ready-for-agent | W1-01, W1-04, W1-12, W1-13 |
+| [W2-01](W2-01-rules-anti-dilution-board.md) Extract and score anti-dilution and board composition | done | W1-01, W1-04, W1-12, W1-13 |
 | [W2-02](W2-02-rules-drag-protective.md) Extract and score drag-along and protective provisions | ready-for-agent | W2-01 |
 | [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces | done | W0-03, W1-01, W1-02, W1-08 |
 | [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses` | ready-for-agent | W2-02, W2-03 |
 | [W2-05](W2-05-draw-spread.md) Draw the three-card spread | ready-for-agent | W1-05, W2-02, W2-03, W2-07 |
 | [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors | done | W0-02, W1-08 |
-| [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral | ready-for-agent | W0-01, W2-03 |
+| [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral | done | W0-01, W2-03 |
 | [W2-08](W2-08-forecast-runway.md) Forecast company runway from KPIs | ready-for-agent | W2-06, W2-07 |
 | [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table | ready-for-agent | W1-02, W2-03, W2-06, W2-20 |
 | [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking, and run E2 | ready-for-agent | W1-11 |
@@ -99,7 +99,7 @@ People can start now on:
 | [W2-16](W2-16-notebook-lora-a.md) Write the LoRA A training notebook | ready-for-agent | W2-32 |
 | [W2-17](W2-17-composer-training-export.md) Export narration prompts for LoRA B | ready-for-agent | W2-12, W2-15 |
 | [W2-18](W2-18-notebook-lora-b.md) Write the LoRA B training notebook | ready-for-agent | W2-16, W2-17 |
-| [W2-19](W2-19-serving.md) Serve the models on the inference machines | ready-for-agent | W1-03, W1-09 |
+| [W2-19](W2-19-serving.md) Serve the models on the inference machines | done | W1-03, W1-09 |
 | [W2-20](W2-20-confirm-value.md) Let the user confirm or correct a value | ready-for-agent | W1-12, W1-13, W2-03 |
 | [W2-21](W2-21-deal-numbers.md) Extract deal numbers and list what is missing | ready-for-agent | W1-12, W2-03 |
 | [W2-22](W2-22-delete-document.md) Delete a user's document and everything made from it | ready-for-agent | W1-15, W2-03 |

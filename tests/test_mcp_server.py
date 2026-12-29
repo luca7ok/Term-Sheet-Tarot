@@ -92,6 +92,7 @@ def test_tools_listed(tmp_path):
             "score_clause",
             "simulate_payout",
             "load_company_data",
+            "forecast_market",
         }
 
     session(tmp_path, body)
