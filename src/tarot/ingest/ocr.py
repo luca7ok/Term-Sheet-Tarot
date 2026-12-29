@@ -67,6 +67,7 @@ def read_page(png: bytes, http: httpx.Client | None = None) -> str:
         "file": base64.b64encode(png).decode("ascii"),
         "fileType": IMAGE_FILE_TYPE,
         "visualize": False,
+        "markdownIgnoreLabels": [],
     }
     try:
         response = http.post(url, json=body)

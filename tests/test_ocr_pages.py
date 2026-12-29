@@ -291,6 +291,7 @@ def test_read_page_sends_the_image_to_the_pipeline_and_joins_its_pages(monkeypat
     body = json.loads(request.content)
     assert base64.b64decode(body["file"]) == b"page image"
     assert body["fileType"] == 1
+    assert body["markdownIgnoreLabels"] == []
     assert text == "Section 1.2 Dividends.\n\nSix percent a year."
 
 
