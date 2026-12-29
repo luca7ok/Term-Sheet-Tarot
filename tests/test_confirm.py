@@ -405,3 +405,21 @@ def test_participation_can_be_corrected_when_the_cap_is_in_doubt(tmp_path):
 
     assert confirm(filing, "participating", True)["clause"]["to_review"] == [CAP]
     assert confirm(filing, CAP, 3)["result"]["score"] == 35
+
+
+def test_a_clause_that_lacks_a_required_value_can_be_completed(tmp_path):
+    reply = {"series": "Series A", "multiple": quoted(1, "one times the original issue price")}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, ONE)
+    before = trace_bytes(filing)
+    text = refusal(filing.deps, "confirm_value", **HANDLES, attribute="multiple", value=2)
+    assert "multiple is not in doubt" in text
+    assert trace_bytes(filing) == before
+
+    ranked = confirm(filing, "seniority", "senior_to_common")
+    assert (ranked["status"], ranked["result"]) == ("needs_review", None)
+    assert ranked["clause"]["to_review"] == ["participating"]
+    result = confirm(filing, "participating", False)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 20)
+    assert result["clause"]["user_supplied"] == ["participating", "seniority"]
+    assert result["clause"]["evidence"]["multiple"]["quote"].startswith("one times")

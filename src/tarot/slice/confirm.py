@@ -55,7 +55,9 @@ def _quoted(clause: ExtractedClause, name: str, value: Any, document_text: str) 
 def settle(
     original: ExtractedClause, choices: Iterable[Choice], document_text: str
 ) -> ExtractedClause:
-    if original.status is Status.ok:
+    required = REQUIRED[original.clause_type]
+    lacks_a_value = any(getattr(original.attributes, name) is None for name in required)
+    if original.status is Status.ok and not lacks_a_value:
         raise ChoiceRejected("the clause is already ok, there is nothing to confirm")
     doubtful = attributes_to_review(original)
     in_doubt = doubtful | {conflict.attribute for conflict in original.conflicts}
@@ -95,7 +97,7 @@ def settle(
         raise ChoiceRejected(error.errors()[0]["msg"]) from error
 
     conflicts = tuple(c for c in original.conflicts if c.attribute not in chosen)
-    missing = {name for name in REQUIRED[original.clause_type] if name not in values}
+    missing = {name for name in required if name not in values}
     conflicting = {conflict.attribute for conflict in conflicts}
     to_review = ((doubtful - chosen.keys()) | missing) - conflicting
     if conflicts:
