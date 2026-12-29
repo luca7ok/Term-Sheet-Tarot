@@ -94,6 +94,8 @@ def test_tools_listed(tmp_path):
             "score_clause",
             "simulate_payout",
             "confirm_value",
+            "extract_deal_terms",
+            "supply_deal_term",
             "load_company_data",
             "delete_document",
             "forecast_market",

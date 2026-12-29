@@ -248,15 +248,14 @@ def _quoted_numbers(
     return quoted, numbers
 
 
-def _readings(
+def compare_quoted_number(
     name: str,
-    clause: ExtractedClause,
+    value: Fraction | None,
+    evidence: Evidence,
     document_text: str,
     pages: Sequence[Page],
     read_again: Callable[[str], PageReading],
 ) -> list[OcrReading]:
-    evidence = clause.evidence[name]
-    value = None if name in VOTES else Fraction(str(getattr(clause.attributes, name)))
     readings: list[OcrReading] = []
     ocr_pages = []
     found_on_digital_page = False
@@ -303,7 +302,14 @@ def compare_ocr_numbers(
     readings = tuple(
         reading
         for name in ocr_key_numbers(clause, pages)
-        for reading in _readings(name, clause, document_text, pages, read_again)
+        for reading in compare_quoted_number(
+            name,
+            None if name in VOTES else Fraction(str(getattr(clause.attributes, name))),
+            clause.evidence[name],
+            document_text,
+            pages,
+            read_again,
+        )
     )
     notes = tuple(_note(r) for r in readings if r.comparison is not Comparison.agree)
     doubtful = {r.attribute for r in readings if r.comparison is not Comparison.agree}

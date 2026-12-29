@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -48,7 +48,8 @@ from tarot.ingest.parse import (
     Store,
     load_or_parse,
 )
-from tarot.ingest.second_reader import read_page_again
+from tarot.ingest.second_reader import read_page_again, stored_page_reader
+from tarot.llm import LlmClient, LlmError
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retention import (
@@ -79,6 +80,7 @@ from tarot.schemas import (
     sha256_hex,
 )
 from tarot.schemas.company import KpiSeries
+from tarot.schemas.deal import DealTermName, DealTerms
 from tarot.schemas.extraction import (
     ATTRIBUTES,
     ExtractedClause,
@@ -91,6 +93,8 @@ from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
+from tarot.slice.deal import Choice as DealChoice
+from tarot.slice.deal import DealRejected, extract_deal, other_series, supply, typed_value
 from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
@@ -111,6 +115,7 @@ class Deps:
     runs: Path
     ocr: OcrReader | None = None
     second_ocr: OcrReader | None = None
+    llm: LlmClient | None = None
     load_forecaster: Callable[[], Forecaster] | None = None
     market_data: Path = SOURCES
 
@@ -142,6 +147,7 @@ def default_deps() -> Deps:
         traces.RUNS,
         read_page,
         read_page_again,
+        LlmClient(),
         cache(timestral_forecaster),
         Path(os.environ.get("TAROT_MARKET_DATA", SOURCES)),
     )
@@ -217,8 +223,30 @@ class MarketForecastResult(TarotModel):
     forecast: QuantileForecast | None = None
 
 
+class SuppliedDealValue(TarotModel):
+    name: DealTermName
+    value: str
+    currency: str | None
+
+
+class DealResult(TarotModel):
+    document_id: str
+    run_id: str
+    deal: DealTerms
+    dropped: tuple[SuppliedDealValue, ...] = Field(
+        default=(),
+        description="What the user had given before this new extraction and no longer counts",
+    )
+
+
 class PayoutToolResult(_ClauseResult):
     result: PayoutResult | None = None
+    currency: str | None = Field(
+        default=None, description="Of every amount. Null if the caller sent the deal numbers"
+    )
+    sources: dict[str, Literal["caller", "deal_terms"]] = Field(
+        default_factory=dict, description="Where each number that went into the payout came from"
+    )
 
 
 @dataclass(frozen=True)
@@ -377,10 +405,85 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
         raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
 
 
+def _deal_and_choices(run: _Run) -> tuple[DealTerms | None, list[DealChoice]]:
+    extracted: DealTerms | None = None
+    choices: list[DealChoice] = []
+    try:
+        for record in run.records:
+            if record.step == "extract_deal_terms":
+                extracted = DealTerms.model_validate_json(json.dumps(record.output["deal"]))
+                choices = []
+            elif record.step == "supply_deal_term" and extracted is not None:
+                name = DealTermName(str(record.input["name"]))
+                value, currency = str(record.input["value"]), record.input["currency"]
+                typed = typed_value(extracted, name, value, str(currency) if currency else None)
+                choices.append((name, typed))
+        return extracted, choices
+    except (KeyError, ValueError) as error:
+        raise _stale_deal(run, error) from error
+
+
+def _stale_deal(run: _Run, error: Exception) -> ToolError:
+    reason = f" ({error})" if isinstance(error, DealRejected) else ""
+    return ToolError(
+        f"the deal numbers in run {run.records[0].run_id!r} are no longer valid{reason}: "
+        "extract the deal terms again"
+    )
+
+
+def _read_deal(run: _Run) -> DealTerms | None:
+    extracted, choices = _deal_and_choices(run)
+    try:
+        return supply(extracted, choices) if extracted is not None else None
+    except DealRejected as error:
+        raise _stale_deal(run, error) from error
+
+
+def _values_given_so_far(records: list[TraceRecord]) -> tuple[SuppliedDealValue, ...]:
+    given: dict[str, SuppliedDealValue] = {}
+    for record in records:
+        if record.step == "extract_deal_terms":
+            given = {}
+        elif record.step == "supply_deal_term":
+            value = SuppliedDealValue.model_validate(
+                {key: record.input[key] for key in SuppliedDealValue.model_fields}
+            )
+            given[value.name] = value
+    return tuple(given.values())
+
+
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
     return not _is_sole_series(run) or clause.liquidation_terms().seniority not in (
         None,
         StatedSeniority.senior_to_common,
+    )
+
+
+class _DealNumbers(NamedTuple):
+    amounts: dict[str, Decimal]
+    currency: str | None
+
+
+def _numbers_from_deal(
+    run: _Run, clause: ExtractedClause, given: Collection[str]
+) -> _DealNumbers | str:
+    absent = [name for name in ("invested", "ownership") if name not in given]
+    if not absent:
+        return _DealNumbers({}, None)
+    if len(absent) == 1:
+        return f"{absent[0]} not given: send both invested and ownership, or neither"
+    deal = _read_deal(run)
+    if deal is None:
+        return f"{' and '.join(absent)} not given, and this run has no deal terms"
+    if other := other_series(deal, clause.series):
+        return f"the deal terms are about {other}, and this clause is about {clause.series}"
+    invested = deal.terms[DealTermName.invested].stated
+    if invested is None or DealTermName.invested in deal.missing:
+        return "the invested amount is not settled"
+    if deal.ownership is None:
+        return str(deal.ownership_reason)
+    return _DealNumbers(
+        {"invested": Decimal(invested.value), "ownership": deal.ownership}, invested.currency
     )
 
 
@@ -731,28 +834,139 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         )
         return result
 
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
+    async def extract_deal_terms(document_id: str, run_id: str) -> DealResult:
+        """Read the company name, round, series, amounts, valuation, share price and share counts
+        from the document, each with its quote. missing lists every value to ask the user for. The
+        user may skip any of them. Ownership is computed. An unknown run_id starts a new run. A new
+        extraction starts fresh: dropped lists what the user had given and must give again."""
+        d = deps()
+        if d.llm is None:
+            raise ToolError("no language model is set up")
+        records = _read_run(d, document_id, run_id, may_start=True)
+        if records:
+            _open_run(d, document_id, run_id)
+        parsed = d.store.get(document_id)
+        if parsed is None:
+            raise ToolError(f"unknown document_id {document_id!r}: ingest it first")
+        read_again = (
+            stored_page_reader(d.upload_dir / PAGE_IMAGE_FOLDER, d.second_ocr)
+            if d.second_ocr is not None
+            else None
+        )
+        try:
+            deal, readings = extract_deal(
+                parsed.text,
+                chunk(parsed, d.variant, d.count_tokens),
+                document_id=document_id,
+                client=d.llm,
+                count_tokens=d.count_tokens,
+                pages=parsed.document.pages,
+                read_again=read_again,
+            )
+        except LlmError as error:
+            log.error("deal terms not read: %s", error)
+            raise ToolError("the language model is unavailable: nothing was extracted") from error
+        result = DealResult(
+            document_id=document_id,
+            run_id=run_id,
+            deal=deal,
+            dropped=_values_given_so_far(records),
+        )
+        _trace(
+            d,
+            "extract_deal_terms",
+            {
+                "document_id": document_id,
+                "run_id": run_id,
+                "ocr_readings": [reading.model_dump(mode="json") for reading in readings],
+            },
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=sha256_hex(parsed.text),
+            status=deal.status,
+        )
+        return result
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
+    async def supply_deal_term(
+        document_id: str,
+        run_id: str,
+        name: DealTermName,
+        value: str,
+        currency: str | None = None,
+    ) -> DealResult:
+        """Record a deal value that the user chose or typed, for a name listed in missing. Send
+        only what the user said, never a guess. A value from the document keeps its quote, any
+        other value is marked as supplied by the user. currency is a code such as USD, and is
+        needed only when the document does not show it. The last value counts."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        arguments: dict[str, JsonValue] = {
+            "document_id": document_id,
+            "run_id": run_id,
+            "name": name.value,
+            "value": value,
+            "currency": currency,
+        }
+        deal, choices = _deal_and_choices(run)
+        if deal is None:
+            raise ToolError(f"run {run_id!r} has no deal terms: call extract_deal_terms first")
+        _read_deal(run)
+        try:
+            typed = typed_value(deal, name, value, currency)
+            supplied = supply(deal, [*choices, (name, typed)])
+        except DealRejected as error:
+            raise ToolError(str(error)) from error
+        result = DealResult(document_id=document_id, run_id=run_id, deal=supplied)
+        _trace(
+            d,
+            "supply_deal_term",
+            arguments,
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=run.text_sha256,
+            status=supplied.status,
+        )
+        return result
+
     @mcp.tool(name="simulate_payout", annotations=ToolAnnotations(read_only_hint=True))
     async def simulate_payout_tool(
         document_id: str,
         run_id: str,
         clause_id: str,
         exit_value: str,
-        invested: str,
-        ownership: str,
+        invested: str | None = None,
+        ownership: str | None = None,
     ) -> PayoutToolResult:
         """Split an exit between the preferred holder and common, for an extracted clause.
-        Send the deal numbers as strings, such as "10000000"; ownership is a share from 0 to 1."""
+        Send the deal numbers as strings, such as "10000000"; ownership is a share from 0 to 1.
+        The exit value always comes from the user. Send both invested and ownership, or leave both
+        out to use the deal terms of the run. The amounts are then in the currency of the result,
+        so the exit value must be in that currency too."""
         d = deps()
-        deal = {"exit_value": exit_value, "invested": invested, "ownership": ownership}
-        amounts = {name: _number(name, text) for name, text in deal.items()}
+        given = {"exit_value": exit_value, "invested": invested, "ownership": ownership}
+        amounts = {name: _number(name, text) for name, text in given.items() if text is not None}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
         status, reason, payout = clause.status, None, None
+        currency = None
+        sources: dict[str, Literal["caller", "deal_terms"]] = dict.fromkeys(amounts, "caller")
         if status is not Status.ok:
             reason = _held_reason(run, clause_id, clause)
-        if status is Status.ok and _shares_the_exit(run, clause):
+        elif _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
-        elif status is Status.ok:
+        else:
+            from_deal = _numbers_from_deal(run, clause, amounts)
+            if isinstance(from_deal, str):
+                status, reason = Status.missing_evidence, f"payout skipped: {from_deal}"
+            else:
+                amounts |= from_deal.amounts
+                sources |= dict.fromkeys(from_deal.amounts, "deal_terms")
+                currency = from_deal.currency
+        if status is Status.ok:
             try:
                 payout = simulate_payout(clause, **amounts)
             except ValidationError as error:
@@ -767,8 +981,12 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             status=status,
             reason=reason,
             result=payout,
+            currency=currency,
+            sources=sources,
         )
-        _trace_clause(d, run, "simulate_payout", result, deal)
+        used = {name: str(amount) for name, amount in amounts.items()}
+        written = {name: text for name, text in given.items() if text is not None}
+        _trace_clause(d, run, "simulate_payout", result, used | written)
         return result
 
     @mcp.tool(
