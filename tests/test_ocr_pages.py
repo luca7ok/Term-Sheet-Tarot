@@ -20,6 +20,7 @@ from tarot.schemas import ChunkingVariant, Document, Page, PageEngine, Span, Sta
 from tarot.schemas.extraction import ClauseSpan, Evidence, ExtractedClause
 from tarot.slice.run import run_slice
 
+pytestmark = pytest.mark.usefixtures("pdf_reader")
 FIXTURES = Path(__file__).parent / "fixtures"
 MIXED = (FIXTURES / "ocr_pages.pdf").read_bytes()
 SCANNED_PAGE = (
