@@ -497,7 +497,7 @@ def test_a_corrupt_trace_is_an_error_without_server_paths(tmp_path):
         ({"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}, "conflict_detected", None),
         ({"one times": BAD_QUOTE_REPLY}, "needs_review", None),
         (
-            {"one times": {"participating": quoted(False, "no more")}},
+            {"one times": {"participating": quoted(False, "and no more")}},
             "needs_review",
             "cannot score a clause with null multiple",
         ),
@@ -518,14 +518,15 @@ def test_a_clause_that_cannot_be_scored_returns_its_status(tmp_path, replies, st
 
 def test_interleaved_runs_and_a_repeated_run_use_their_own_newest_clause(tmp_path):
     replies = {"two times": TWO_X_REPLY}
-    filing = FilingWithFakeModel(tmp_path, replies, TWO_X)
+    text = f"{TWO_X} Series B shall not participate."
+    filing = FilingWithFakeModel(tmp_path, replies, text)
 
     def score(run_id):
         result = call(filing.deps, "score_clause", document_id="d", run_id=run_id, clause_id=LP1)
         return result.structured_content["result"]["score"]
 
     filing.run(run_id="r1")
-    replies["two times"] = TWO_X_REPLY | {"participating": quoted(False, "gets two times")}
+    replies["two times"] = TWO_X_REPLY | {"participating": quoted(False, "shall not participate")}
     filing.run(run_id="r2")
 
     assert [score("r1"), score("r2"), score("r1")] == [70, 50, 70]
@@ -552,6 +553,8 @@ def test_simulate_payout_uses_the_extracted_terms_and_the_callers_deal(tmp_path)
 
 SERIES_B = "Section 4.1 Liquidation. Series B Preferred Stock receives one times and no more."
 SERIES_B_REPLY = ONE_X_REPLY | {"series": "Series B"}
+BAD_MULTIPLE = {"multiple": quoted(2, "not in the section")}
+EQUAL_RANK = {"seniority": quoted("pari_passu_with_preferred", "ranks equally")}
 OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
 
 
@@ -560,12 +563,12 @@ OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not 
     [
         ({"one times": SERIES_B_REPLY, "two times": TWO_X_REPLY}, "needs_review", OTHER_PREFERRED),
         (
-            {"one times": SERIES_B_REPLY | {"multiple": quoted(1, "no")}, "two times": TWO_X_REPLY},
+            {"one times": SERIES_B_REPLY, "two times": TWO_X_REPLY | BAD_MULTIPLE},
             "needs_review",
             OTHER_PREFERRED,
         ),
         (
-            {"two times": TWO_X_REPLY | {"seniority": quoted("pari_passu_with_preferred", "then")}},
+            {"two times": TWO_X_REPLY | EQUAL_RANK},
             "needs_review",
             OTHER_PREFERRED,
         ),
@@ -578,7 +581,8 @@ OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not 
     ],
 )
 def test_a_payout_that_would_be_wrong_is_not_simulated(tmp_path, replies, status, reason):
-    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    text = f"{TWO_X} It ranks equally with the Series B Preferred."
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, text)
     filing.run()
 
     result = call(filing.deps, "simulate_payout", **PAYOUT_CALL).structured_content
@@ -609,8 +613,9 @@ def test_simulate_payout_refuses_a_bad_deal_number(tmp_path, changed, message):
 
 
 def test_a_null_cap_is_reported_as_not_stated(tmp_path):
-    reply = TWO_X_REPLY | {"seniority": quoted("senior_to_prior_preferred", "then")}
-    filing = FilingWithFakeModel(tmp_path, {"two times": reply}, TWO_X)
+    phrase = "senior to the Series B Preferred"
+    reply = TWO_X_REPLY | {"seniority": quoted("senior_to_prior_preferred", phrase)}
+    filing = FilingWithFakeModel(tmp_path, {"two times": reply}, f"{TWO_X} It is {phrase}.")
     filing.run()
 
     result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
@@ -626,7 +631,8 @@ def test_a_null_cap_is_reported_as_not_stated(tmp_path):
     assert record.output == result
 
 
-SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "then")}
+TWO_X_SENIOR = f"{TWO_X} It is senior to the common."
+SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "senior to the common")}
 
 
 @pytest.mark.parametrize(
@@ -640,7 +646,7 @@ SENIOR_TO_COMMON = TWO_X_REPLY | {"seniority": quoted("senior_to_common", "then"
     ],
 )
 def test_clauses_that_were_not_checked_are_named(tmp_path, replies, patterns, not_checked):
-    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X_SENIOR)
     filing.run()
 
     result = call(filing.deps, "query_graph", document_id="d", run_id="r1").structured_content
@@ -784,7 +790,7 @@ def run_killed_after_the_first_clause(filing):
 def test_an_unfinished_extraction_is_refused_until_it_is_repeated(
     tmp_path, tool, arguments, finished_before
 ):
-    filing = FilingWithFakeModel(tmp_path, TWO_SERIES, SERIES_B, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, TWO_SERIES, SERIES_B, TWO_X_SENIOR)
     if finished_before:
         filing.run()
     run_killed_after_the_first_clause(filing)
@@ -818,7 +824,7 @@ def test_a_run_that_only_ingested_a_document_has_no_patterns_to_report(tmp_path)
 
 def test_a_clause_that_the_newest_extraction_did_not_find_is_gone(tmp_path):
     replies = dict(TWO_SERIES)
-    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X)
+    filing = FilingWithFakeModel(tmp_path, replies, SERIES_B, TWO_X_SENIOR)
     filing.run()
     del replies["one times"]
     filing.run()
