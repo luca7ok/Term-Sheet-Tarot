@@ -537,24 +537,28 @@ def _class_errors(rows: Sequence[tuple[int, CapTableRow]]) -> list[RowError]:
 
 
 def _month_errors(months: Sequence[tuple[int, str | None]]) -> list[RowError]:
-    seen: dict[str, int] = {}
+    seen: dict[int, int] = {}
     errors: list[RowError] = []
     before: str | None = None
     for row, month in months:
-        if month is not None:
-            message = None
-            if month in seen:
-                message = f"{month} is already in row {seen[month]}"
-            elif before is not None and month_index(month) < month_index(before):
-                message = f"{month} is out of order after {before}"
-            elif before is not None and month_index(month) > month_index(before) + 1:
-                following = month_index(before) + 1
-                gap = f"{following // 12:04d}-{following % 12 + 1:02d}"
-                message = f"{gap} is missing before {month}"
-            if message:
-                errors.append(RowError(row=row, column="month", message=message))
-            seen.setdefault(month, row)
-        before = month
+        if month is None:
+            before = None
+            continue
+        index = month_index(month)
+        start = month_index(before) if before is not None else index
+        missing = next((at for at in range(start + 1, index) if at not in seen), None)
+        message = None
+        if index in seen:
+            message = f"{month} is already in row {seen[index]}"
+        elif index < start:
+            message = f"{month} is out of order after {before}"
+        elif missing is not None:
+            message = f"{missing // 12:04d}-{missing % 12 + 1:02d} is missing before {month}"
+        if message:
+            errors.append(RowError(row=row, column="month", message=message))
+        if index not in seen:
+            seen[index] = row
+            before = month
     return errors
 
 
