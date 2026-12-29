@@ -122,4 +122,5 @@ def settle(
         to_review=tuple(sorted(to_review)),
         user_supplied=tuple(sorted(supplied)),
         user_confirmed=tuple(sorted(confirmed)),
+        user_left_out=tuple(sorted(name for name, value in chosen.items() if value is None)),
     )

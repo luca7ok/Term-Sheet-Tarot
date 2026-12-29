@@ -35,11 +35,15 @@ PLAIN_SERIES = re.compile(
 
 SUPPLIED_BY_YOU = "supplied by you"
 CONFIRMED_BY_YOU = "confirmed by you"
+LEFT_OUT_BY_YOU = "left out by you"
+YOU_SAID_NO_CAP = "you said the document states no cap"
 
 
 def origin(clause: ExtractedClause, name: str) -> str | None:
     if name in clause.user_supplied:
         return SUPPLIED_BY_YOU
+    if name in clause.user_left_out:
+        return LEFT_OUT_BY_YOU
     return CONFIRMED_BY_YOU if name in clause.user_confirmed else None
 
 
@@ -100,6 +104,8 @@ def _term_claims(clause: ExtractedClause) -> list[Claim]:
     no_cap = ""
     if not terms["participating"]:
         participation = "non-participating"
+    elif "participation_cap_multiple" in clause.user_left_out:
+        participation, no_cap = "participating", f"; {YOU_SAID_NO_CAP}"
     elif cap is None:
         participation, no_cap = "participating", "; no cap on participation was found"
     else:

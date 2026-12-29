@@ -12,6 +12,7 @@ from tarot.ingest.chunk import chunk
 from tarot.ontology.clauses import ClauseType
 from tarot.schemas import Span, Status, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause, held_for_review
+from tarot.schemas.reading import AttributeSource, Claim, Paragraph
 from tarot.schemas.status import AttributeConflict
 from tarot.slice.__main__ import _lines
 from tarot.slice.confirm import ChoiceRejected, settle
@@ -613,3 +614,61 @@ def test_a_note_about_a_settled_and_an_open_value_is_left_out_of_the_reason(tmp_
     result = confirm(filing, "multiple", 2)
 
     assert result["reason"] == f"not settled yet: participating, {CAP}"
+
+
+def two_caps(tmp_path):
+    lower = CAPPED.replace("4.1", "4.2").replace("three times", "two times")
+    cap = {CAP: quoted(2, "up to two times the original issue price")}
+    replies = {"Section 4.1": CAPPED_REPLY, "Section 4.2": CAPPED_REPLY | cap}
+    return filing_with(tmp_path, replies, CAPPED, lower)
+
+
+def reading_of(filing, result):
+    clause = ExtractedClause.model_validate_json(json.dumps(result["clause"]))
+    sheet = build_fact_sheet(clause, score_clause(clause, rules_for(clause.clause_type)))
+    paragraph = render_template(sheet)
+    text = filing.deps.store.get("d").text
+    report = verify_paragraph(paragraph, sheet, text, lambda _: None)
+    assert report.passed, report.failures
+    lines = _lines(ClauseReading(clause=clause, status=clause.status, sheet=sheet))
+    return " ".join(claim.text for claim in paragraph.claims), lines, sheet, text
+
+
+def test_a_cap_that_the_user_left_out_is_never_reported_as_not_found(tmp_path):
+    filing = two_caps(tmp_path)
+
+    result = confirm(filing, CAP, None)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 40)
+    assert result["clause"]["user_left_out"] == [CAP]
+    words, lines, *_ = reading_of(filing, result)
+    assert "is participating; you said the document states no cap." in words
+    assert "was found" not in words
+    assert f"{CAP}=not stated (left out by you)" in lines[1]
+    chosen = confirm(filing, CAP, 3)
+    assert "user_left_out" not in chosen["clause"]
+
+
+@pytest.mark.parametrize("leave_out", [True, False])
+def test_the_critic_checks_who_said_that_there_is_no_cap(tmp_path, leave_out):
+    if leave_out:
+        filing = two_caps(tmp_path)
+        result = confirm(filing, CAP, None)
+    else:
+        reply = CAPPED_REPLY | {CAP: None, "multiple": quoted(1, "not in the section")}
+        filing = filing_with(tmp_path, {"Section 4.1": reply}, CAPPED)
+        result = confirm(filing, "multiple", 1)
+    _, _, sheet, text = reading_of(filing, result)
+    found = "The preferred stock is participating; no cap on participation was found."
+    said = "The preferred stock is participating; you said the document states no cap."
+    denied = "The preferred stock is participating; it is false that you said the document "
+    denied += "states no cap."
+    source = AttributeSource(name="participating")
+
+    def passes(wording):
+        paragraph = Paragraph(claims=(Claim(text=wording, source=source),), is_fallback=False)
+        return verify_paragraph(paragraph, sheet, text, lambda _: None).passed
+
+    assert (passes(found), passes(said)) == (not leave_out, leave_out)
+    assert not passes(denied)
+    assert passes("The preferred stock is participating.")

@@ -53,6 +53,7 @@ def _lines(reading: ClauseReading) -> list[str]:
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")
     if sheet is not None:
         terms = clause.attributes.model_dump(mode="json", exclude_none=True)
+        terms |= {name: "not stated" for name in clause.user_left_out if name != "series"}
         shown = (
             f"{name}={value}" + (f" ({source})" if (source := origin(clause, name)) else "")
             for name, value in terms.items()

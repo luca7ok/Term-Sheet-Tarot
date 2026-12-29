@@ -26,6 +26,7 @@ from tarot.slice.explain import (
     CONFIRMED_BY_YOU,
     PLAIN_SERIES,
     SUPPLIED_BY_YOU,
+    YOU_SAID_NO_CAP,
     render_template,
 )
 
@@ -93,6 +94,11 @@ _FILLER = (
 )
 _FOUND = r"(?:found|stated|specified|identified)"
 _CAP = r"(?:participation\s+)?(?:cap|limit)\b(?!\s+table)"
+_NO_CAP_FOUND = (
+    rf"{_NOT}{_FILLER}(?:state|specify|mention)\s+(?:an?\s+|any\s+)?{_CAP}"
+    rf"|\bno\s+{_CAP}(?:\s+on\s+participation)?(?:\s+(?:is|was))?\s+{_FOUND}"
+    rf"|\b{_CAP}\s+(?:is|was)\s+not\s+{_FOUND}"
+)
 _THE_BENCHMARK = r"\s+(?:the\s+)?(?:benchmark|market|standard)\b"
 
 _Wording = tuple[str, Callable[[Any], bool]]
@@ -115,12 +121,8 @@ _WORDINGS: dict[str, tuple[_Wording, ...]] = {
         ),
     ),
     "participation_cap_multiple": (
-        (
-            rf"{_NOT}{_FILLER}(?:state|specify|mention)\s+(?:an?\s+|any\s+)?{_CAP}"
-            rf"|\bno\s+{_CAP}(?:\s+on\s+participation)?(?:\s+(?:is|was))?\s+{_FOUND}"
-            rf"|\b{_CAP}\s+(?:is|was)\s+not\s+{_FOUND}",
-            lambda value: value is None,
-        ),
+        (rf"\b{YOU_SAID_NO_CAP}\b", lambda value: value is None),
+        (_NO_CAP_FOUND, lambda value: value is None),
         (
             rf"\buncapped\b|\bunlimited\b|{_NOT}{_FILLER}(?:capped\b|{_CAP})",
             lambda value: False,
@@ -362,6 +364,7 @@ _OTHER_OWNER = re.compile(
     r"(?:has|have|gets?|receives?|ranks?|is|are)\b",
     re.IGNORECASE,
 )
+_SAID_NO_CAP = re.compile(rf"(?:^|; ){YOU_SAID_NO_CAP}(?=[.;]|$)", re.IGNORECASE)
 _RULE_ID = re.compile(r"\bLP-\w+", re.IGNORECASE)
 
 
@@ -672,6 +675,16 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
             yield f"number {written[:40]!r} has the wrong unit"
 
 
+def _no_cap_error(claim: Claim, sheet: FactSheet) -> str | None:
+    text, said = _SAID_NO_CAP.subn(" ", _normalize(claim.text))
+    left_out = "participation_cap_multiple" in sheet.clause.user_left_out
+    if re.search(r"\byou\s+said\b", text, re.IGNORECASE) or (said and not left_out):
+        return f"the claim wrongly says {YOU_SAID_NO_CAP!r}"
+    if left_out and re.search(_NO_CAP_FOUND, text, re.IGNORECASE):
+        return f"the claim does not say {YOU_SAID_NO_CAP!r}"
+    return None
+
+
 def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
     match claim.source:
         case AttributeSource(name=name):
@@ -685,9 +698,11 @@ def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
                 if (name in names) != (words in claim.text):
                     needed = "does not say" if name in names else "wrongly says"
                     return f"the claim on {name!r} {needed} {words!r}"
+            return _no_cap_error(claim, sheet)
         case RuleSource(rule_id=rule_id):
             if rule_id not in dict(sheet.rule_result.fired):
                 return f"rule {rule_id!r} did not fire"
+            return _no_cap_error(claim, sheet)
         case BenchmarkSource(key=key):
             if key not in BENCHMARK[sheet.clause.clause_type].model_fields_set:
                 return f"benchmark {key!r} does not exist"

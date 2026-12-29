@@ -192,6 +192,11 @@ class ExtractedClause(TarotModel):
         exclude_if=_is_empty,
         description="Attributes that the user chose from values in the document",
     )
+    user_left_out: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=_is_empty,
+        description="Attributes that the document does not state, according to the user",
+    )
 
     @field_validator("attributes", mode="before")
     @classmethod
@@ -216,13 +221,17 @@ class ExtractedClause(TarotModel):
             raise ValueError(f"attributes and evidence disagree on {sorted(stated ^ sourced)}")
         if not set(self.user_confirmed) <= self.evidence.keys():
             raise ValueError("a confirmed attribute keeps its quote")
+        if kept := set(self.user_left_out) & (stated | ({"series"} if self.series else set())):
+            raise ValueError(f"attributes that the user left out have a value: {sorted(kept)}")
         return self
 
     @model_validator(mode="after")
     def _review_names_are_attributes(self) -> Self:
-        unknown = set(self.to_review or ()) - {"series", *ATTRIBUTES[self.clause_type].model_fields}
-        if unknown:
+        known = {"series", *ATTRIBUTES[self.clause_type].model_fields}
+        if unknown := set(self.to_review or ()) - known:
             raise ValueError(f"unknown attributes to review: {sorted(unknown)}")
+        if unknown := set(self.user_left_out) - known:
+            raise ValueError(f"unknown attributes left out: {sorted(unknown)}")
         if self.to_review and self.status is Status.ok:
             raise ValueError("ok allows no attributes to review")
         return self

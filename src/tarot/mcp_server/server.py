@@ -307,7 +307,7 @@ def _score(
 def _held_reason(run: _Run, clause_id: str, clause: ExtractedClause) -> str | None:
     recorded = _newest_extraction(run)[clause_id].input.get("notes")
     notes = [str(note) for note in recorded] if isinstance(recorded, list) else []
-    if not (clause.user_supplied or clause.user_confirmed):
+    if not (clause.user_supplied or clause.user_confirmed or clause.user_left_out):
         return "; ".join(notes) or None
     still_open = attributes_to_review(clause) | {c.attribute for c in clause.conflicts}
     settled = ATTRIBUTES[clause.clause_type].model_fields.keys() - still_open
