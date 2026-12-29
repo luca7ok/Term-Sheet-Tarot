@@ -1,6 +1,10 @@
+import json
+
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from tarot.llm import LlmClient
 from tarot.ontology.clauses import (
     BENCHMARK,
     AntiDilution,
@@ -19,6 +23,7 @@ from tarot.schemas.extraction import (
     to_gold,
 )
 from tarot.schemas.status import AttributeConflict, Status
+from tarot.slice.extract import extract_span
 from tarot.slice.rules import RULES_DIR, RuleError, RuleFile, rules_for, score_clause
 
 AD = ClauseType.anti_dilution
@@ -339,3 +344,178 @@ def test_liquidation_terms_of_another_type_are_refused():
 )
 def test_to_gold(extracted, gold):
     assert to_gold(extracted, sole_series=True) == gold
+
+
+AD_CLAUSE = (
+    "The Series A conversion price is subject to broad-based weighted average adjustment. "
+    "No pay-to-play applies."
+)
+BOARD_CLAUSE = (
+    "The Board shall have five members: two elected by the holders of Series A Preferred, "
+    "two elected by the holders of Common Stock and one independent director."
+)
+
+
+def quoted(value, quote):
+    return {"value": value, "quote": quote}
+
+
+def extract(clause_type, block, *replies):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        reply = replies[min(len(requests), len(replies)) - 1]
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+
+    client = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    span = ClauseSpan(start=0, end=len(block), chunk_id="c1")
+    extracted = extract_span(
+        block, span, document_id="d", clause_id="d/x", client=client, clause_type=clause_type
+    )
+    return extracted, requests
+
+
+AD_REPLY = {
+    "method": quoted("broad_based_weighted_average", "broad-based weighted average"),
+    "pay_to_play": quoted(False, "No pay-to-play"),
+}
+BOARD_REPLY = {
+    "investor_seats": quoted(2, "two elected by the holders of Series A Preferred"),
+    "common_seats": quoted(2, "two elected by the holders of Common Stock"),
+    "independent_seats": quoted(1, "one independent director"),
+}
+
+
+def test_anti_dilution_is_extracted_with_its_own_schema_and_prompt():
+    extracted, requests = extract(AD, AD_CLAUSE, AD_REPLY)
+
+    assert extracted.status is Status.ok
+    assert extracted.clause_type is AD
+    assert extracted.attributes == AntiDilutionAttributes(method=BROAD, pay_to_play=False)
+    assert all(item.is_verbatim(AD_CLAUSE) for item in extracted.evidence.values())
+    (request,) = requests
+    schema = request["response_format"]["json_schema"]["schema"]
+    assert set(schema["properties"]) == {"series", "method", "pay_to_play"}
+    system = request["messages"][0]["content"]
+    assert system.startswith("Extract the anti-dilution protection stated in the <span-")
+    assert "liquidation" not in system
+
+
+def test_board_is_extracted_with_whole_seat_counts():
+    extracted, requests = extract(BC, BOARD_CLAUSE, BOARD_REPLY)
+
+    assert extracted.status is Status.ok
+    assert extracted.attributes == BoardCompositionAttributes(
+        investor_seats=2, common_seats=2, independent_seats=1
+    )
+    schema = requests[0]["response_format"]["json_schema"]["schema"]
+    assert set(schema["properties"]) == {
+        "series",
+        "investor_seats",
+        "common_seats",
+        "independent_seats",
+    }
+    assert schema["properties"]["investor_seats"]["properties"]["value"]["type"] == "integer"
+
+
+@pytest.mark.parametrize(
+    ("clause_type", "block", "name", "reply", "reason"),
+    [
+        (AD, AD_CLAUSE, "method", quoted("full_ratchet", "broad-based"), "a different value"),
+        (
+            AD,
+            AD_CLAUSE,
+            "method",
+            quoted("broad_based_weighted_average", "weighted average"),
+            "a different value",
+        ),
+        (AD, AD_CLAUSE, "pay_to_play", quoted(True, "No pay-to-play"), "a different value"),
+        (
+            AD,
+            "The conversion price is not adjusted on a full ratchet basis.",
+            "method",
+            quoted("full_ratchet", "not adjusted on a full ratchet basis"),
+            "a different value",
+        ),
+        (
+            BC,
+            "Holders of Series A Preferred elect two directors.",
+            "investor_seats",
+            quoted(3, "Series A Preferred elect two directors"),
+            "number of seats",
+        ),
+        (
+            BC,
+            "Holders of Series A Preferred elect two directors.",
+            "investor_seats",
+            quoted(3, "two directors"),
+            "who elects these seats",
+        ),
+        (
+            BC,
+            BOARD_CLAUSE,
+            "investor_seats",
+            quoted(2, "two elected by the holders of Common Stock"),
+            "who elects these seats",
+        ),
+        (
+            BC,
+            "Holders of Series A Preferred elect up to two directors.",
+            "investor_seats",
+            quoted(2, "Series A Preferred elect up to two directors"),
+            "number of seats",
+        ),
+        (
+            BC,
+            "Holders of Series A Preferred elect two or three directors.",
+            "investor_seats",
+            quoted(2, "Series A Preferred elect two or three directors"),
+            "number of seats",
+        ),
+    ],
+)
+def test_a_quote_that_does_not_state_its_value_needs_review(
+    clause_type, block, name, reply, reason
+):
+    extracted, requests = extract(clause_type, block, {name: reply})
+
+    assert extracted.status is Status.needs_review
+    assert name not in extracted.evidence
+    assert len(requests) == 2
+    assert reason in requests[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("block", "reply", "seats"),
+    [
+        (
+            "The holders of the Series A Preferred elect one (1) director.",
+            {"investor_seats": quoted(1, "Series A Preferred elect one (1) director")},
+            {"investor_seats": 1},
+        ),
+        (
+            "There shall be no independent directors.",
+            {"independent_seats": quoted(0, "no independent directors")},
+            {"independent_seats": 0},
+        ),
+    ],
+)
+def test_seat_count_wordings_that_are_clear(block, reply, seats):
+    extracted, _ = extract(BC, block, reply)
+    assert extracted.status is Status.ok
+    assert extracted.attributes.model_dump(exclude_none=True) == seats
+
+
+def test_a_board_without_seats_needs_review_and_keeps_no_values():
+    block = "There shall be no Series A directors, no common directors and no independent members."
+    reply = {
+        "investor_seats": quoted(0, "no Series A directors"),
+        "common_seats": quoted(0, "no common directors"),
+        "independent_seats": quoted(0, "no independent members"),
+    }
+    extracted, requests = extract(BC, block, reply)
+
+    assert extracted.status is Status.needs_review
+    assert extracted.evidence == {}
+    assert "the values contradict each other" in requests[1]["messages"][-1]["content"]
