@@ -1,6 +1,7 @@
 import csv
 import importlib
 import io
+import math
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -61,7 +62,9 @@ def _cell_errors(row: int, cells: dict[str, str]) -> list[RowError]:
         if not pattern.fullmatch(cells[name])
     ]
     number = _FORMATS["value"][0].fullmatch(cells["value"])
-    if number and cells["unit"] == "percent" and float(number[0]) > MAX_PERCENT:
+    if number and not math.isfinite(float(number[0])):
+        errors.append(RowError(row=row, column="value", message="this number is too large"))
+    elif number and cells["unit"] == "percent" and float(number[0]) > MAX_PERCENT:
         message = (
             f"{cells['value']!r}: a percent cannot be above 100, so check the value and the unit"
         )

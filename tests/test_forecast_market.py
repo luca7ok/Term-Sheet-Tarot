@@ -159,6 +159,12 @@ def test_a_percent_of_100_and_a_larger_dollar_value_are_accepted(tmp_path, value
     assert load_market_series(path)["down_round_share"].points[-1].value == float(value)
 
 
+@pytest.mark.parametrize("unit", ["percent", "usd_millions", "eur"])
+def test_a_number_too_large_to_store_is_rejected_with_its_row_and_column(tmp_path, unit):
+    path = write(tmp_path, *year(unit="usd_millions"), row(value="9" * 400, unit=unit))
+    assert (6, "value") in rejected(path)
+
+
 def test_every_error_is_listed(tmp_path):
     path = write(tmp_path, row("2025Q1"), row(), row(value="x", unit="y"))
     assert rejected(path) == [(2, "quarter"), (4, "value"), (4, "unit")]
