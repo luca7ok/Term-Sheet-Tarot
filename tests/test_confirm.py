@@ -540,3 +540,30 @@ def test_a_board_with_a_seat_that_no_count_covers_names_every_seat_to_check(tmp_
     assert result["status"] == "ok"
     assert result["clause"]["user_confirmed"] == ["independent_seats", "investor_seats"]
     assert result["clause"]["user_supplied"] == ["common_seats"]
+
+
+def test_a_conflict_recorded_without_its_doubts_puts_every_attribute_in_doubt(tmp_path):
+    half = f"{HALF[:-1]} above three times the original issue price."
+    cap = {CAP: quoted(4, "three times the original issue price")}
+    replies = CONFLICT_REPLIES | {"Section 4.2": CONFLICT_REPLIES["Section 4.2"] | cap}
+    filing = filing_with(tmp_path, replies, ONE, half)
+    path = filing.runs / "r1" / "trace.jsonl"
+    record = json.loads(path.read_text())
+    assert record["output"].pop("to_review") == [CAP]
+    path.write_text(json.dumps(record) + "\n")
+
+    result = confirm(filing, "multiple", 1.5)
+
+    assert (result["status"], result["result"]) == ("needs_review", None)
+    assert result["clause"]["to_review"] == [
+        "dividends_included",
+        "original_issue_price",
+        "participating",
+        CAP,
+        "seniority",
+    ]
+
+
+def test_a_conflict_without_other_doubts_records_that_there_are_none(conflict):
+    (record,) = traces.read("r1", conflict.runs)
+    assert record.output["to_review"] == []

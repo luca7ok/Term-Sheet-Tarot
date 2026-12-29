@@ -159,6 +159,10 @@ def _is_empty(names: tuple[str, ...]) -> bool:
     return not names
 
 
+def _is_not_recorded(names: tuple[str, ...] | None) -> bool:
+    return names is None
+
+
 class ExtractedClause(TarotModel):
     document_id: str = Field(min_length=1)
     clause_id: str = Field(min_length=1)
@@ -172,10 +176,11 @@ class ExtractedClause(TarotModel):
     evidence: dict[str, Evidence] = Field(default_factory=dict)
     conflicts: tuple[AttributeConflict, ...] = ()
     confidence: float | None = Field(default=None, ge=0, le=1, strict=True)
-    to_review: tuple[str, ...] = Field(
-        default=(),
-        exclude_if=_is_empty,
-        description="Attributes in doubt, apart from those listed in conflicts",
+    to_review: tuple[str, ...] | None = Field(
+        default=None,
+        exclude_if=_is_not_recorded,
+        description="Attributes in doubt, apart from those listed in conflicts. "
+        "Null if an older run did not record them, so any attribute can be in doubt",
     )
     user_supplied: tuple[str, ...] = Field(
         default=(),
@@ -215,7 +220,7 @@ class ExtractedClause(TarotModel):
 
     @model_validator(mode="after")
     def _review_names_are_attributes(self) -> Self:
-        unknown = set(self.to_review) - {"series", *ATTRIBUTES[self.clause_type].model_fields}
+        unknown = set(self.to_review or ()) - {"series", *ATTRIBUTES[self.clause_type].model_fields}
         if unknown:
             raise ValueError(f"unknown attributes to review: {sorted(unknown)}")
         if self.to_review and self.status in (Status.ok, Status.missing_evidence):
@@ -249,18 +254,21 @@ class ExtractedClause(TarotModel):
 
 
 def attributes_to_review(clause: ExtractedClause) -> set[str]:
-    if clause.status is Status.needs_review and not clause.to_review:
-        return set(ATTRIBUTES[clause.clause_type].model_fields)
-    return set(clause.to_review)
+    conflicting = {conflict.attribute for conflict in clause.conflicts}
+    if (conflicting and clause.to_review is None) or (
+        clause.status is Status.needs_review and not clause.to_review
+    ):
+        return ATTRIBUTES[clause.clause_type].model_fields.keys() - conflicting
+    return set(clause.to_review or ())
 
 
 def held_for_review(clause: ExtractedClause, names: Iterable[str]) -> ExtractedClause:
-    added = set(names) - {conflict.attribute for conflict in clause.conflicts}
-    everything_is_in_doubt = clause.status is Status.needs_review and not clause.to_review
-    if not added or everything_is_in_doubt or clause.status is Status.missing_evidence:
+    in_doubt = attributes_to_review(clause)
+    added = set(names) - in_doubt - {conflict.attribute for conflict in clause.conflicts}
+    if not added or clause.status is Status.missing_evidence:
         return clause
     status = Status.needs_review if clause.status is Status.ok else clause.status
-    to_review = tuple(sorted(added | set(clause.to_review)))
+    to_review = tuple(sorted(added | in_doubt))
     return clause.model_copy(update={"status": status, "to_review": to_review})
 
 
