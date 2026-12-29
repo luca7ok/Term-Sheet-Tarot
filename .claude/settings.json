@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "ask": [
+      "Edit(/data/golden/**)",
+      "Edit(/pyproject.toml)",
+      "Edit(/ruff.toml)",
+      "Edit(/.claude/settings.json)"
+    ],
+    "deny": [
+      "Bash(git push * main)",
+      "Bash(git push * main *)",
+      "Bash(git push *:main)",
+      "Bash(git push *:main *)",
+      "Bash(git push *refs/heads/main*)"
+    ]
+  }
+}
