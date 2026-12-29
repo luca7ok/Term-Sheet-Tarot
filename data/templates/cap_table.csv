@@ -1,0 +1,4 @@
+holder,share_class,shares,invested,liquidation_multiple,participating,participation_cap_multiple,seniority_rank
+Example Founder,common,8000000,0,none,none,none,none
+Example Seed Fund,Series Seed,1000000,1000000,1,false,none,2
+Example Series A Fund,Series A,2000000,5000000,1,true,3,1
