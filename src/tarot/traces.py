@@ -1,10 +1,12 @@
+import os
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
 from tarot.schemas import RunId, TraceRecord
 
-RUNS = Path("runs")
+RUNS_SETTING = "TAROT_RUNS_DIR"
+RUNS = Path(os.environ.get(RUNS_SETTING, "runs"))
 _RUN_ID: TypeAdapter[str] = TypeAdapter(RunId)
 
 

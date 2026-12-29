@@ -349,17 +349,32 @@ def expire_uploads(places: Places, now: datetime) -> ExpiryResult:
     )
 
 
+def _missing(name: str, setting: str) -> str:
+    return f"error: {name} does not exist: set {setting} to its absolute path"
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    database = Path(os.environ.get("TAROT_DB", "data/tarot.db"))
+    upload_dir = Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads"))
+    no_runs = None if traces.RUNS.is_dir() else _missing("the runs folder", traces.RUNS_SETTING)
+    if not database.is_file():
+        raise SystemExit(_missing("the database", "TAROT_DB"))
+    if not upload_dir.is_dir():
+        raise SystemExit(_missing("the upload folder", "TAROT_UPLOAD_DIR"))
+    if no_runs and traces.RUNS_SETTING in os.environ:
+        raise SystemExit(no_runs)
     places = Places(
-        Store(Path(os.environ.get("TAROT_DB", "data/tarot.db"))),
+        Store(database),
         QdrantClient(url=os.environ.get("QDRANT_URL", "http://localhost:6333")),
-        Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
+        upload_dir,
         traces.RUNS,
     )
     result = expire_uploads(places, datetime.now(UTC))
     print(result.model_dump_json())
+    if no_runs and result.deleted:
+        raise SystemExit(f"{no_runs}, then run this again to delete the run traces")
     return 1 if result.not_finished else 0
 
 

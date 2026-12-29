@@ -1,7 +1,13 @@
+import json
 import logging
 import os
 import sqlite3
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 import pytest
@@ -355,3 +361,89 @@ def test_text_that_an_older_program_replaced_is_gone_after_every_deletion(deps, 
         ingest(deps, "walrus-deal")
         assert delete(deps)["status"] == DONE
         assert b"badger" not in (tmp_path / "t.db").read_bytes()
+
+
+class EmptyIndex(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"status": "ok", "time": 0.1, "result": {"exists": False}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+@contextmanager
+def empty_index():
+    server = HTTPServer(("127.0.0.1", 0), EmptyIndex)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def daily_command(home, **settings):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TAROT_") or "LOCK" in k}
+    return subprocess.run(
+        [sys.executable, "-m", "tarot.retention"],
+        cwd=home,
+        env=env | {name: str(value) for name, value in settings.items()},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_the_command_finds_the_traces_from_any_folder(deps, tmp_path):
+    ingest(deps, "walrus-deal", run_id="r1")
+    set_upload_time(deps, datetime(2020, 1, 1, tzinfo=UTC))
+    (tmp_path / "home").mkdir()
+    with empty_index() as url:
+        run = daily_command(
+            tmp_path / "home",
+            TAROT_DB=tmp_path / "t.db",
+            TAROT_UPLOAD_DIR=deps.upload_dir,
+            TAROT_RUNS_DIR=deps.runs,
+            QDRANT_URL=url,
+        )
+    assert (run.returncode, json.loads(run.stdout)["deleted"]) == (0, 1), run.stderr
+    assert list(deps.runs.iterdir()) == []
+    assert "walrus" not in run.stdout + run.stderr
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("TAROT_DB", "the database does not exist"),
+        ("TAROT_UPLOAD_DIR", "the upload folder does not exist"),
+        ("TAROT_RUNS_DIR", "the runs folder does not exist"),
+    ],
+)
+@pytest.mark.parametrize("is_set", [True, False])
+def test_the_command_fails_when_a_place_does_not_exist(deps, tmp_path, missing, message, is_set):
+    ingest(deps, "walrus-deal", run_id="r1")
+    set_upload_time(deps, datetime(2020, 1, 1, tzinfo=UTC))
+    settings = {
+        "TAROT_DB": tmp_path / "t.db",
+        "TAROT_UPLOAD_DIR": deps.upload_dir,
+        "TAROT_RUNS_DIR": deps.runs,
+    }
+    home = tmp_path / "home"
+    home.mkdir()
+    settings[missing] = tmp_path / "nowhere"
+    if not is_set:
+        del settings[missing]
+    with empty_index() as url:
+        run = daily_command(home, **settings, QDRANT_URL=url)
+    assert run.returncode != 0
+    assert f"error: {message}: set {missing}" in run.stderr
+    assert "Traceback" not in run.stderr
+    assert list(home.iterdir()) == []
+    assert not (tmp_path / "nowhere").exists()
+    assert (deps.runs / "r1/trace.jsonl").exists()
