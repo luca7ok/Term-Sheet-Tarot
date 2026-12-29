@@ -8,14 +8,52 @@ _CHARTER = (
     r"(?:certificates? of (?:incorporation|designations?)|charter|articles of (?:incorporation|"
     r"association)|by-?laws|memorandum)"
 )
+_TERM = r"(?:dividends?|distributions?|liquidation|redemption|dissolution|winding[- ]up|voting|conversion)"
+_THE_RIGHT_TO = (
+    r"(?:(?:the|any)\s+)?(?:payments?|declaration|distributions?|rights?|amounts?)\s+"
+    r"(?:of|upon|on|in|to receive)\s+"
+)
+_CORPORATE_ACTION = (
+    r"(?:splits?|dividends?|combinations?|recapitalizations?|subdivisions?|reclassifications?"
+    r"|reorganizations?|like|events?|transactions?)"
+)
 _NOT_A_MATTER = re.compile(
-    r"\bby\b[^.;()]{0,120}?\b(?:otherwise|other means|similar transaction)\b"
+    r"\bby\b(?:(?!\b(?:holders?|stockholders?|shareholders?|preferred|common|not|shall|will|pay"
+    r"|declare|redeem|repurchase|incur|sell|issue|create)\b)[^.;()]){0,120}?"
+    r"\b(?:otherwise|other means|similar transaction)\b"
     r"|\bmerger,? (?:or )?consolidation,? or otherwise\b"
-    r"|\b(?:redemption|liquidation|dividend)\s+(?:prices?|preferences?|rates?|rights?|amounts?)\b"
-    r"|\b(?:with respect to|as to|regarding)\s+(?:the\s+)?(?:payment of\s+|right to receive\s+)?"
-    r"(?:dividends?|liquidation|redemption|distribution)\b[^.;:]{0,120}"
+    rf"|\b{_TERM}(?:(?:,|,?\s+(?:and/or|and|or))\s+{_TERM})*"
+    r"\s+(?:prices?|preferences?|rates?|rights?|amounts?|provisions?|proceeds)\b"
+    rf"|\b(?:with respect to|as to|regarding|relating to)\s+(?:{_THE_RIGHT_TO})?{_TERM}\b"
+    rf"(?:(?:,|,?\s+(?:and/or|and|or))\s+(?:{_THE_RIGHT_TO}|(?:up)?on\s+)?{_TERM}\b"
+    r"(?!\s+of\s+(?:any|its|all|shares|stock)\b))*"
+    r"|(?<!vote )\b(?:upon|on|in|in the event of)\s+(?:(?:the|any|a|such)\s+)?"
+    r"(?:voluntary or involuntary\s+)?liquidation"
+    r"(?:,?\s+(?:(?:and|or)\s+)?(?:dissolution|winding[- ]up))*\b"
+    r"|\([^()]*\badjust\w*[^()]*\)"
+    rf"|\badjust(?:ed|ments?)\b[^.;()]{{0,60}}?\b{_CORPORATE_ACTION}\b"
+    rf"(?:(?:,|,?\s+(?:and|or))\s+(?:(?:stock|other|similar|any|the)\s+)*{_CORPORATE_ACTION}\b)*"
     r"|\bit being understood that\b[^.;]*",
     re.IGNORECASE,
+)
+_EXCEPTION_IN_BRACKETS = re.compile(
+    r"\((?:other than|except|excluding|provided|but)\b"
+    r"(?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)",
+    re.IGNORECASE,
+)
+_LEADING_EXCEPTION = re.compile(r"^\W*except\b[^,;]*,", re.IGNORECASE)
+_EXCEPTION = (
+    r"(?:(?<=[\w)%\"',;]\s)(?:other than|except(?:ing)?(?!\s+as\b)|excluding|save for"
+    r"|but(?!\s+(?:not limited|without limit))"
+    r"|provided(?:,?\s+(?:however|further|that)\b,?)+)"
+    r"|(?:;|\band)\s+(?:(?:the\s+)?(?:company|corporation|it)\s+)?may(?!\s+(?:not|only)\b))\b"
+)
+_SHORT_EXCEPTION = re.compile(rf"{_EXCEPTION}[^,;]*", re.IGNORECASE)
+_LONG_EXCEPTION = re.compile(
+    rf"{_EXCEPTION}(?:\s*\((?:i|a|x|1)\)[^;]*|(?:(?!\s\(\w{{1,4}}\)\s)[^;])*)", re.IGNORECASE
+)
+_SENTENCE_END = re.compile(
+    r"(?<=[\w)%\"']{2})(?<!\s\d\d)\.\s+(?!\(?[A-Za-z]{1,4}[).]\s)(?=\W*[A-Z])"
 )
 _MATTERS: dict[VetoMatter, str] = {
     VetoMatter.amend_charter: (
@@ -36,11 +74,16 @@ _MATTERS: dict[VetoMatter, str] = {
     ),
     VetoMatter.dividends: r"\bdividends?\b",
     VetoMatter.liquidation_or_sale: (
-        r"\b(?:liquidat(?:e|es|ing)|dissolv\w+|dissolution|wind(?:ing)?[- ]up|merge[rs]?"
-        r"|consolidat\w+|change (?:of|in) control|asset transfer|acquisition)\b"
-        r"|\b(?:liquidation event|voluntary liquidation|liquidation, )"
+        r"\b(?:liquidat(?:e|es|ing|ion)|dissolv\w+|dissolution|wind(?:ing)?[- ]up|merge[rs]?"
+        r"|consolidat(?:e|es|ing|ions?)|(?:merged|consolidated) (?:with|into)"
+        r"|change (?:of|in) control|asset transfer"
+        r"|acquisition(?!\s+(?:by the|of (?:another|other|any|an?|all|shares|stock|securities"
+        r"|equity|capital|assets))\b))\b"
         r"|\b(?:sale|sell|lease|dispos\w+|transfer|convey\w*)\b[^;]{0,120}?"
-        r"\b(?:all or substantially all|substantially all|the company|the corporation)\b"
+        r"\b(?:substantially all|all of (?:its|the|their)\b[^;,]{0,40}?"
+        r"\b(?:assets|property|properties|business))\b"
+        r"|\b(?:sale|sell|dispos\w+|transfer)\s+(?:of\s+)?the (?:company|corporation)\b"
+        r"(?!'s?\s+(?:stock|shares|securities|capital|equity))"
     ),
     VetoMatter.debt_above_threshold: r"\b(?:indebtedness|debts?|borrow\w*)\b",
     VetoMatter.redemption: r"\b(?:redeem\w*|redemptions?|repurchas\w*)\b",
@@ -123,8 +166,9 @@ _CARVED = re.compile(
 _NOT_CARVED = re.compile(_NOT_CARVED_OUT, re.IGNORECASE)
 
 
-def matters_named(text: str) -> set[VetoMatter]:
-    listed = _NOT_A_MATTER.sub(" ", text)
+def matters_named(text: str, exception: re.Pattern[str] = _LONG_EXCEPTION) -> set[VetoMatter]:
+    listed = _LEADING_EXCEPTION.sub(" ", _EXCEPTION_IN_BRACKETS.sub(" ", text))
+    listed = exception.sub(" ", _NOT_A_MATTER.sub(" ", listed))
     return {matter for matter, words in _MATTERS.items() if re.search(words, listed, re.IGNORECASE)}
 
 
@@ -150,11 +194,14 @@ def _unsupported_matters(value: Any, quote: str, sentence: str) -> str | None:
         return "the sentence does not give these holders a veto"
     if not (_NEEDS_CONSENT.search(sentence) and _HOLDERS.search(sentence)):
         return "the text around the quote does not ask for the consent of holders"
-    named = matters_named(quote)
-    if not set(value) <= named:
-        return "the quote does not name every matter in the value"
-    if named - set(value):
-        return "the quote names a matter that the value leaves out"
+    if _SENTENCE_END.search(quote):
+        return "the quote runs into the next sentence"
+    for exception in (_SHORT_EXCEPTION, _LONG_EXCEPTION):
+        named = matters_named(quote, exception)
+        if not set(value) <= named:
+            return "the quote does not name every matter in the value"
+        if named - set(value):
+            return "the quote names a matter that the value leaves out"
     return None
 
 
