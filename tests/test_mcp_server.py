@@ -91,6 +91,7 @@ def test_tools_listed(tmp_path):
             "query_graph",
             "score_clause",
             "simulate_payout",
+            "load_company_data",
             "forecast_market",
         }
 

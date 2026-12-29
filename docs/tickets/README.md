@@ -86,7 +86,7 @@ People can start now on:
 | [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces | done | W0-03, W1-01, W1-02, W1-08 |
 | [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses` | ready-for-agent | W2-02, W2-03 |
 | [W2-05](W2-05-draw-spread.md) Draw the three-card spread | ready-for-agent | W1-05, W2-02, W2-03, W2-07 |
-| [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors | ready-for-agent | W0-02, W1-08 |
+| [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors | done | W0-02, W1-08 |
 | [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral | done | W0-01, W2-03 |
 | [W2-08](W2-08-forecast-runway.md) Forecast company runway from KPIs | ready-for-agent | W2-06, W2-07 |
 | [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table | ready-for-agent | W1-02, W2-03, W2-06, W2-20 |
