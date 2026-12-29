@@ -173,7 +173,11 @@ def _hold_seats_that_may_add_up(
             if not (different_series and conflict.attribute == _INVESTOR_SEATS)
         )
         status = Status.conflict_detected if conflicts else Status.needs_review
-        return clause.model_copy(update={"status": status, "conflicts": conflicts})
+        in_doubt = attributes_to_review(clause) | {_INVESTOR_SEATS}
+        to_review = tuple(sorted(in_doubt - {conflict.attribute for conflict in conflicts}))
+        return clause.model_copy(
+            update={"status": status, "conflicts": conflicts, "to_review": to_review}
+        )
 
     return tuple(held(clause) for clause in merged)
 

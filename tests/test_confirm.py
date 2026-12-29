@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -7,14 +8,15 @@ from test_mcp_server import call, refusal, trace_bytes
 from test_slice import FilingWithFakeModel, quoted
 
 from tarot import traces
+from tarot.ingest.chunk import chunk
 from tarot.ontology.clauses import ClauseType
-from tarot.schemas import Span, Status
+from tarot.schemas import Span, Status, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause, held_for_review
 from tarot.schemas.status import AttributeConflict
 from tarot.slice.__main__ import _lines
 from tarot.slice.confirm import ChoiceRejected, settle
 from tarot.slice.explain import build_fact_sheet, render_template
-from tarot.slice.locate import _merge
+from tarot.slice.locate import _merge, extract_document
 from tarot.slice.rules import rules_for, score_clause
 from tarot.slice.run import ClauseReading
 from tarot.slice.verify import verify_paragraph
@@ -443,3 +445,98 @@ def test_two_caps_and_non_participation_leave_every_side_open(tmp_path):
     confirm(filing, CAP, None)
     uncapped = confirm(filing, "participating", False)
     assert (uncapped["status"], uncapped["result"]["score"]) == ("ok", 20)
+
+
+BOARD_ID = "d/board_composition/1"
+BOARD = (
+    "Section 4.6 Election of Directors. Holders of Series A Preferred elect two directors. "
+    "Holders of Common Stock elect two directors. The board has one independent director."
+)
+BOARD_REPLY = {
+    "investor_seats": quoted(2, "Series A Preferred elect two directors"),
+    "common_seats": quoted(2, "Common Stock elect two directors"),
+    "independent_seats": quoted(1, "one independent director"),
+}
+SERIES_B_BOARD = "Section 4.7 Board of Directors. Holders of Series B Preferred elect one director."
+SERIES_B_SEATS = {"investor_seats": quoted(1, "Series B Preferred elect one director")}
+
+
+def record_clauses(filing, clauses, **source):
+    text = filing.deps.store.get("d").text
+    for clause in clauses:
+        traces.append(
+            TraceRecord(
+                run_id="r1",
+                document_id="d",
+                clause_id=clause["clause_id"],
+                step="extract",
+                status=clause["status"],
+                input={"clauses": len(clauses)} | source,
+                output=clause,
+                created_at=datetime.now(UTC),
+                text_sha256=sha256_hex(text),
+            ),
+            filing.runs,
+        )
+
+
+def board_run(tmp_path, replies, *sections):
+    filing = FilingWithFakeModel(tmp_path, replies, *sections)
+    deps = filing.deps
+    parsed = deps.store.get("d")
+    found = extract_document(
+        parsed.text,
+        chunk(parsed, deps.variant, deps.count_tokens),
+        document_id="d",
+        client=filing.client,
+        qdrant=deps.qdrant,
+        embed=deps.embed,
+        variant=deps.variant,
+        clause_type=ClauseType.board_composition,
+    )
+    record_clauses(filing, [clause.model_dump(mode="json") for clause in found])
+    return filing, found
+
+
+def confirm_seats(filing, name, value):
+    handles = HANDLES | {"clause_id": BOARD_ID}
+    result = call(filing.deps, "confirm_value", **handles, attribute=name, value=value)
+    return result.structured_content
+
+
+def test_seats_of_two_series_that_may_add_up_are_settled_by_the_user(tmp_path):
+    replies = {"Section 4.6": BOARD_REPLY, "Section 4.7": SERIES_B_SEATS}
+    filing, (held,) = board_run(tmp_path, replies, BOARD, SERIES_B_BOARD)
+    assert (held.status, held.to_review) == (Status.needs_review, ("investor_seats",))
+
+    result = confirm_seats(filing, "investor_seats", 3)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 20)
+    assert result["clause"]["user_supplied"] == ["investor_seats"]
+
+
+def test_a_seat_that_may_add_up_is_in_doubt_beside_another_doubt(tmp_path):
+    replies = {
+        "Section 4.6": BOARD_REPLY,
+        "Section 4.7": SERIES_B_SEATS | {"common_seats": quoted(1, "not in the section")},
+    }
+    filing, (held,) = board_run(tmp_path, replies, BOARD, SERIES_B_BOARD)
+    assert held.to_review == ("common_seats", "investor_seats")
+
+    assert confirm_seats(filing, "investor_seats", 3)["clause"]["to_review"] == ["common_seats"]
+    assert confirm_seats(filing, "common_seats", 2)["status"] == "ok"
+
+
+def test_a_board_with_a_seat_that_no_count_covers_names_every_seat_to_check(tmp_path):
+    board = f"{BOARD} The Chief Executive Officer shall also be a director."
+    filing, (held,) = board_run(tmp_path, {"Section 4.6": BOARD_REPLY}, board)
+    assert held.to_review == ("common_seats", "independent_seats", "investor_seats")
+    assert held.evidence.keys() == set(held.to_review)
+
+    confirm_seats(filing, "investor_seats", 2)
+    confirm_seats(filing, "independent_seats", 1)
+    result = confirm_seats(filing, "common_seats", 3)
+
+    assert result["status"] == "ok"
+    assert result["clause"]["user_confirmed"] == ["independent_seats", "investor_seats"]
+    assert result["clause"]["user_supplied"] == ["common_seats"]
