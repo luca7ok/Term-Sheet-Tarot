@@ -1,0 +1,18 @@
+# Draft weights, to be calibrated in E8 (Week 12).
+clause_type: protective_provisions
+version: "0.1-draft"
+benchmark:
+  veto_matters:
+    - amend_charter
+    - new_senior_security
+    - change_board_size
+    - dividends
+    - liquidation_or_sale
+    - debt_above_threshold
+    - redemption
+  voting_threshold: majority
+rules:
+  - {id: PP-BASE,          when: "true",                                       points: 20}
+  - {id: PP-SUPERMAJORITY, when: "voting_threshold == 'supermajority'",        points: 10}
+  - {id: PP-NO-SALE-VETO,  when: "'liquidation_or_sale' not in veto_matters",  points: -10}
+  - {id: PP-NO-DEBT-VETO,  when: "'debt_above_threshold' not in veto_matters", points: -5}

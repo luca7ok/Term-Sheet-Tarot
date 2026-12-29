@@ -6,7 +6,7 @@ from enum import StrEnum
 from functools import cache
 from pathlib import Path
 from types import NoneType
-from typing import Annotated, Self, get_args
+from typing import Annotated, Any, Self, get_args, get_origin
 
 import yaml
 from pydantic import Field, StrictInt, ValidationInfo, field_validator, model_validator
@@ -42,9 +42,9 @@ _FLOAT_ERROR_DECIMALS = 9
 RULES_DIR = Path(__file__).parents[3] / "rules"
 
 
-def _non_null_type(annotation: object) -> type:
+def _non_null_type(annotation: object) -> Any:
     [stated] = [arg for arg in get_args(annotation) if arg is not NoneType]
-    unannotated: type = getattr(stated, "__origin__", stated)
+    unannotated = stated.__origin__ if get_origin(stated) is Annotated else stated
     return float if unannotated is int else unannotated
 
 
@@ -177,6 +177,13 @@ def _compile(node: ast.expr, names: Collection[str]) -> Condition:
             ordering = _ORDERINGS[type(op)]
             low, high = _compile(left, names), _compile(right, names)
             return lambda attrs: ordering(_number(low(attrs)), _number(high(attrs)))
+        case ast.Compare(
+            left=ast.Constant(value=str() as member),
+            ops=[ast.In() | ast.NotIn() as op],
+            comparators=[ast.Name(id=name)],
+        ) if name in names:
+            wanted = isinstance(op, ast.In)
+            return lambda attrs: (member in _set(attrs[name], node)) == wanted
     raise RuleError(f"{ast.unparse(node)!r} is not allowed in a condition")
 
 
@@ -198,13 +205,21 @@ def _type_of(node: ast.expr, types: Mapping[str, type]) -> type:
         case ast.Compare(left=left, ops=[ast.Is() | ast.IsNot()]):
             _type_of(left, types)
             return bool
+        case ast.Compare(left=left, ops=[ast.In() | ast.NotIn()], comparators=[right]):
+            holder = _type_of(right, types)
+            if get_origin(holder) is not frozenset:
+                raise RuleError(f"{ast.unparse(node)!r} is not allowed in a condition")
+            if _is_member(left, get_args(holder)[0]):
+                return bool
         case ast.Compare(left=left, ops=[op], comparators=[right]):
             a, b = _type_of(left, types), _type_of(right, types)
             if type(op) in _ORDERINGS:
                 comparable = a is b is float
             else:
                 comparable = (
-                    (a is b and a is not NoneType) or _is_member(left, b) or _is_member(right, a)
+                    (a is b and isinstance(a, type) and a is not NoneType)
+                    or _is_member(left, b)
+                    or _is_member(right, a)
                 )
             if comparable:
                 return bool
@@ -212,7 +227,12 @@ def _type_of(node: ast.expr, types: Mapping[str, type]) -> type:
 
 
 def _is_member(node: ast.expr, enum: type) -> bool:
-    return isinstance(node, ast.Constant) and issubclass(enum, StrEnum) and node.value in enum
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(enum, type)
+        and issubclass(enum, StrEnum)
+        and node.value in enum
+    )
 
 
 def _require_boolean(node: ast.expr, types: Mapping[str, type]) -> None:
@@ -231,6 +251,14 @@ def _boolean(value: object) -> bool:
     if isinstance(value, bool):
         return value
     raise RuleError(f"expected true or false, got {value!r}")
+
+
+def _set(value: object, node: ast.expr) -> frozenset[object]:
+    if isinstance(value, frozenset):
+        return value
+    if value is None:
+        raise RuleError(f"{ast.unparse(node)!r} looks inside a null value")
+    raise RuleError(f"{ast.unparse(node)!r} is not allowed in a condition")
 
 
 def _number(value: object) -> float:
