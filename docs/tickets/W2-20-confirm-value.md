@@ -1,6 +1,6 @@
 # W2-20: Let the user confirm or correct a value
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** When a clause is in conflict or needs review, the user picks a value or types one. The choice is logged and the clause is scored again.
 
