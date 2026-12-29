@@ -13,7 +13,7 @@ from tarot.ontology.clauses import (
     VetoMatter,
     VotingThreshold,
 )
-from tarot.schemas.extraction import DragAlongAttributes, ExtractedClause, to_gold
+from tarot.schemas.extraction import ATTRIBUTES, DragAlongAttributes, ExtractedClause, to_gold
 from tarot.schemas.status import Status
 from tarot.slice.rules import REQUIRED, RULES_DIR, RuleError, RuleFile, rules_for, score_clause
 
@@ -209,6 +209,13 @@ def test_the_benchmark_clause_is_extracted_and_scores_20(clause_type, block, rep
     assert set(schema["properties"]) == {"series", *reply}
 
 
+@pytest.mark.parametrize("clause_type", list(ATTRIBUTES))
+def test_no_reply_schema_uses_a_keyword_that_the_model_server_refuses(clause_type):
+    _, requests = extract(clause_type, "Nothing is stated here.", {})
+
+    assert "uniqueItems" not in json.dumps(requests[0]["response_format"])
+
+
 def veto(matters, quote, block):
     return PP, "veto_matters", matters, quote, block
 
@@ -308,11 +315,12 @@ SECOND = "Section 6.2 Protective Provisions of the Preferred. " + PROTECTIVE
 )
 def test_order_is_no_conflict_but_a_different_set_is(tmp_path, other, status):
     quote = VETO_LIST if len(other) > 1 else "pay any dividend"
+    second = SECOND.replace(VETO_LIST, quote)
     replies = {
         "Section 6.1": {"veto_matters": quoted(list(VetoMatter), VETO_LIST)},
         "Section 6.2": {"veto_matters": quoted(other, quote)},
     }
-    (found,), _ = locate(tmp_path, PP, replies, FIRST, SECOND)
+    (found,), _ = locate(tmp_path, PP, replies, FIRST, second)
 
     assert found.status is status
     if status is Status.conflict_detected:

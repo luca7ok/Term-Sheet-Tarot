@@ -1,0 +1,83 @@
+name: tarot-serving
+
+x-vllm: &vllm
+  image: vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2
+  restart: unless-stopped
+  ipc: host
+  environment:
+    VLLM_NO_USAGE_STATS: "1"
+    HF_HUB_DISABLE_TELEMETRY: "1"
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+    interval: 10s
+    timeout: 5s
+    retries: 3
+    start_period: 30m
+  deploy: &gpu
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${TAROT_GPU:-0}"]
+            capabilities: [gpu]
+
+services:
+  llm:
+    <<: *vllm
+    command: >-
+      Qwen/Qwen3.5-4B
+      --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+      --gpu-memory-utilization 0.36
+      --max-model-len 32768
+      --language-model-only
+      --default-chat-template-kwargs '{"enable_thinking": false}'
+      --max-lora-rank 32
+      --max-loras 2
+      ${TAROT_LORA_A:+--enable-lora}
+      ${TAROT_LORA_B:+--enable-lora}
+      --lora-modules "${TAROT_LORA_A:+lora-a=/adapters/a}" "${TAROT_LORA_B:+lora-b=/adapters/b}"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      - ${TAROT_LORA_A:-/dev/null}:/adapters/a:ro
+      - ${TAROT_LORA_B:-/dev/null}:/adapters/b:ro
+
+  policy:
+    <<: *vllm
+    command: >-
+      mistralai/Shieldstral-1.0-3B
+      --revision 2bee23abfda3100a092272f402910449148a4a64
+      --gpu-memory-utilization 0.27
+      --max-model-len 12288
+      --language-model-only
+    depends_on:
+      llm:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+
+  ocr:
+    profiles: [ocr]
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:paddleocr3.8-nvidia-gpu-sm120@sha256:0f02d0d3ed4448195ff408bd8c2369671d19951d4c01e17fc17e8108b23af16e
+    restart: "no"
+    user: root
+    ipc: host
+    command: paddlex --serve --pipeline PaddleOCR-VL-1.6 --device gpu:0 --host 0.0.0.0 --port 8080
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - paddlex-cache:/home/paddleocr/.paddlex
+    deploy: *gpu
+
+volumes:
+  hf-cache:
+  paddlex-cache:
