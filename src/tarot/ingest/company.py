@@ -602,7 +602,7 @@ _TERMS = (
 )
 _CAN_BE_NONE = frozenset(_TERMS)
 
-_TABLE = (
+TABLE = (
     "CREATE TABLE IF NOT EXISTS company_data (company_id TEXT, kind TEXT, data_json TEXT,"
     " file_name TEXT, content_hash TEXT, loaded_at TEXT, PRIMARY KEY (company_id, kind))"
 )
@@ -617,9 +617,9 @@ def put_company_data(
             message = f"the sheet has no months: the {len(stored.months)} stored months were kept"
             raise CompanyDataRejected([RowError(row=2, column="month", message=message)])
     kind = CompanyDataKind.cap_table if isinstance(data, CapTable) else CompanyDataKind.kpi
-    with store.db:
-        store.db.execute(_TABLE)
-        store.db.execute(
+    with store.writing() as db:
+        db.execute(TABLE)
+        db.execute(
             "INSERT OR REPLACE INTO company_data VALUES (?, ?, ?, ?, ?, ?)",
             (
                 data.company_id,
@@ -633,8 +633,7 @@ def put_company_data(
 
 
 def _stored(store: Store, company_id: str, kind: CompanyDataKind) -> str | None:
-    with store.db:
-        store.db.execute(_TABLE)
+    store.db.execute(TABLE)
     row = store.db.execute(
         "SELECT data_json FROM company_data WHERE company_id = ? AND kind = ?", (company_id, kind)
     ).fetchone()

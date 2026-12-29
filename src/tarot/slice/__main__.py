@@ -102,6 +102,8 @@ def main(
         readings = run_slice(args.document_id, args.run_id, deps, client or LlmClient(), deal=deal)
     except (LlmError, ValueError) as error:
         raise SystemExit(f"error: {error}") from error
+    except sqlite3.Error as error:
+        raise SystemExit(f"error: database unavailable: {error}") from error
     except ApiException as error:
         raise SystemExit(f"error: search index unavailable: {error}") from error
     print("\n\n".join("\n".join(_lines(r)) for r in readings))

@@ -95,6 +95,7 @@ def test_tools_listed(tmp_path):
             "simulate_payout",
             "confirm_value",
             "load_company_data",
+            "delete_document",
             "forecast_market",
         }
 
