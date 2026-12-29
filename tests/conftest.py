@@ -27,5 +27,7 @@ def pdf_reader(monkeypatch, recorded_pdf_pages):
         monkeypatch.setattr(
             parse,
             "_render_pages",
-            lambda raw, numbers: {n: b"\x89PNG\r\n\x1a\n page %d" % n for n in numbers},
+            lambda raw, numbers: {
+                n: parse.PageImage(b"\x89PNG\r\n\x1a\n page %d" % n, has_ink=True) for n in numbers
+            },
         )
