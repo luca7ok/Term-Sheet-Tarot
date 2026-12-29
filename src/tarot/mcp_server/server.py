@@ -18,7 +18,14 @@ from qdrant_client import QdrantClient
 from tarot import traces
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
-from tarot.ingest.parse import DocumentRejected, Store, load_or_parse
+from tarot.ingest.ocr import OcrReader, read_page
+from tarot.ingest.parse import (
+    PAGE_IMAGE_FOLDER,
+    DocumentRejected,
+    ParsedDocument,
+    Store,
+    load_or_parse,
+)
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
 from tarot.retrieval.search import Hit, search
@@ -54,6 +61,15 @@ class Deps:
     upload_dir: Path
     check_policy: Callable[[str, Policy], PolicyResult]
     runs: Path
+    ocr: OcrReader | None = None
+
+
+def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
+    folder = upload_dir / PAGE_IMAGE_FOLDER
+    for page in parsed.document.pages:
+        if page.image is not None:
+            folder.mkdir(exist_ok=True)
+            (folder / page.image).write_bytes(parsed.page_images[page.number])
 
 
 def default_deps() -> Deps:
@@ -66,6 +82,7 @@ def default_deps() -> Deps:
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
         check_policy,
         traces.RUNS,
+        read_page,
     )
 
 
@@ -182,6 +199,11 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
         raise ToolError(
             f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
         ) from error
+
+
+def _held_reason(run: _Run, clause_id: str) -> str | None:
+    notes = _newest_extraction(run)[clause_id].input.get("notes")
+    return "; ".join(map(str, notes)) if isinstance(notes, list) and notes else None
 
 
 def _is_preference(record: TraceRecord) -> bool:
@@ -306,7 +328,9 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
         try:
-            parsed, cached = load_or_parse(d.store, p, document_id, DocumentSource.UPLOAD)
+            parsed, cached = load_or_parse(
+                d.store, p, document_id, DocumentSource.UPLOAD, ocr=d.ocr
+            )
         except DocumentRejected as error:
             raise ToolError(f"{p.name} {error}") from error
         try:
@@ -356,6 +380,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 f"run {run_id!r} read a different text of document {document_id!r}: start a new run"
             )
         if not cached:
+            _save_page_images(d.upload_dir, parsed)
             d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
@@ -441,7 +466,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = clause.status, None, None
+        status, reason, scored = clause.status, _held_reason(run, clause_id), None
         if status is Status.ok:
             try:
                 scored = score_clause(clause, _RULES)
@@ -474,7 +499,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         amounts = {name: _number(name, text) for name, text in deal.items()}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, payout = clause.status, None, None
+        status, reason, payout = clause.status, _held_reason(run, clause_id), None
         if status is Status.ok and _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         elif status is Status.ok:
