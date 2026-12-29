@@ -4,11 +4,14 @@ from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
-from test_mcp_server import call, refusal, trace_bytes
+from test_mcp_server import call, refusal, session, trace_bytes
+from test_ocr_pages import scanned
 from test_slice import FilingWithFakeModel, quoted
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
+from tarot.ingest.ocr import review_ocr_numbers
+from tarot.ingest.second_reader import PageReading, compare_ocr_numbers
 from tarot.ontology.clauses import ClauseType
 from tarot.schemas import Span, Status, TraceRecord, sha256_hex
 from tarot.schemas.extraction import ClauseSpan, ExtractedClause, held_for_review
@@ -147,7 +150,10 @@ def test_one_of_two_conflicts_confirmed_is_still_a_conflict(tmp_path):
         ({"value": None}, "cannot be left out"),
         ({"value": ["a"]}, "multiple: "),
         ({"attribute": "participating", "value": True}, "participating is not in doubt"),
-        ({"attribute": "participation_cap_multiple", "value": 3}, "cap"),
+        (
+            {"attribute": "participation_cap_multiple", "value": 3},
+            "not allowed when not participating",
+        ),
         ({"run_id": "r2"}, "unknown run_id 'r2'"),
         ({"clause_id": "x"}, "unknown clause_id 'x'"),
     ],
@@ -271,6 +277,9 @@ def test_the_series_can_be_named_and_must_be_text():
         ({"user_confirmed": ["participating"]}, "keeps its quote"),
         ({"to_review": ["colour"]}, "unknown attributes to review"),
         ({"to_review": ["multiple"], "status": "ok"}, "allows no attributes to review"),
+        ({"user_left_out": ["colour"]}, "unknown attributes left out"),
+        ({"user_left_out": ["multiple"]}, "left out have a value"),
+        ({"user_left_out": ["series"], "series": "Series A"}, "left out have a value"),
     ],
 )
 def test_a_clause_must_agree_with_its_own_origins(fields, message):
@@ -945,3 +954,111 @@ def test_a_stored_choice_that_is_no_longer_valid_is_refused_with_its_reason(conf
         assert "multiple: Input should be greater than 0" in text
         assert "extract the clauses again" in text
     assert trace_bytes(conflict) == before
+
+
+def test_confirm_value_says_that_it_changes_state(tmp_path):
+    async def body(client):
+        (tool,) = [t for t in (await client.list_tools()).tools if t.name == "confirm_value"]
+        assert tool.annotations.read_only_hint is False
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is False
+
+    session(tmp_path, body)
+
+
+SCAN = "Section 4.1 Liquidation. Series A gets 2x its price and is participating, capped at 3x."
+VOTE = "The holders of 70% of the Preferred Stock approve any sale."
+SCANNED_TERMS = {
+    "multiple": (2.0, "2x"),
+    "participating": (True, "is participating"),
+    CAP: (3.0, "capped at 3x"),
+}
+
+
+def scanned_clause(text, clause_type, terms):
+    evidence = {
+        name: {
+            "quote": quote,
+            "span": {"start": text.index(quote), "end": text.index(quote) + len(quote)},
+        }
+        for name, (_, quote) in terms.items()
+    }
+    return ExtractedClause.model_validate(
+        {
+            "document_id": "d",
+            "clause_id": LP1,
+            "clause_type": clause_type,
+            "status": "ok",
+            "spans": [{"start": 0, "end": len(text), "chunk_id": "c"}],
+            "attributes": {name: value for name, (value, _) in terms.items()},
+            "evidence": evidence,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "misread", "clause_type", "terms", "one_reader", "two_readers"),
+    [
+        (
+            SCAN,
+            SCAN.replace("3x", "8x"),
+            ClauseType.liquidation_preference,
+            SCANNED_TERMS,
+            ("multiple", CAP),
+            (CAP,),
+        ),
+        (
+            SCAN,
+            SCAN.replace("2x", "7x"),
+            ClauseType.liquidation_preference,
+            SCANNED_TERMS,
+            ("multiple", CAP),
+            ("multiple",),
+        ),
+        (
+            VOTE,
+            VOTE.replace("70%", "10%"),
+            ClauseType.protective_provisions,
+            {
+                "voting_threshold": ("supermajority", "70% of the Preferred Stock"),
+                "veto_matters": (["liquidation_or_sale"], "approve any sale"),
+            },
+            ("voting_threshold",),
+            ("voting_threshold",),
+        ),
+        (
+            VOTE,
+            VOTE.replace("70%", "10%"),
+            ClauseType.drag_along,
+            {"trigger_holders": (["preferred_majority"], "70% of the Preferred Stock")},
+            ("trigger_holders",),
+            ("trigger_holders",),
+        ),
+    ],
+)
+def test_the_ocr_checks_put_exactly_the_doubtful_values_in_doubt(
+    text, misread, clause_type, terms, one_reader, two_readers
+):
+    clause = scanned_clause(text, clause_type, terms)
+    pages = (scanned(1, 0, len(text)),)
+
+    once, _ = review_ocr_numbers(clause, pages)
+    twice, _, _ = compare_ocr_numbers(clause, text, pages, lambda image: PageReading(text=misread))
+
+    assert (once.status, once.to_review) == (Status.needs_review, one_reader)
+    assert (twice.status, twice.to_review) == (Status.needs_review, two_readers)
+
+
+def test_a_misread_number_is_not_scored_before_the_user_confirms_it(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {}, SCAN)
+    text = filing.deps.store.get("d").text
+    clause = scanned_clause(text, ClauseType.liquidation_preference, SCANNED_TERMS)
+    pages = (scanned(1, 0, len(text)),)
+    misread = PageReading(text=text.replace("2x", "7x"))
+    held_clause, notes, _ = compare_ocr_numbers(clause, text, pages, lambda image: misread)
+    record_clauses(filing, [held_clause.model_dump(mode="json")], notes=list(notes))
+
+    ranked = confirm(filing, "seniority", "senior_to_common")
+    assert (ranked["status"], ranked["result"]) == ("needs_review", None)
+    assert "not settled yet: multiple" in ranked["reason"]
+    assert confirm(filing, "multiple", 2)["status"] == "ok"
