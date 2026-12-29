@@ -1,5 +1,6 @@
 import logging
 import os
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -312,3 +313,45 @@ def test_the_command_reports_counts_and_fails_when_something_is_open(
     monkeypatch.setattr(deps.qdrant, "collection_exists", down)
     assert retention.main() == 1
     assert '"not_finished":1' in capsys.readouterr().out
+
+
+def long_text(word, sections=120):
+    parts = [
+        f"Section {n}.1 {word.title()} rules.\n\nThe {word} number {n} holds one vote on it."
+        for n in range(1, sections)
+    ]
+    return "\n\n".join(parts) + "\n"
+
+
+def test_no_text_of_an_older_version_stays_in_the_database_file(deps, tmp_path):
+    ingest(deps, "other", OTHER)
+    for word in ("badger", "heron", "lynx"):
+        ingest(deps, "walrus-deal", long_text(word))
+    path = deps.upload_dir / "k.csv"
+    for revenue in ("7654321", "8765432"):
+        path.write_text(f"month,revenue,burn,cash\n2025-01,{revenue},2,3\n")
+        load = {"path": str(path), "company_id": "acme", "kind": "kpi"}
+        assert not call(deps, "load_company_data", **load).is_error
+
+    assert delete(deps)["status"] == DONE
+    assert call(deps, "delete_document", company_id="acme").structured_content["status"] == DONE
+
+    database = (tmp_path / "t.db").read_bytes()
+    for text in (b"badger", b"heron", b"lynx", b"7654321", b"8765432", b"walrus-deal"):
+        assert text not in database
+    assert b"green otter" in database
+
+
+def test_text_that_an_older_program_replaced_is_gone_after_every_deletion(deps, tmp_path):
+    for _ in range(2):
+        old = sqlite3.connect(tmp_path / "t.db")
+        with old:
+            old.execute("CREATE TABLE scratch (text TEXT)")
+            old.execute("INSERT INTO scratch VALUES (?)", (long_text("badger"),))
+        with old:
+            old.execute("DROP TABLE scratch")
+        old.close()
+        assert b"badger" in (tmp_path / "t.db").read_bytes()
+        ingest(deps, "walrus-deal")
+        assert delete(deps)["status"] == DONE
+        assert b"badger" not in (tmp_path / "t.db").read_bytes()

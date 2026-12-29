@@ -228,12 +228,14 @@ def _delete_runs(places: Places, document_id: str) -> int:
 
 
 def _delete_rows(db: sqlite3.Connection, kind: OwnerKind, owner_id: str) -> int:
-    db.execute("PRAGMA secure_delete = ON").fetchone()
     table, column = _DATA_TABLE[kind]
+    owner = (kind, owner_id)
     with db:
         count = db.execute(f"DELETE FROM {table} WHERE {column} = ?", (owner_id,)).rowcount
-        for own_table in ("uploads", "unfinished_deletions"):
-            db.execute(f"DELETE FROM {own_table} WHERE kind = ? AND owner_id = ?", (kind, owner_id))
+        db.execute("DELETE FROM uploads WHERE kind = ? AND owner_id = ?", owner)
+    db.execute("VACUUM")
+    with db:
+        db.execute("DELETE FROM unfinished_deletions WHERE kind = ? AND owner_id = ?", owner)
     return count
 
 

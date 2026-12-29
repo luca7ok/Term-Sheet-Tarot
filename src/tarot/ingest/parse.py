@@ -9,6 +9,7 @@ import sqlite3
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -664,10 +665,20 @@ class Store:
     def __init__(self, path: Path = DB_PATH):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA secure_delete = ON").fetchone()
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS documents (document_id TEXT PRIMARY KEY, content_hash TEXT,"
             " parser_version TEXT, document_json TEXT, text TEXT, headings_json TEXT)"
         )
+
+    @contextmanager
+    def writing(self) -> Iterator[sqlite3.Connection]:
+        if self.db.in_transaction:
+            yield self.db
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield self.db
 
     def get(self, document_id: str) -> ParsedDocument | None:
         row = self.db.execute(
@@ -693,8 +704,8 @@ class Store:
         )
 
     def put(self, parsed: ParsedDocument) -> None:
-        with self.db:
-            self.db.execute(
+        with self.writing() as db:
+            db.execute(
                 "INSERT OR REPLACE INTO documents VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     parsed.document.document_id,
