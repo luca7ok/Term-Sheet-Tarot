@@ -95,7 +95,3 @@ class DealTerms(TarotModel):
         if (self.ownership is None) != (self.ownership_reason is not None):
             raise ValueError("ownership is either computed or has a reason")
         return self
-
-    def amount(self, name: DealTermName) -> Decimal | None:
-        stated = self.terms[name].stated
-        return Decimal(stated.value) if stated else None

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -94,7 +94,7 @@ from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.deal import Choice as DealChoice
-from tarot.slice.deal import DealRejected, extract_deal, supply, typed_value
+from tarot.slice.deal import DealRejected, extract_deal, other_series, supply, typed_value
 from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
@@ -223,14 +223,30 @@ class MarketForecastResult(TarotModel):
     forecast: QuantileForecast | None = None
 
 
+class SuppliedDealValue(TarotModel):
+    name: DealTermName
+    value: str
+    currency: str | None
+
+
 class DealResult(TarotModel):
     document_id: str
     run_id: str
     deal: DealTerms
+    dropped: tuple[SuppliedDealValue, ...] = Field(
+        default=(),
+        description="What the user had given before this new extraction and no longer counts",
+    )
 
 
 class PayoutToolResult(_ClauseResult):
     result: PayoutResult | None = None
+    currency: str | None = Field(
+        default=None, description="Of every amount. Null if the caller sent the deal numbers"
+    )
+    sources: dict[str, Literal["caller", "deal_terms"]] = Field(
+        default_factory=dict, description="Where each number that went into the payout came from"
+    )
 
 
 @dataclass(frozen=True)
@@ -404,13 +420,36 @@ def _deal_and_choices(run: _Run) -> tuple[DealTerms | None, list[DealChoice]]:
                 choices.append((name, typed))
         return extracted, choices
     except (KeyError, ValueError) as error:
-        run_id = run.records[0].run_id
-        raise ToolError(f"the deal numbers in run {run_id!r} are not valid") from error
+        raise _stale_deal(run, error) from error
+
+
+def _stale_deal(run: _Run, error: Exception) -> ToolError:
+    reason = f" ({error})" if isinstance(error, DealRejected) else ""
+    return ToolError(
+        f"the deal numbers in run {run.records[0].run_id!r} are no longer valid{reason}: "
+        "extract the deal terms again"
+    )
 
 
 def _read_deal(run: _Run) -> DealTerms | None:
     extracted, choices = _deal_and_choices(run)
-    return supply(extracted, choices) if extracted is not None and choices else extracted
+    try:
+        return supply(extracted, choices) if extracted is not None else None
+    except DealRejected as error:
+        raise _stale_deal(run, error) from error
+
+
+def _values_given_so_far(records: list[TraceRecord]) -> tuple[SuppliedDealValue, ...]:
+    given: dict[str, SuppliedDealValue] = {}
+    for record in records:
+        if record.step == "extract_deal_terms":
+            given = {}
+        elif record.step == "supply_deal_term":
+            value = SuppliedDealValue.model_validate(
+                {key: record.input[key] for key in SuppliedDealValue.model_fields}
+            )
+            given[value.name] = value
+    return tuple(given.values())
 
 
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
@@ -420,23 +459,32 @@ def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
     )
 
 
-def _fill_from_deal(run: _Run, amounts: dict[str, Decimal]) -> str | None:
-    wanted = {"invested", "ownership"} - amounts.keys()
-    if not wanted:
-        return None
+class _DealNumbers(NamedTuple):
+    amounts: dict[str, Decimal]
+    currency: str | None
+
+
+def _numbers_from_deal(
+    run: _Run, clause: ExtractedClause, given: Collection[str]
+) -> _DealNumbers | str:
+    absent = [name for name in ("invested", "ownership") if name not in given]
+    if not absent:
+        return _DealNumbers({}, None)
+    if len(absent) == 1:
+        return f"{absent[0]} not given: send both invested and ownership, or neither"
     deal = _read_deal(run)
     if deal is None:
-        return f"{' and '.join(sorted(wanted))} not given, and this run has no deal terms"
-    invested = deal.amount(DealTermName.invested)
-    if "invested" in wanted:
-        if invested is None or DealTermName.invested in deal.missing:
-            return "the invested amount is not settled"
-        amounts["invested"] = invested
-    if "ownership" in wanted:
-        if deal.ownership is None:
-            return deal.ownership_reason
-        amounts["ownership"] = deal.ownership
-    return None
+        return f"{' and '.join(absent)} not given, and this run has no deal terms"
+    if other := other_series(deal, clause.series):
+        return f"the deal terms are about {other}, and this clause is about {clause.series}"
+    invested = deal.terms[DealTermName.invested].stated
+    if invested is None or DealTermName.invested in deal.missing:
+        return "the invested amount is not settled"
+    if deal.ownership is None:
+        return str(deal.ownership_reason)
+    return _DealNumbers(
+        {"invested": Decimal(invested.value), "ownership": deal.ownership}, invested.currency
+    )
 
 
 def _number(name: str, text: str) -> Decimal:
@@ -790,7 +838,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     async def extract_deal_terms(document_id: str, run_id: str) -> DealResult:
         """Read the company name, round, series, amounts, valuation, share price and share counts
         from the document, each with its quote. missing lists every value to ask the user for. The
-        user may skip any of them. Ownership is computed. An unknown run_id starts a new run."""
+        user may skip any of them. Ownership is computed. An unknown run_id starts a new run. A new
+        extraction starts fresh: dropped lists what the user had given and must give again."""
         d = deps()
         if d.llm is None:
             raise ToolError("no language model is set up")
@@ -818,7 +867,12 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         except LlmError as error:
             log.error("deal terms not read: %s", error)
             raise ToolError("the language model is unavailable: nothing was extracted") from error
-        result = DealResult(document_id=document_id, run_id=run_id, deal=deal)
+        result = DealResult(
+            document_id=document_id,
+            run_id=run_id,
+            deal=deal,
+            dropped=_values_given_so_far(records),
+        )
         _trace(
             d,
             "extract_deal_terms",
@@ -859,6 +913,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         deal, choices = _deal_and_choices(run)
         if deal is None:
             raise ToolError(f"run {run_id!r} has no deal terms: call extract_deal_terms first")
+        _read_deal(run)
         try:
             typed = typed_value(deal, name, value, currency)
             supplied = supply(deal, [*choices, (name, typed)])
@@ -888,21 +943,30 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     ) -> PayoutToolResult:
         """Split an exit between the preferred holder and common, for an extracted clause.
         Send the deal numbers as strings, such as "10000000"; ownership is a share from 0 to 1.
-        The exit value always comes from the user. Leave invested and ownership out to use the deal
-        terms of the run."""
+        The exit value always comes from the user. Send both invested and ownership, or leave both
+        out to use the deal terms of the run. The amounts are then in the currency of the result,
+        so the exit value must be in that currency too."""
         d = deps()
         given = {"exit_value": exit_value, "invested": invested, "ownership": ownership}
         amounts = {name: _number(name, text) for name, text in given.items() if text is not None}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
         status, reason, payout = clause.status, None, None
+        currency = None
+        sources: dict[str, Literal["caller", "deal_terms"]] = dict.fromkeys(amounts, "caller")
         if status is not Status.ok:
             reason = _held_reason(run, clause_id, clause)
-        if status is Status.ok and _shares_the_exit(run, clause):
+        elif _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
-        elif status is Status.ok and (skipped := _fill_from_deal(run, amounts)):
-            status, reason = Status.missing_evidence, f"payout skipped: {skipped}"
-        elif status is Status.ok:
+        else:
+            from_deal = _numbers_from_deal(run, clause, amounts)
+            if isinstance(from_deal, str):
+                status, reason = Status.missing_evidence, f"payout skipped: {from_deal}"
+            else:
+                amounts |= from_deal.amounts
+                sources |= dict.fromkeys(from_deal.amounts, "deal_terms")
+                currency = from_deal.currency
+        if status is Status.ok:
             try:
                 payout = simulate_payout(clause, **amounts)
             except ValidationError as error:
@@ -917,6 +981,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             status=status,
             reason=reason,
             result=payout,
+            currency=currency,
+            sources=sources,
         )
         used = {name: str(amount) for name, amount in amounts.items()}
         written = {name: text for name, text in given.items() if text is not None}

@@ -546,8 +546,26 @@ def _key(name: DealTermName, stated: StatedValue) -> tuple[str, str | None]:
         return stated.value, stated.currency
     if name is DealTermName.company_name:
         return _company_key(stated.value)
-    words = re.sub(r"\W+", " ", _normalize(stated.value).casefold()).split()
-    return " ".join(word for word in words if word not in _GENERIC_WORDS) or stated.value, None
+    return _series_words(stated.value) or stated.value, None
+
+
+def other_series(deal: DealTerms, series: str | None) -> str | None:
+    if series is None or not _series_words(series):
+        return None
+    of_series = deal.terms[DealTermName.series]
+    if of_series.status is Status.missing_evidence:
+        of_series = deal.terms[DealTermName.round]
+    named = (of_series.stated,) if of_series.stated else of_series.candidates
+    for stated in named:
+        words = _series_words(stated.value)
+        if words and words != "bridge" and words != _series_words(series):
+            return stated.value
+    return None
+
+
+def _series_words(written: str) -> str:
+    words = re.sub(r"[^\w-]+", " ", _normalize(written).casefold()).split()
+    return " ".join(word for word in words if word not in _GENERIC_WORDS)
 
 
 def _is_same(name: DealTermName, one: StatedValue, other: StatedValue) -> bool:

@@ -1259,3 +1259,153 @@ def test_a_typed_short_name_that_fits_two_companies_stays_as_typed():
     deal, _, _ = read(text, {"company_name": [quoted(n, f"Company: {n}") for n in names]})
     term = choose(deal, ("company_name", "Acme Robotics")).terms["company_name"]
     assert (term.stated.value, term.user_supplied) == ("Acme Robotics", True)
+
+
+def simulated(filing, **changed):
+    return call(filing.deps, "simulate_payout", **(CLAUSE | changed)).structured_content
+
+
+@pytest.mark.parametrize(
+    ("series", "status"),
+    [
+        ("Series B", "missing_evidence"),
+        ("Series A-1", "missing_evidence"),
+        ("Series A Preferred Stock", "ok"),
+        ("Series A Convertible Preferred Stock", "ok"),
+        (None, "ok"),
+    ],
+)
+def test_the_deal_numbers_are_only_used_for_their_own_series(tmp_path, series, status):
+    reply = {key: value for key, value in REPLY.items() if key not in ("round", "series")}
+    text = FULL.replace("Series A Preferred Stock", series or "Venture")
+    if series:
+        reply["series"] = quoted(series, series)
+    filing = payout_filing(tmp_path, text, reply)
+    call(filing.deps, "extract_deal_terms", **RUN)
+    result = simulated(filing)
+    assert result["status"] == status
+    if status != "ok":
+        assert result["result"] is None
+        assert result["reason"] == (
+            f"payout skipped: the deal terms are about {series}, and this clause is about Series A"
+        )
+        given = simulated(filing, invested="2000000", ownership="0.2")
+        assert given["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("given", "absent"),
+    [({"invested": "5000000"}, "ownership"), ({"ownership": "0.5"}, "invested")],
+)
+def test_one_of_the_two_deal_numbers_is_not_mixed_with_the_document(tmp_path, given, absent):
+    filing = payout_filing(tmp_path, FULL, REPLY)
+    call(filing.deps, "extract_deal_terms", **RUN)
+    result = simulated(filing, **given)
+    assert (result["status"], result["result"]) == ("missing_evidence", None)
+    assert result["reason"] == (
+        f"payout skipped: {absent} not given: send both invested and ownership, or neither"
+    )
+    assert simulated(filing)["status"] == "ok"
+
+
+def test_a_payout_shows_its_currency_and_where_its_inputs_came_from(tmp_path):
+    reply = json.loads(json.dumps(REPLY, ensure_ascii=False).replace("$", "\u20ac"))
+    filing = payout_filing(tmp_path, FULL.replace("$", "\u20ac"), reply)
+    call(filing.deps, "extract_deal_terms", **RUN)
+    from_deal = simulated(filing)
+    assert (from_deal["status"], from_deal["currency"]) == ("ok", "EUR")
+    assert from_deal["sources"] == {
+        "exit_value": "caller",
+        "invested": "deal_terms",
+        "ownership": "deal_terms",
+    }
+    from_caller = simulated(filing, invested="2000000", ownership="0.2")
+    assert (from_caller["status"], from_caller["currency"]) == ("ok", None)
+    assert from_caller["sources"] == dict.fromkeys(
+        ("exit_value", "invested", "ownership"), "caller"
+    )
+    assert [r.output for r in traces.read("r1", filing.runs)[-2:]] == [from_deal, from_caller]
+
+
+def test_a_payout_does_not_use_an_invested_amount_that_is_in_conflict(tmp_path):
+    text = FULL.replace("$10,000,000", "$11,000,000")
+    reply = REPLY | {"post_money": quoted("11000000", "Post-Money Valuation: $11,000,000")}
+    filing = payout_filing(tmp_path, text, reply)
+    call(filing.deps, "extract_deal_terms", **RUN)
+    result = simulated(filing)
+    assert (result["status"], result["result"]) == ("missing_evidence", None)
+    assert result["reason"] == "payout skipped: the invested amount is not settled"
+
+
+def test_a_new_extraction_lists_the_values_that_no_longer_count(tmp_path):
+    limit = "Investment Amount: up to $2,000,000"
+    text = FULL.replace("Investment Amount: $2,000,000", limit)
+    deps = stored(tmp_path, text, REPLY | {"invested": quoted("2000000", limit)})
+    first = call(deps, "extract_deal_terms", **RUN).structured_content
+    assert first["dropped"] == []
+    for value in ("1,000,000", "1,500,000"):
+        kept = call(deps, "supply_deal_term", **RUN, name="invested", value=value, currency="USD")
+        assert kept.structured_content["dropped"] == []
+
+    again = call(deps, "extract_deal_terms", **RUN).structured_content
+    assert again["dropped"] == [{"name": "invested", "value": "1,500,000", "currency": "USD"}]
+    assert again["deal"]["terms"]["invested"]["status"] == "needs_review"
+    assert traces.read("r1", deps.runs)[-1].output == again
+    assert call(deps, "extract_deal_terms", **RUN).structured_content["dropped"] == []
+
+
+def test_a_stored_deal_value_that_is_no_longer_valid_names_the_way_out(tmp_path):
+    text, reply = without(FULL, REPLY, *VALUATIONS)
+    deps = stored(tmp_path, text, reply)
+    call(deps, "extract_deal_terms", **RUN)
+    typed = {"name": "pre_money", "value": "8,000,000", "currency": "USD"}
+    call(deps, "supply_deal_term", **RUN, **typed)
+    path = deps.runs / "r1" / "trace.jsonl"
+    path.write_text(path.read_text().replace('"8,000,000"', '"8.000.000"'))
+
+    message = "extract the deal terms again"
+    assert message in refusal(deps, "supply_deal_term", **RUN, name="post_money", value="$1")
+    again = call(deps, "extract_deal_terms", **RUN).structured_content
+    assert again["dropped"] == [typed | {"value": "8.000.000"}]
+
+
+@pytest.mark.parametrize("name", ["shares_purchased", "fully_diluted_shares"])
+def test_a_share_count_from_a_scanned_page_is_read_twice(name):
+    page = Page(
+        number=1,
+        engine=PageEngine.paddleocr_vl,
+        span=Span(start=0, end=len(FULL)),
+        image="a" * 64 + "-page-1.png",
+    )
+    count = f"{int(REPLY[name]['value']):,}"
+    again = PageReading(text=FULL.replace(f" {count} ", " 9,900,000 "))
+    deal, _, _ = read(FULL, REPLY, pages=(page,), read_again=lambda image: again)
+    assert deal.missing == (name,)
+    assert deal.terms[name].reason == "the two OCR readers do not agree on this number"
+
+
+@pytest.mark.parametrize(
+    ("round_name", "status"), [("Series B", "missing_evidence"), ("Bridge", "ok")]
+)
+def test_the_round_names_the_series_when_the_document_does_not(tmp_path, round_name, status):
+    text = FULL.replace("Series A Preferred Stock", round_name)
+    reply = {key: value for key, value in REPLY.items() if key != "series"}
+    reply["round"] = quoted(round_name, f"Round: {round_name}")
+    filing = payout_filing(tmp_path, text, reply)
+    call(filing.deps, "extract_deal_terms", **RUN)
+    assert simulated(filing)["status"] == status
+
+
+def test_deleting_the_document_deletes_what_the_user_typed(tmp_path):
+    text, reply = without(FULL, REPLY, *VALUATIONS)
+    deps = stored(tmp_path, text, reply)
+    call(deps, "extract_deal_terms", **RUN)
+    call(deps, "supply_deal_term", **RUN, name="post_money", value="$12,345,678")
+
+    def holding(written):
+        files = [path for path in tmp_path.rglob("*") if path.is_file()]
+        return [path.name for path in files if written.encode() in path.read_bytes()]
+
+    assert holding("12345678") == ["trace.jsonl"]
+    assert call(deps, "delete_document", document_id="d").structured_content["status"] == "deleted"
+    assert holding("12345678") == holding("12,345,678") == holding("Acme Robotics") == []
