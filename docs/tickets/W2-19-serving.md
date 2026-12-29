@@ -1,6 +1,6 @@
 # W2-19: Serve the models on the inference machines
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** One command on the RTX 5090 machine starts the language model, the policy model and, when needed, the OCR model. Adapters are added by setting a path.
 
