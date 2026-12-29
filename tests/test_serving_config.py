@@ -1,6 +1,8 @@
+import json
 import re
 import shlex
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
@@ -67,8 +69,16 @@ def test_models_and_ports_match_what_the_app_asks_for(services):
     assert options(services["llm"])[0] == llm.DEFAULT_MODEL
     assert options(services["policy"])[0] == policy.MODEL
     urls = {"llm": llm.DEFAULT_URL, "policy": policy.DEFAULT_URL, "ocr": ocr.DEFAULT_URL}
+    ports = {
+        "llm": ["127.0.0.1:8000:8000"],
+        "policy": ["127.0.0.1:8001:8000"],
+        "ocr": ["127.0.0.1:8080:8080"],
+    }
+    assert {name: service["ports"] for name, service in services.items()} == ports
     for name, url in urls.items():
-        assert services[name]["ports"][0].split(":")[1] in url
+        _, host_port, container_port = ports[name][0].split(":")
+        assert urlsplit(url).port == int(host_port)
+        assert options(services[name])[1].get("--port", "8000") == container_port
 
 
 def test_example_settings_match_the_defaults_of_the_app():
@@ -86,8 +96,18 @@ def test_the_language_model_starts_without_adapters(services):
     assert command.count("--enable-lora") == 2
     for letter in "AB":
         assert f"${{TAROT_LORA_{letter}:+--enable-lora}}" in command
-        assert f'"${{TAROT_LORA_{letter}:+lora-{letter.lower()}=' in command
-        assert any(v.startswith(f"${{TAROT_LORA_{letter}:-") for v in services["llm"]["volumes"])
+    assert (
+        '--lora-modules "${TAROT_LORA_A:+lora-a=/adapters/a}" "${TAROT_LORA_B:+lora-b=/adapters/b}"'
+    ) in command
+    assert [v for v in services["llm"]["volumes"] if "/adapters" in v] == [
+        "${TAROT_LORA_A:-/dev/null}:/adapters/a:ro",
+        "${TAROT_LORA_B:-/dev/null}:/adapters/b:ro",
+    ]
+
+
+def test_the_language_model_answers_without_writing_out_its_thinking(services):
+    kwargs = json.loads(options(services["llm"])[1]["--default-chat-template-kwargs"])
+    assert kwargs["enable_thinking"] is False
 
 
 @pytest.mark.parametrize(("setting", "allowed"), [(None, False), ("0", False), ("1", True)])
