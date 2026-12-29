@@ -275,6 +275,14 @@ _BEFORE = (
 )
 _RATCHET_METHODS = r"(?:full[- ]+ratchet|(?:broad|narrow)[- ]+based|weighted[- ]+average)"
 _PAY_TO_PLAY = r"pay[- ]+to[- ]+play\b"
+_NO_PAY_TO_PLAY = (
+    rf"\b(?:no|not subject to(?: any| a)?|without(?: any| a)?)\s+{_PAY_TO_PLAY}"
+    rf"|\b{_PAY_TO_PLAY}\W*(?:none|not applicable|n/a|(?:shall|does|will) not apply)\b"
+)
+_NO_ANTI_DILUTION = (
+    r"\b(?:no|without(?: any)?)\s+(?:price[- ]based\s+)?anti-?dilution\s+"
+    r"(?:protection|adjustments?|rights?)\b"
+)
 # shortcut: lists only the wording of the G1 filings and of section 3.2, so any other wording
 # needs review. Add phrases when real filings are sent to review for wording that is clear.
 _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
@@ -349,18 +357,10 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
                 )
             ),
         ),
-        (
-            r"\b(?:no|without(?: any)?)\s+(?:price[- ]based\s+)?anti-?dilution\s+"
-            r"(?:protection|adjustments?|rights?)\b",
-            lambda value: value == AntiDilutionMethod.none,
-        ),
+        (_NO_ANTI_DILUTION, lambda value: value == AntiDilutionMethod.none),
     ),
     "pay_to_play": (
-        (
-            rf"\b(?:no|not subject to(?: any| a)?|without(?: any| a)?)\s+{_PAY_TO_PLAY}"
-            rf"|\b{_PAY_TO_PLAY}\W*(?:none|not applicable|n/a|(?:shall|does|will) not apply)\b",
-            lambda value: value is False,
-        ),
+        (_NO_PAY_TO_PLAY, lambda value: value is False),
         (rf"\b{_PAY_TO_PLAY}", lambda value: value is True),
     ),
 }
@@ -408,6 +408,64 @@ _ONLY_SOMETIMES = re.compile(
     re.IGNORECASE,
 )
 _NEAR = 80
+_DILUTIVE_ISSUE = (
+    r"(?:[\s,]+(?:and|or|if|when|whenever|that|of|an?|any|the|this|its|such|each|is|has|have|been"
+    r"|corporation|company|issuer|subsidiar(?:y|ies)|shall|should|will|may|does|deemed|to|at|time"
+    r"|times|from|on|after|before|prior|following|date|closing|effective|filing|first|initial"
+    r"|original|issue|series [\w-]+|preferred|common|stock|new|future|subsequent|later|further"
+    r"|other|additional|hereafter|subsequently|equity|convertible|shares|securities|options)\b)*?"
+    r"[\s,]+(?:issu(?:e[sd]?|ing|ances?)\b(?!\s+(?:date|price)\b)|s(?:ells?|old)\b|grants?\b"
+    r"|dilutive\b|down[- ]+round|sales? of (?:\w+ ){0,3}?(?:shares|stock|securities)\b)"
+)
+_CONDITION = re.compile(
+    r"(?<!\bas )\b(?:if|when|whenever|in the event|in (?:the )?case)\b"
+    rf"(?!{_DILUTIVE_ISSUE}| any[,)])"
+    rf"|\bupon\b(?!{_DILUTIVE_ISSUE}|(?: \w+)? (?:conversion|exercise|exchange)\b)"
+    r"|\b(?:unless|until|during|provided,? (?:however,? )?that|provided,? however)\b"
+    r"|\b(?:so|as) long as\b(?![^.;,]*\boutstanding\b)"
+    r"|\bexcept\b(?! as (?:otherwise )?(?:provided|set forth|described)\b"
+    r"|[^.;,]{0,60}\b(?:issu\w+|shares|stock|securities|options|exclu\w+|excepti\w+|carve))"
+    r"|\bsubject to\b[^.;,]{0,40}\b(?:approval|consent|condition|completion|achiev\w+)\b"
+    r"|\b(?:milestones?|breach\w*|defaults?|miss(?:es|ed|ing)?|months?|years?|anniversary)\b",
+    re.IGNORECASE,
+)
+_HARMLESS_NOT = re.compile(
+    rf"{_NO_PAY_TO_PLAY}|\b(?:without|for no)(?: any)? consideration\b|\bwhether or not\b"
+    r"|\bwithout limitation\b|\bnot (?:limited to|including)\b|\b(?:no|not) (?:less|more) than\b"
+    r"|\bnot (?:\w+ ){0,3}?(?:exempt\w*|excluded|permitted)\b",
+    re.IGNORECASE,
+)
+_SKIPS_A_ROUND = (
+    r"\b(?:(?:do|does|did|shall|will|is|are|has|have)(?: not|n't)|fails? to|declines? to)"
+    r"(?: (?!pay\b)\w+){0,4}? (?:buy|purchas\w+|participat\w+|invest\w*|exercis\w+|fund|acquire"
+    rf"|subscrib\w+)\b(?![^.;,]{{0,40}}\b{_PAY_TO_PLAY})"
+)
+_HOLDER_SKIPS_A_ROUND = re.compile(
+    r"(?:\b(?:if|when|whenever|in the event(?: that)?)(?: \w+){0,6}? (?:holders?|investors?"
+    rf"|purchasers?|stockholders?)\b[^.;,]{{0,60}}?)?{_SKIPS_A_ROUND}",
+    re.IGNORECASE,
+)
+_LOSES_PROTECTION = re.compile(
+    rf"{_NO_ANTI_DILUTION}|{_NOT}(?:(?!{_PAY_TO_PLAY})[^.;]){{0,40}}?"
+    r"\b(?:protection|anti-?dilution|adjust\w*)\b",
+    re.IGNORECASE,
+)
+_NOTHING_FOLLOWS = re.compile(
+    r"^(?: (?:whatsoever|at all|of any kind|appl(?:y|ies)|exists?|(?:shall|will) (?:apply|exist)"
+    r"|(?:(?:is|are|(?:shall|will) be) )?(?:provided|granted|included|available|given|made))\b"
+    r"|,? (?:or|nor|and no) (?:(?:any|other|similar) )*(?:[\w-]+ ){0,2}?"
+    r"(?:rights?|adjustments?|protections?)\b)*"
+    rf"(?:(?:[,;]| (?:and|or|nor|but)\b)[^.,;]*\b{_PAY_TO_PLAY}[^.,;]*)?\W*$",
+    re.IGNORECASE,
+)
+_FOR_SOME_HOLDERS = re.compile(
+    r"^[^,;]*?(?:\bto\b(?! (?:(?:any|all|the|every|each|holders|shares|of|series [\w-]+) )*"
+    r"(?:preferred(?: stock)?|holders?|investors?|stockholders?)\s*(?:[,;.)]|$|and\b))"
+    r"|\b(?:holding|held|holds?|owning|owns?|whose|before|prior|while|only|less|more)\b)"
+    r"|\b(?:other than|however|provided that"
+    r"|but (?:\w+ )?(?:holders?|investors?|stockholders?))\b",
+    re.IGNORECASE,
+)
 _ELECTS = re.compile(r"\b(?:elect|designat|appoint|choos|chosen|nominat)\w*", re.IGNORECASE)
 _NOT_A_STANDING_SEAT = re.compile(
     r"\b(?:additional|remov\w+|former\w*|previous\w*|no longer|ceas\w+)\b", re.IGNORECASE
@@ -453,12 +511,29 @@ def _limited_by_sentence(
     name: str, value: AttributeValue, quote: str, before: str, after: str
 ) -> bool:
     near = f"{before[-_NEAR:]}{quote}{after[:_NEAR]}"
-    if (name == "method" and value != AntiDilutionMethod.none) or (
-        name == "pay_to_play" and value is True
-    ):
-        return _CANCELLED.search(near) is not None
     if name in ("method", "pay_to_play"):
-        return _ONLY_SOMETIMES.search(near) is not None
+        sentence, stop = before + quote + after, len(before + quote)
+        if name == "pay_to_play" and value is True:
+            sentence = _blank(re.compile(_NO_ANTI_DILUTION, re.IGNORECASE), sentence)
+            sentence = _blank(_HOLDER_SKIPS_A_ROUND, sentence)
+            if _HOLDER_SKIPS_A_ROUND.search(before + quote + after):
+                sentence = _blank(_LOSES_PROTECTION, sentence)
+        if _CONDITION.search(sentence):
+            return True
+        if value not in (AntiDilutionMethod.none, False):
+            denied = re.search(_NOT, _blank(_HARMLESS_NOT, sentence), re.IGNORECASE)
+            return denied is not None or _CANCELLED.search(near) is not None
+        stated = _NO_PAY_TO_PLAY if name == "pay_to_play" else _NO_ANTI_DILUTION
+        tails = [
+            sentence[match.end() :]
+            for match in re.finditer(stated, sentence, re.IGNORECASE)
+            if match.start() < stop and match.end() > len(before)
+        ]
+        if name == "method":
+            limited = not all(_NOTHING_FOLLOWS.search(tail) for tail in tails)
+        else:
+            limited = any(_FOR_SOME_HOLDERS.search(tail) for tail in tails)
+        return limited or _ONLY_SOMETIMES.search(near) is not None
     if name == "independent_seats" and value == 0:
         return _LIMITED_NONE.match(after) is not None
     if name in _SEAT_NAMES:
@@ -475,8 +550,10 @@ def _names_another_method(name: str, value: AttributeValue, block: str) -> bool:
     if name != "method":
         return False
     named = sum(bool(re.search(method, block, re.IGNORECASE)) for method in _METHOD_NAMES)
-    ratchet = value == AntiDilutionMethod.full_ratchet
-    return named > 1 or (ratchet and _WEIGHTED_AVERAGE.search(block) is not None)
+    average = _WEIGHTED_AVERAGE.search(block) is not None
+    if value == AntiDilutionMethod.none:
+        return named > 0 or average
+    return named > 1 or (value == AntiDilutionMethod.full_ratchet and average)
 
 
 def _has_other_seats(name: str, before: str, after: str) -> bool:
@@ -573,8 +650,6 @@ def _unsupported(
             unclear = None in found or "fraction" in found
             if unclear or found.get(name) != {Fraction(str(value))}:
                 return "the quote does not clearly state this number for this attribute"
-    if _limited_by_sentence(name, value, *map(_normalize_inside, (quote, before, after))):
-        return "the sentence limits or cancels this value"
     if name in _SEAT_NAMES:
         if _seat_holder(alone) != name:
             return "the quote does not name who elects these seats, or names someone else"
@@ -592,6 +667,8 @@ def _unsupported(
             return "the sentence denies or limits this value, or gives it to other stock"
         if in_quote_only != {value} or in_sentence_too != {value}:
             return "the quote has no phrase for this value, or a phrase for a different value"
+    if _limited_by_sentence(name, value, *map(_normalize_inside, (quote, before, after))):
+        return "the sentence limits or cancels this value"
     return None
 
 
@@ -646,7 +723,7 @@ def _check(
             checked.errors[name] = reason
             continue
         if _names_another_method(name, quoted.value, _normalize(block)):
-            checked.errors[name] = "the block names more than one method"
+            checked.errors[name] = "the block names another method"
             continue
         if _has_other_seats(name, *map(_normalize_inside, (block[:offset], block[stop:]))):
             checked.errors[name] = "the block gives this group seats in more than one place"
