@@ -754,3 +754,45 @@ def test_a_rule_claim_may_not_mix_a_typed_value_with_a_quoted_one(tmp_path):
     assert "values from different origins" in failures_of(read, mixed, CAP_RULE)[0]
     alone = "The 2.5x cap, supplied by you, lowers the score by 5 points."
     assert failures_of(read, alone, CAP_RULE) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "claim"),
+    [
+        ("Series B", "The series name is Series B, supplied by you."),
+        ("Gold Round 7", "The preferred stock has a series name, supplied by you."),
+        ("Series\u00a0B", "The preferred stock has a series name, supplied by you."),
+    ],
+)
+def test_a_typed_series_name_is_marked_in_the_reading_and_the_table(tmp_path, name, claim):
+    reply = CONFLICT_REPLIES["Section 4.1"] | {"series": "Series Z"}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, ONE)
+
+    result = confirm(filing, "series", name)
+
+    assert result["status"] == "ok"
+    words, lines, sheet, text = reading_of(filing, result)
+    assert claim in words
+    assert f"Series: {' '.join(name.split())} (supplied by you)" in lines[0]
+    source = AttributeSource(name="series")
+    assert failures_of((sheet, text), claim, source) == []
+    unmarked = claim.replace(", supplied by you", "")
+    assert "does not say 'supplied by you'" in failures_of((sheet, text), unmarked, source)[0]
+    assert failures_of((sheet, text), "The series name is Series C, supplied by you.", source)
+    assert failures_of((sheet, text), "The stock is preferred, supplied by you.", source)
+
+
+def test_a_series_name_from_the_document_is_not_marked(tmp_path):
+    filing = filing_with(tmp_path, CONFLICT_REPLIES, ONE, HALF)
+    words, lines, sheet, text = reading_of(filing, confirm(filing, "multiple", 1))
+    assert "series name" not in words
+    assert "Series: Series A |" in lines[0]
+    source = AttributeSource(name="series")
+    assert failures_of((sheet, text), "The series name is Series A, supplied by you.", source)
+
+
+def test_a_series_name_that_the_user_left_out_is_marked_in_the_table(tmp_path):
+    reply = CONFLICT_REPLIES["Section 4.1"] | {"series": "Series Z"}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, ONE)
+    _, lines, *_ = reading_of(filing, confirm(filing, "series", None))
+    assert "Series: not stated (left out by you)" in lines[0]

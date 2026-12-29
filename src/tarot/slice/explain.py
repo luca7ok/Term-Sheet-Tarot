@@ -36,6 +36,7 @@ PLAIN_SERIES = re.compile(
 SUPPLIED_BY_YOU = "supplied by you"
 CONFIRMED_BY_YOU = "confirmed by you"
 LEFT_OUT_BY_YOU = "left out by you"
+HAS_A_SERIES_NAME = "The preferred stock has a series name"
 YOU_SAID_NO_CAP = "you said the document states no cap"
 
 
@@ -91,7 +92,12 @@ def _term_claims(clause: ExtractedClause) -> list[Claim]:
         said = f"{text}, {source}" if source else text
         return Claim(text=f"{said}{more}.", source=AttributeSource(name=name))
 
-    claims = [
+    claims = []
+    if "series" in clause.user_supplied:
+        is_plain = clause.series and PLAIN_SERIES.fullmatch(clause.series)
+        name = f"The series name is {clause.series}" if is_plain else HAS_A_SERIES_NAME
+        claims.append(attribute("series", name))
+    claims += [
         attribute(
             "multiple",
             f"The liquidation preference is {multiple}x the original issue price",

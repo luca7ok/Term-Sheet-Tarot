@@ -24,6 +24,7 @@ from tarot.schemas.reading import (
 from tarot.simulation.payout import COMMON
 from tarot.slice.explain import (
     CONFIRMED_BY_YOU,
+    HAS_A_SERIES_NAME,
     PLAIN_SERIES,
     SUPPLIED_BY_YOU,
     YOU_SAID_NO_CAP,
@@ -338,7 +339,7 @@ def _without_plain_series_name(text: str, sheet: FactSheet) -> str:
 
 
 def _attribute_numbers(sheet: FactSheet, names: Iterable[str]) -> list[Fraction]:
-    values = [getattr(sheet.clause.attributes, name) for name in names]
+    values = [getattr(sheet.clause.attributes, name, None) for name in names]
     return [Fraction(str(value)) for value in values if type(value) is float]
 
 
@@ -633,6 +634,11 @@ def _evidence_errors(claim: Claim, sheet: FactSheet, document_text: str) -> Iter
                 _phrases_first_match_wins(wordings, text)
             ):
                 yield f"the claim states nothing that rule {rule_id!r} supports"
+        case AttributeSource(name="series"):
+            series = sheet.clause.series or ""
+            written = series if PLAIN_SERIES.fullmatch(series) else HAS_A_SERIES_NAME
+            if not _mentions(written, _text_without_whole_quotes(claim, sheet)):
+                yield "the claim does not state the series name"
         case AttributeSource(name=name) | BenchmarkSource(key=name):
             if _allowed_numbers(claim, sheet):
                 if not has_number:

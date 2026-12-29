@@ -40,6 +40,8 @@ def _without_control_codes(text: str) -> str:
 def _lines(reading: ClauseReading) -> list[str]:
     clause, sheet = reading.clause, reading.sheet
     series = _without_control_codes(clause.series or "not stated")
+    if source := origin(clause, "series"):
+        series += f" ({source})"
     status = _STATUS_TEXT[reading.status]
     lines = [
         f"Clause: {_without_control_codes(clause.clause_id)} | Series: {series} | Status: {status}"
