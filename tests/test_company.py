@@ -575,6 +575,22 @@ def test_a_rejected_sheet_stores_nothing_and_keeps_the_older_one(tmp_path):
     assert len(get_kpi_series(deps.store, "acme").months) == 3
 
 
+def test_an_empty_kpi_sheet_never_replaces_a_stored_series(tmp_path):
+    deps = make_deps(tmp_path)
+    empty = upload(deps, "empty.csv", lines(KPI_HEADER))
+    for _ in range(2):
+        first = load(deps, empty)
+        assert (first["status"], first["rows"], first["too_short_to_forecast"]) == ("ok", 0, True)
+    assert get_kpi_series(deps.store, "acme").months == ()
+    load(deps, upload(deps, "good.csv", lines(KPI_HEADER, *months(3))))
+    again = load(deps, empty)
+    assert again["status"] == "rejected"
+    assert [(e["row"], e["column"]) for e in again["errors"]] == [(2, "month")]
+    assert len(get_kpi_series(deps.store, "acme").months) == 3
+    other = call(deps, "load_company_data", path=empty, company_id="other", kind="kpi")
+    assert other.structured_content["status"] == "ok"
+
+
 def test_the_tool_suggests_a_mapping_and_loads_once_it_is_sent_back(tmp_path):
     deps = make_deps(tmp_path)
     path = upload(deps, "c.csv", lines(SHAREHOLDER, COMMON))

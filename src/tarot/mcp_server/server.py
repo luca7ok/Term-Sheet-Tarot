@@ -594,6 +594,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 _quarantine(d, p, company_id, sha256_hex(content))
                 return CompanyDataResult(company_id=company_id, kind=kind, status="quarantined")
             data = parse_company_data(grid, kind, company_id, mapping)
+            file_name = str(p.relative_to(d.upload_dir.resolve()))
+            put_company_data(d.store, data, file_name=file_name, content=content)
         except CompanyDataRejected as error:
             return CompanyDataResult(
                 company_id=company_id,
@@ -604,8 +606,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             )
         except MappingRejected as error:
             raise ToolError(str(error)) from error
-        file_name = str(p.relative_to(d.upload_dir.resolve()))
-        put_company_data(d.store, data, file_name=file_name, content=content)
         return CompanyDataResult(
             company_id=company_id,
             kind=kind,

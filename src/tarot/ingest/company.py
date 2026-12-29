@@ -575,6 +575,11 @@ _TABLE = (
 def put_company_data(
     store: Store, data: CapTable | KpiSeries, *, file_name: str, content: bytes
 ) -> None:
+    if isinstance(data, KpiSeries) and not data.months:
+        stored = get_kpi_series(store, data.company_id)
+        if stored and stored.months:
+            message = f"the sheet has no months: the {len(stored.months)} stored months were kept"
+            raise CompanyDataRejected([RowError(row=2, column="month", message=message)])
     kind = CompanyDataKind.cap_table if isinstance(data, CapTable) else CompanyDataKind.kpi
     with store.db:
         store.db.execute(_TABLE)
