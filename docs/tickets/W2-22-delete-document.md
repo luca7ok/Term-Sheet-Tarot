@@ -1,6 +1,6 @@
 # W2-22: Delete a user's document and everything made from it
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A user can delete an upload at any time. Uploads are also deleted automatically after 30 days.
 

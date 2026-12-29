@@ -102,7 +102,7 @@ People can start now on:
 | [W2-19](W2-19-serving.md) Serve the models on the inference machines | ready-for-agent | W1-03, W1-09 |
 | [W2-20](W2-20-confirm-value.md) Let the user confirm or correct a value | ready-for-agent | W1-12, W1-13, W2-03 |
 | [W2-21](W2-21-deal-numbers.md) Extract deal numbers and list what is missing | ready-for-agent | W1-12, W2-03 |
-| [W2-22](W2-22-delete-document.md) Delete a user's document and everything made from it | ready-for-agent | W1-15, W2-03 |
+| [W2-22](W2-22-delete-document.md) Delete a user's document and everything made from it | done | W1-15, W2-03 |
 | [W2-23](W2-23-defined-terms.md) Look up defined terms during extraction | ready-for-agent | W1-12 |
 | [W2-24](W2-24-first-web-page.md) Show an upload and its risk table on a web page | ready-for-agent | W1-07, W1-10 |
 | [W2-25](W2-25-design-prototypes.md) Prototype the tarot parlour and write `DESIGN.md` | ready-for-agent | none |
