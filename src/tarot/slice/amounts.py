@@ -69,6 +69,7 @@ _MARK_AFTER = re.compile(
     rf"|(?i:(?P<adjective>{_COUNTRY}))(?=\))"
     r")\)?"
 )
+_LONGEST_MARK = 40
 _DIGITS = re.compile(r"\d[\d,]*(?:\.(\d+))?")
 _MORE_DIGITS = re.compile(
     r"(?:[.,'_]?\d+|[,']?\s(?:\d{3}|0\d?)(?![\d%]|\s%|\.\d+\s?%))+", re.IGNORECASE
@@ -102,10 +103,10 @@ class Amount(NamedTuple):
     problem: str | None
 
 
-def _marked_before(text: str) -> tuple[int, frozenset[str] | None]:
-    mark = _MARK_BEFORE.search(text)
+def _marked_before(text: str, start: int) -> tuple[int, frozenset[str] | None]:
+    mark = _MARK_BEFORE.search(text, max(0, start - _LONGEST_MARK), start)
     if mark is None:
-        return len(text), None
+        return start, None
     if mark["alone"]:
         return mark.start(), frozenset({mark["alone"].upper()})
     possible = _SYMBOLS[mark["symbol"]]
@@ -171,7 +172,7 @@ def amounts(text: str) -> Iterator[Amount]:
                 if _UNREAD_UNIT.match(text, stop):
                     problem = CUT_SHORT
         read_to = stop
-        outer_start, before = _marked_before(text[: number.start + number.written.find(written)])
+        outer_start, before = _marked_before(text, number.start + number.written.find(written))
         outer_stop, after = _marked_after(text, stop)
         possible = before if after is None else after if before is None else before & after
         if possible is not None and currency_of(possible) is None:

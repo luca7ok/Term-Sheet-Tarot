@@ -877,3 +877,222 @@ def test_normal_wording_beside_an_amount_is_accepted(name, value, line, quote):
     assert deal.terms[name].status is Status.ok, deal.terms[name].reason
     assert deal.terms[name].stated.value == value
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("written", "value", "currency"),
+    [
+        ("The round is priced at an $8,000,000 valuation", "8000000", "USD"),
+        ("The round is priced at an $8.5 million company valuation", "8500000", "USD"),
+        ("The valuation is U.S. $8,000,000", "8000000", "USD"),
+        ("The valuation is $8.5 million", "8500000", "USD"),
+        ("The Company is valued at \u20ac8,000,000", "8000000", "EUR"),
+        ("Valuation:\n$8,000,000", "8000000", "USD"),
+        ("They invest $2,000,000 at a valuation of $8,000,000", "8000000", "USD"),
+        ("Investment $2,000,000 Valuation $8,000,000", "8000000", "USD"),
+        ("They buy shares at a valuation of $8,000,000", "8000000", "USD"),
+    ],
+)
+def test_a_plain_valuation_needs_review_in_every_word_order(written, value, currency):
+    text = f"Terms\n{written}\nClosing: soon\n"
+    deal, _, _ = read(text, {})
+    for name in VALUATIONS:
+        term = deal.terms[name]
+        assert term.status is Status.needs_review
+        assert "pre-money or post-money" in term.reason
+        [candidate] = term.candidates
+        assert (candidate.value, candidate.currency) == (value, currency)
+        assert candidate.evidence.is_verbatim(text)
+
+
+def test_a_plain_valuation_that_cannot_be_read_needs_review_without_a_value():
+    deal, _, _ = read("Valuation: \u20ac8.000.000\n", {})
+    assert {deal.terms[name].status for name in VALUATIONS} == {Status.needs_review}
+    assert {deal.terms[name].candidates for name in VALUATIONS} == {()}
+
+
+def test_two_plain_valuations_are_both_shown():
+    deal, _, _ = read("Valuation: $8,000,000\nThe Company is valued at $9,000,000\n", {})
+    for name in VALUATIONS:
+        assert deal.terms[name].status is Status.needs_review
+        assert [c.value for c in deal.terms[name].candidates] == ["8000000", "9000000"]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "The valuation will be agreed later. The Investors invest $2,000,000",
+        "The Company has an option pool valued at $500,000",
+        "The Pre-Money Valuation cap is $8,000,000",
+        "The Investors invest $2,000,000 at a valuation to be agreed",
+        "The valuation is 5 times the revenue",
+    ],
+)
+def test_text_without_a_plain_valuation_is_reported_as_not_stated(written):
+    deal, _, _ = read(f"{written}\n", {})
+    assert {deal.terms[name].status for name in VALUATIONS} == {Status.missing_evidence}
+
+
+TWICE = FULL + "The Investors will purchase an aggregate amount of $3,000,000\n"
+TWO_AMOUNTS = [
+    quoted("2000000", "Investment Amount: $2,000,000"),
+    quoted("3000000", "purchase an aggregate amount of $3,000,000"),
+]
+
+
+def pairs(term):
+    return [(c.value, c.evidence.quote) for c in term.candidates]
+
+
+def test_two_values_in_one_part_are_a_conflict_with_both_quotes():
+    text = TWICE + "Post-Money Valuation: $12,000,000\n"
+    valuations = [REPLY["post_money"], quoted("12000000", "Post-Money Valuation: $12,000,000")]
+    reply = REPLY | {"invested": TWO_AMOUNTS, "post_money": valuations}
+    deal, _, requests = read(text, reply)
+
+    assert deal.status is Status.conflict_detected
+    assert deal.missing == ("invested", "post_money")
+    assert deal.ownership is None
+    for name in deal.missing:
+        assert deal.terms[name].status is Status.conflict_detected
+        assert pairs(deal.terms[name]) == [tuple(entry.values()) for entry in reply[name]]
+    assert len(requests) == 1
+
+
+def test_a_conflict_keeps_every_place_that_states_a_value():
+    text = TWICE + "Total amount invested: $2,000,000\n"
+    again = quoted("2000000", "Total amount invested: $2,000,000")
+    deal, _, _ = read(text, {"invested": [*TWO_AMOUNTS, again, TWO_AMOUNTS[0]]})
+    assert pairs(deal.terms["invested"]) == [
+        tuple(entry.values()) for entry in (*TWO_AMOUNTS, again)
+    ]
+
+
+def test_the_same_value_twice_is_no_conflict():
+    text = FULL + "Total amount invested: $2 million\n"
+    again = quoted("2000000", "Total amount invested: $2 million")
+    deal, _, _ = read(text, REPLY | {"invested": [REPLY["invested"], again]})
+    assert deal.status is Status.ok
+    assert deal.terms["invested"].stated.evidence.quote == REPLY["invested"]["quote"]
+
+
+def test_every_value_of_a_list_is_checked():
+    wrong = REPLY | {"invested": [REPLY["invested"], quoted("3000000", "not in the text")]}
+    deal, _, requests = read(FULL, wrong)
+    assert len(requests) == 2
+    assert deal.terms["invested"].status is Status.needs_review
+    assert pairs(deal.terms["invested"]) == [("2000000", "Investment Amount: $2,000,000")]
+
+
+def test_an_amount_about_something_else_does_not_hold_back_the_right_one():
+    text = FULL + "The Company pays legal fees of $25,000 in aggregate\n"
+    fees = quoted("25000", "legal fees of $25,000 in aggregate")
+    deal, _, requests = read(text, REPLY | {"invested": [REPLY["invested"], fees]})
+    assert deal.status is Status.ok
+    assert len(requests) == 1
+
+
+def test_an_empty_list_means_that_the_value_is_not_stated():
+    deal, _, _ = read(*without(FULL, REPLY, *VALUATIONS)[:1], REPLY | dict.fromkeys(VALUATIONS, []))
+    assert deal.missing == VALUATIONS
+    assert deal.status is Status.missing_evidence
+
+
+def test_the_model_is_asked_for_every_value_in_a_schema_that_the_server_accepts():
+    _, _, requests = read(FULL, REPLY)
+    schema = requests[0]["response_format"]["json_schema"]["schema"]
+    assert {field["type"] for field in schema["properties"].values()} == {"array"}
+    assert "uniqueItems" not in json.dumps(schema)
+
+
+def test_both_values_are_shown_when_the_model_changes_its_answer():
+    broken = {"round": quoted("x", "y")}
+    first, second = (REPLY | {"invested": entry} for entry in TWO_AMOUNTS)
+    deal, _, _ = read(TWICE, first | broken, second)
+    term = deal.terms["invested"]
+    assert term.status is Status.needs_review
+    assert pairs(term) == [tuple(entry.values()) for entry in TWO_AMOUNTS]
+
+
+def test_a_value_given_in_only_one_of_two_replies_needs_review():
+    text, second = without(FULL, REPLY, "invested")
+    deal, _, _ = read(FULL, REPLY | {"round": quoted("x", "y")}, second)
+    term = deal.terms["invested"]
+    assert (term.status, term.reason) == (
+        Status.needs_review,
+        "the model gave this value only once",
+    )
+    assert pairs(term) == [("2000000", "Investment Amount: $2,000,000")]
+
+
+def read_parts(parts, *replies, tokens=2000):
+    client, requests = model(*replies)
+    chunks, start = [], 0
+    for part in parts:
+        chunks.append(Chunk(part, start))
+        start += len(part)
+    deal, _ = extract_deal(
+        "".join(parts),
+        chunks,
+        document_id="d",
+        client=client,
+        count_tokens=lambda _: tokens,
+    )
+    return deal, [request["messages"][1]["content"] for request in requests]
+
+
+def test_a_doubt_in_one_part_is_kept_when_another_part_gives_a_value():
+    first, second = "Investment Amount: $2,000,000\n", "Investment Amount: up to $3,000,000\n"
+    limit = {"invested": quoted("3000000", second.strip())}
+    deal, _ = read_parts(
+        [first, second], {"invested": quoted("2000000", first.strip())}, limit, limit
+    )
+    term = deal.terms["invested"]
+    assert term.status is Status.needs_review
+    assert "a limit" in term.reason
+    assert pairs(term) == [("2000000", first.strip())]
+
+
+def test_a_label_and_its_amount_in_two_parts_are_read_together():
+    parts = ["Company: Acme\n", "Investment Amount:\n", "$2,000,000\n", "Closing: soon\n"]
+    reply = {"invested": quoted("2000000", "Investment Amount:\n$2,000,000")}
+    deal, blocks = read_parts(parts, {}, reply, {}, tokens=1500)
+    assert deal.terms["invested"].stated.value == "2000000"
+    assert len(blocks) == 3
+    assert all(any(part in block for block in blocks) for part in parts)
+
+
+def test_a_limit_at_the_end_of_the_part_before_is_seen():
+    parts = ["Terms. The Investors will invest up to\n", "$5,000,000 in financing\n"]
+    reply = {"invested": quoted("5000000", "$5,000,000 in financing")}
+    deal, _ = read_parts(parts, {}, reply)
+    assert deal.terms["invested"].status is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "status"),
+    [
+        ("Acme Robotics, LLC", "Acme Robotics, Inc.", Status.conflict_detected),
+        ("Acme Robotics Ltd.", "Acme Robotics Corp.", Status.conflict_detected),
+        ("Acme Robotics, Inc.", "Beta Robotics, Inc.", Status.conflict_detected),
+        ("Acme Robotics", "Acme Robotics, Inc.", Status.ok),
+        ("Acme Robotics, Inc.", "ACME ROBOTICS INCORPORATED", Status.ok),
+        ("Acme Robotics Corp.", "Acme Robotics Corporation", Status.ok),
+        ("Acme Robotics Co., Ltd.", "Acme Robotics Limited", Status.ok),
+        ("Acme Robotics L.L.C.", "Acme Robotics, LLC", Status.ok),
+    ],
+)
+def test_only_two_different_legal_forms_make_two_companies(first, second, status):
+    text = f"Company: {first}\nIssuer: {second}\n"
+    names = [quoted(first, f"Company: {first}"), quoted(second, f"Issuer: {second}")]
+    deal, _, _ = read(text, {"company_name": names})
+    assert deal.terms["company_name"].status is status
+
+
+def test_a_short_name_does_not_hide_two_legal_forms():
+    names = ["Acme Robotics", "Acme Robotics, Inc.", "Acme Robotics, LLC"]
+    text = "".join(f"Company: {name}\n" for name in names)
+    entries = [quoted(name, f"Company: {name}\n") for name in names]
+    deal, _, _ = read(text, {"company_name": entries})
+    assert deal.terms["company_name"].status is Status.conflict_detected
+    assert {c.value for c in deal.terms["company_name"].candidates} == set(names)
