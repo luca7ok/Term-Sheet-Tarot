@@ -1,5 +1,5 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from qdrant_client import QdrantClient
@@ -134,6 +134,7 @@ def extract_document(
     qdrant: QdrantClient,
     embed: Embedder,
     variant: ChunkingVariant,
+    check: Callable[[ExtractedClause], ExtractedClause] = lambda clause: clause,
 ) -> tuple[ExtractedClause, ...]:
     base_id = f"{document_id}/{_CLAUSE}"
 
@@ -152,7 +153,7 @@ def extract_document(
             )
             for s in sorted(spans, key=lambda s: s.start)
         ]
-        return [c for c in clauses if c.status is not Status.missing_evidence]
+        return [check(c) for c in clauses if c.status is not Status.missing_evidence]
 
     under_heading = [
         clause_span(str(c.chunk_id), c.span.start, c.span.end, c.text, c.section_path)

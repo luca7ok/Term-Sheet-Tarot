@@ -121,6 +121,19 @@ def test_a_number_the_second_reader_does_not_find_needs_review(again):
         ("5x", "l5x"),
         ("5x", "1, 5x"),
         ("2x", "2 000x"),
+        ("5x", "1·5x"),
+        ("5x", "1:5x"),
+        ("2x", "1 to 2x"),
+        ("2x", "1x-2x"),
+        ("5x", "l,5x"),
+        ("5x", "|5x"),
+        ("5x", "l 5x"),
+        ("5x", ". 5x"),
+        ("5x", "'5x"),
+        ("5x", "$5x"),
+        ("5x", "05x"),
+        ("5x", "5 ox"),
+        ("1x", "1.Sx"),
     ],
 )
 def test_a_number_split_or_glued_in_the_second_reading_never_agrees(first, again):
@@ -267,6 +280,7 @@ def test_only_the_page_with_the_number_is_read_again():
         ({"comparison": "differ"}, "two readings"),
         ({"comparison": "not_compared"}, "reason is required"),
         ({"comparison": "agree", "second": "2x", "reason": "x"}, "reason is required"),
+        ({"comparison": "agree", "second": "2x", "candidates": ["2x"]}, "only for not_compared"),
         ({"comparison": "agree", "second": "2x", "page": 0}, "greater than or equal to 1"),
     ],
 )
@@ -391,5 +405,125 @@ def test_two_readings_that_differ_block_the_score_and_are_both_traced(tmp_path):
             "second": "ten times",
             "comparison": "differ",
             "reason": None,
+            "candidates": [],
         }
     ]
+
+
+HARMLESS = {"5", "5X", "5 x", "5x x", "5X x", "5 x x", "5 X x"}
+
+
+@pytest.mark.parametrize("stray", "lIi|!OoSsZzBg0123456789·•:;,.'/\\~-–^_*+=[]{}<>$€#%&×xX")
+def test_no_stray_character_beside_or_inside_a_number_agrees(stray):
+    text = TEXT.replace("1.5x", "5x")
+    variants = {"5x"[:k] + piece + "5x"[k:] for k in range(3) for piece in (stray, f" {stray} ")}
+    agreed = set()
+    for variant in variants:
+        _, _, reading = reading_of(text.replace("5x", variant), (5.0, "5x"), text=text)
+        if reading.comparison is Comparison.agree:
+            agreed.add(" ".join(variant.split()).rstrip(").,:;"))
+    assert agreed <= HARMLESS | {"5x", f"5x {stray}"}
+
+
+@pytest.mark.parametrize("again", ["two (3) times", "two (3 times", "two [3] times"])
+def test_a_word_and_a_figure_that_disagree_are_both_traced(again):
+    text = TEXT.replace("1.5x", "two (2) times")
+    status, (note,), reading = reading_of(
+        text.replace("two (2) times", again), (2.0, "two (2) times"), text=text
+    )
+    assert status is Status.needs_review
+    assert reading.comparison is Comparison.not_compared
+    assert "two" in reading.second and "3" in reading.second
+    assert reading.second in note
+
+
+ALIKE = (
+    "{} holders shall be entitled to be paid out of the assets an amount per share equal to "
+    "{} times the original issue price plus all declared but unpaid dividends."
+)
+SAME_WORDS = f"{ALIKE.format('Series A', 2)}\n{ALIKE.format('Series B', 2)}"
+
+
+@pytest.mark.parametrize(
+    ("again", "candidates"),
+    [
+        (
+            f"{ALIKE.format('Series A', 1)}\n{ALIKE.format('Series B', 2)}".replace(
+                "amount", "arnount", 1
+            ),
+            ("1 times", "2 times"),
+        ),
+        (ALIKE.format("Series B", 2), ("2 times",)),
+        (f"{ALIKE.format('Series A', 2)}\n{ALIKE.format('Series B', 1)}", ("2 times", "1 times")),
+    ],
+)
+def test_places_with_the_same_words_are_not_mixed_up(again, candidates):
+    status, (note,), reading = reading_of(again, (2.0, "2 times"), text=SAME_WORDS)
+    assert status is Status.needs_review
+    assert reading.comparison is Comparison.not_compared
+    assert reading.candidates == candidates
+    assert all(candidate in note for candidate in candidates)
+
+
+def test_the_same_words_with_the_same_number_everywhere_agree():
+    status, _, _ = reading_of(SAME_WORDS, (2.0, "2 times"), text=SAME_WORDS)
+    assert status is Status.ok
+
+
+def test_a_price_is_not_compared_as_the_multiple():
+    text = "Holders receive an amount {} the original issue price of $1.00 before Common Stock."
+    quote = "equal to the original issue price of $1.00"
+    first, again = text.format("equal to"), text.format("equal to two times")
+    status, _, reading = reading_of(again, (1.0, quote), text=first)
+    assert status is Status.needs_review
+    assert reading.comparison is Comparison.not_compared
+
+
+def test_a_footnote_mark_on_a_number_cannot_be_compared():
+    text = "The original issue price of the Series A is $2.50^1 per share, as adjusted."
+    clause = clause_of(
+        text, original_issue_price=(2.5, "original issue price of the Series A is $2.50")
+    )
+    reviewed, _, (reading,) = compare(text, text.replace("^", ""), clause=clause)
+    assert reviewed.status is Status.needs_review
+    assert (reading.first, reading.second) == ("$2.50^1", "2.501")
+
+
+def test_an_engine_that_cannot_start_is_a_second_reader_error(monkeypatch, fresh_engine):
+    def no_network(name):
+        raise OSError("model download failed")
+
+    monkeypatch.setattr(importlib, "import_module", no_network)
+    with pytest.raises(SecondReaderError, match="RapidOCR failed: model download failed"):
+        read_page_again(b"image")
+
+
+def test_every_section_that_states_the_number_is_compared(tmp_path):
+    start = "Section 1.{} Series B Liquidation Preference. Holders of Series B Preferred "
+    one = start.format(2) + "receive two times the original issue price and then participate."
+    other = start.format(3) + "are paid two times that price at closing and then participate."
+    said = quoted(True, "then participate")
+    replies = {
+        "Preferred receive": SERIES_B | {"participating": said},
+        "Preferred are paid": SERIES_B | {"participating": said},
+        "Series A Preferred": SERIES_A,
+    }
+
+    def run(name, second_text):
+        folder = tmp_path / name
+        folder.mkdir()
+        deps = dataclasses.replace(
+            deps_with(folder, FakeOcr(f"{one}\n\n{other}")), second_ocr=FakeOcr(second_text)
+        )
+        ingest(folder, deps, "mixed.pdf", MIXED)
+        readings = run_slice("mine", "r1", deps, fake_model(replies), deal=None, runs=deps.runs)
+        (check,) = [r for r in traces.read("r1", deps.runs) if r.step == "ocr_check"]
+        (series_b,) = [r for r in readings if r.clause.series == "Series B"]
+        assert len(series_b.clause.spans) == 2
+        return series_b, [r["comparison"] for r in check.output["readings"]]
+
+    agreed, comparisons = run("same", f"{one}\n{other}")
+    assert (agreed.status, comparisons) == (Status.ok, ["agree", "agree"])
+    differs, comparisons = run("other", f"{one}\n{other.replace('two times', 'three times')}")
+    assert (differs.status, comparisons) == (Status.needs_review, ["agree", "differ"])
+    assert differs.sheet is None

@@ -24,6 +24,10 @@ class OcrReading(TarotModel):
         default=None, min_length=1, description="Why the two readings could not be compared"
     )
 
+    candidates: tuple[str, ...] = Field(
+        default=(), description="The numbers of the second engine, if more than one fits the place"
+    )
+
     @model_validator(mode="after")
     def _comparison_matches_content(self) -> Self:
         compared = self.comparison is not Comparison.not_compared
@@ -31,4 +35,6 @@ class OcrReading(TarotModel):
             raise ValueError("a comparison needs two readings")
         if compared != (self.reason is None):
             raise ValueError("a reason is required for not_compared and only for it")
+        if compared and self.candidates:
+            raise ValueError("candidates are only for not_compared")
         return self

@@ -16,7 +16,7 @@ from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import Span, Status, TarotModel, TraceRecord, sha256_hex
-from tarot.schemas.extraction import ExtractedClause, StatedSeniority
+from tarot.schemas.extraction import ClauseSpan, ExtractedClause, StatedSeniority
 from tarot.schemas.ocr import OcrReading
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
 from tarot.simulation.payout import simulate_payout
@@ -127,33 +127,39 @@ def run_slice(
         else None
     )
 
-    def review(
-        clause: ExtractedClause,
-    ) -> tuple[ExtractedClause, tuple[str, ...], tuple[OcrReading, ...]]:
-        if read_again is None:
-            return (*review_ocr_numbers(clause, pages), ())
-        return compare_ocr_numbers(clause, parsed.text, pages, read_again)
+    ocr_notes_of: dict[ClauseSpan, tuple[str, ...]] = {}
+    ocr_readings_of: dict[ClauseSpan, tuple[OcrReading, ...]] = {}
 
-    reviewed = tuple(
-        review(clause)
-        for clause in extract_document(
-            parsed.text,
-            chunk(parsed, deps.variant, deps.count_tokens),
-            document_id=document_id,
-            client=client,
-            qdrant=deps.qdrant,
-            embed=deps.embed,
-            variant=deps.variant,
-        )
+    def check_ocr_numbers(clause: ExtractedClause) -> ExtractedClause:
+        readings: tuple[OcrReading, ...] = ()
+        if read_again is None:
+            clause, notes = review_ocr_numbers(clause, pages)
+        else:
+            clause, notes, readings = compare_ocr_numbers(clause, parsed.text, pages, read_again)
+        for span in clause.spans:
+            ocr_notes_of[span], ocr_readings_of[span] = notes, readings
+        return clause
+
+    clauses = extract_document(
+        parsed.text,
+        chunk(parsed, deps.variant, deps.count_tokens),
+        document_id=document_id,
+        client=client,
+        qdrant=deps.qdrant,
+        embed=deps.embed,
+        variant=deps.variant,
+        check=check_ocr_numbers,
     )
-    clauses = tuple(clause for clause, _, _ in reviewed)
 
     has_unnamed_terms = len(clauses) > 1 and any(c.series is None for c in clauses)
     shared_notes: tuple[str, ...] = (_UNNAMED_TERMS,) if has_unnamed_terms else ()
 
-    def read_clause(
-        clause: ExtractedClause, ocr_notes: tuple[str, ...], ocr_readings: tuple[OcrReading, ...]
-    ) -> ClauseReading:
+    def read_clause(clause: ExtractedClause) -> ClauseReading:
+        ocr_notes = tuple(
+            dict.fromkeys(n for span in clause.spans for n in ocr_notes_of.get(span, ()))
+        )
+        ocr_readings = [r for span in clause.spans for r in ocr_readings_of.get(span, ())]
+
         def record(
             step: str, input: dict[str, Any], output: dict[str, Any], status: Status = Status.ok
         ) -> None:
@@ -262,4 +268,4 @@ def run_slice(
             clause=clause, status=clause.status, sheet=sheet, paragraph=paragraph, notes=notes
         )
 
-    return tuple(read_clause(*item) for item in reviewed)
+    return tuple(map(read_clause, clauses))
