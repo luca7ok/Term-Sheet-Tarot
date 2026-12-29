@@ -1,6 +1,9 @@
 import json
+import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -129,3 +132,32 @@ def test_another_cpu_setting_is_an_error(monkeypatch, tmp_path):
     monkeypatch.setenv("TAROT_EMBED_ALLOW_CPU", "yes")
     with pytest.raises(ValueError, match="must be 0 or 1, not 'yes'"):
         server.default_deps()
+
+
+def start_mcp_server(setting, *arguments):
+    env = {k: v for k, v in os.environ.items() if k != "TAROT_EMBED_ALLOW_CPU"}
+    if setting is not None:
+        env["TAROT_EMBED_ALLOW_CPU"] = setting
+    return subprocess.run(
+        [sys.executable, "-m", "tarot.mcp_server", *arguments],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("arguments", [(), ("--http", "--port", "0")])
+@pytest.mark.parametrize("setting", ["true", "2", ""])
+def test_the_mcp_server_does_not_start_with_another_cpu_setting(setting, arguments):
+    server_run = start_mcp_server(setting, *arguments)
+    assert server_run.returncode == 2
+    assert f"TAROT_EMBED_ALLOW_CPU must be 0 or 1, not {setting!r}" in server_run.stderr
+
+
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_the_mcp_server_starts_with_a_valid_cpu_setting(setting):
+    server_run = start_mcp_server(setting)
+    assert (server_run.returncode, server_run.stderr) == (0, "")
