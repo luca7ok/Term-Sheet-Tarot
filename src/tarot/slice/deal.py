@@ -1,8 +1,8 @@
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
-from typing import Any, NamedTuple
+from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -23,8 +23,22 @@ from tarot.schemas.extraction import Evidence
 from tarot.schemas.ocr import Comparison, OcrReading
 from tarot.schemas.scoring import Money
 from tarot.schemas.status import Status
-from tarot.slice.extract import _REPLY, _Quoted, _tag_the_text_cannot_close
-from tarot.slice.verify import _normalize, _numbers
+from tarot.slice.amounts import (
+    AMBIGUOUS,
+    CODES,
+    SCALED_ELSEWHERE,
+    Amount,
+    amounts,
+    currency_of,
+    decimal_text,
+)
+from tarot.slice.extract import (
+    _REPLY,
+    _is_whole_series_name,
+    _Quoted,
+    _tag_the_text_cannot_close,
+)
+from tarot.slice.verify import _normalize
 
 WINDOW_TOKENS = 3000
 Choice = tuple[DealTermName, StatedValue]
@@ -43,44 +57,20 @@ _SYSTEM = (
 )
 _MONEY: TypeAdapter[Decimal] = TypeAdapter(Money)
 
-_SYMBOLS = {
-    "US$": "USD",
-    "U.S.$": "USD",
-    "U.S. $": "USD",
-    "C$": "CAD",
-    "CA$": "CAD",
-    "A$": "AUD",
-    "AU$": "AUD",
-    "S$": "SGD",
-    "HK$": "HKD",
-    "$": "USD",
-    "\u20ac": "EUR",
-    "\u00a3": "GBP",
-    "\u00a5": "JPY",
-}
-_CODES = "USD|EUR|GBP|CHF|CAD|AUD|SGD|HKD|JPY|SEK|NOK|DKK|PLN|RON|INR|ILS|BRL|CNY"
-_BEFORE = re.compile(
-    rf"(?:({'|'.join(map(re.escape, sorted(_SYMBOLS, key=len, reverse=True)))})"
-    rf"|\b({_CODES})\s?\$?)\s?$"
-)
-_NAMES = {
-    "u.s. dollar": "USD",
-    "us dollar": "USD",
-    "dollar": "USD",
-    "euro": "EUR",
-    "pound": "GBP",
-    "swiss franc": "CHF",
-}
-_AFTER = re.compile(rf"\s?(?:({_CODES})\b|({'|'.join(map(re.escape, _NAMES))})s?\b)", re.IGNORECASE)
-
 _PRE = r"\bpre-?\s?money\b"
 _POST = r"\bpost-?\s?money\b"
+_ONE_CLOSING = (
+    r"\b(?:first|initial|second|third|each|subsequent|later|additional|milestone|final)\s"
+    r"(?:closing|tranche|instal\w+)\b"
+)
+_VALUATIONS = (DealTermName.pre_money, DealTermName.post_money)
 _LABELS: dict[DealTermName, tuple[str, str]] = {
     DealTermName.invested: (
         r"\b(?:invest\w*|purchase|aggregate|amount|proceeds|rais\w+|financing|offering"
         r"|round size)\b",
         rf"valuation|{_PRE}|{_POST}|\bper share\b|\bshare price\b|diluted|\boption|\bfees?\b"
-        r"|\bexpenses\b|\bcosts?\b|\bnotes?\b|\bconvert\w*|\bwarrants?\b|(?<!purchase )\bprice\b",
+        r"|\bexpenses\b|\bcosts?\b|\bnotes?\b|\bconvert\w*\b(?!\s(?:\w+\s)?preferred)|\bwarrants?\b"
+        rf"|(?<!purchase )\bprice\b|{_ONE_CLOSING}",
     ),
     DealTermName.pre_money: (_PRE, rf"{_POST}|\bcap\b"),
     DealTermName.post_money: (_POST, rf"{_PRE}|\bcap\b"),
@@ -99,19 +89,68 @@ _LABELS: dict[DealTermName, tuple[str, str]] = {
     DealTermName.round: (r"\b(?:round|financing|series|seed|bridge)\b", r"\bprior\b|\bprevious"),
     DealTermName.series: (r"\b(?:series|preferred)\b", r"\bprior\b|\bprevious"),
 }
+_TYPED_AFTER: dict[DealTermName, str] = dict.fromkeys(MONEY_TERMS, r"\.?") | {
+    DealTermName.share_price: r"(?:\s?(?:/|per|an?)\s?share)?\.?",
+    **dict.fromkeys(SHARE_TERMS, r"(?:\sshares)?\.?"),
+}
 _ROUND = re.compile(r"(?:pre-?\s?)?seed|series\s+[a-z]{1,2}\W?\d*|bridge", re.IGNORECASE)
 _INVESTOR = r"\b(?:investors?|purchasers?|holders?|lead)\b"
 _NOT_EXACT = re.compile(
-    r"\b(?:up to|at least|at most|exceed\w*|more than|less than|minimum|maximum|between"
-    r"|approximately|about|around|previous\w*|prior|earlier|to date|tranche|escrow\w*|if)\b",
+    r"\b(?:up to|at least|at most|exceed\w*|in excess|more than|less than|greater than|fewer than"
+    r"|as much as|minimum|maximum|approximately|approx|about|around|previous\w*|prior|earlier"
+    r"|to date|tranche|escrow\w*|if|of which|capped at|(?<!not )limited to)\b",
     re.IGNORECASE,
 )
-_RANGE_AFTER = re.compile(
-    r"^\s*(?:-|to|or|and)\s*(?:[A-Z]{0,3}\s?[$\u20ac\u00a3])?\s?\d"
-    r"|^\s*(?:minimum|maximum|or more)\b",
+_LIMIT_BEFORE = re.compile(
+    r"(?:\b(?:over|under|above|below|roughly|nearly|almost|circa|ca\.|max\.?|min\.?|est\.?"
+    r"|estimated|target(?:ed)?|projected|expected|anticipated|proposed)"
+    r"(?:[\s:(]|\b(?:an?|the|of|is|total|aggregate|amount|purchase|price|investment|raise|round"
+    r"|size|financing|proceeds|valuation|(?:pre|post)-?\s?money)\b)*"
+    r"|\bbetween\s+(?:\w+\s+)?|[~<>\u2248\u2264\u2265\u00b1]\s?)$",
+    re.IGNORECASE,
+)
+_LIMIT_AFTER = re.compile(
+    r"\s?\+|[\s(,]*(?:or (?:more|less|so|such)|minimum|maximum|max|min|target|estimated?|approx\w*"
+    r"|plus|and (?:up|above|over)|at (?:least|most))\b",
+    re.IGNORECASE,
+)
+_LINK = re.compile(r"\s*(-|/|\b(?:to|or|and|through)\b)\s*", re.IGNORECASE)
+_COUNTED = re.compile(
+    r"\s(?:[\w-]+\s){0,3}?(?:shares?|warrants?|options?|investors?|purchasers?|holders?|founders?"
+    r"|directors?|members?|seats?|persons?|people|employees|days?|months?|years?|tranches|closings?"
+    r"|instal\w+)\b",
+    re.IGNORECASE,
+)
+_JOIN = r"[\s(\"-]*(?:(?:in|of)\s)?"
+_FILLER = (
+    r"(?:the|an?|its|new|valuation|price|per|shares?|purchase|issue|issuance|original|amount"
+    r"|preference|value|total|aggregate|stock)\s*"
+)
+_LINK_WORDS = "of|is|at|equal|to|be|shall|will|initially|rate"
+_AT_ONE_CLOSING = re.compile(
+    rf"\s(?:(?:is|are|was|will be|shall be|to be)\s)?(?:(?:invested|paid|payable|funded)\s)?"
+    rf"(?:at|on|upon|in|during)\s(?:the|an?)\s{_ONE_CLOSING}",
     re.IGNORECASE,
 )
 _NEAR = 40
+_REACH = 200
+_END = re.compile(r"\s*\n\s*|(?<=[.!?;])[^\S\n]+(?=\S)")
+_SENTENCE_END = re.compile(
+    r"(?<!\bapprox)(?<!\b(?:max|min|est|inc|ltd|u\.s|no\.))(?<!\b(?:co|ca|no|vs|st))[.!?;]$",
+    re.IGNORECASE,
+)
+_NEW_SENTENCE = re.compile(r"[A-Z\"\u201c(]")
+_NEW_LINE = re.compile(r"[-*\u2022\u00b7]\s|[A-Z\"\u201c(]|\d+[.)]\s|[^\n:]{1,60}:")
+_UNFINISHED = re.compile(
+    r"(?:[,/&(-]|\b(?:of|to|the|an?|and|or|for|by|in|at|with|than|from|between|is|be|up|per|no|not"
+    r"|its|their|about|around|approximately|approx\.?|least|most|exceed|exceeding|excess|aggregate"
+    r"|total|maximum|minimum|estimated))$",
+    re.IGNORECASE,
+)
+_AMOUNT_NEXT = re.compile(
+    rf"(?:-\s?|\()?(?:[A-Z.]{{0,4}}\s?[$\u20ac\u00a3\u00a5]|(?:{CODES})\b|(?!\d+[.)]\s)\d)"
+    r"|(?i:hundred|thousand|million|billion|trillion|mil|mio|mln|crore|lakh)s?\b",
+)
 _ONLY_VALUATION = re.compile(r"\bvaluation\b[^.;]{0,60}", re.IGNORECASE)
 _EITHER_KIND = re.compile(rf"{_PRE}|{_POST}|\bcap\b", re.IGNORECASE)
 _SAYS_ONLY_VALUATION = 'the document says "valuation" but not whether it is pre-money or post-money'
@@ -121,46 +160,37 @@ class DealRejected(ValueError):
     pass
 
 
-class _Amount(NamedTuple):
-    start: int
-    stop: int
-    value: Fraction
-    currency: str | None
-    unit: Fraction
+class _OtherSubject(DealRejected):
+    pass
 
 
-def _amounts(text: str) -> Iterator[_Amount]:
-    for number in _numbers(text):
-        if number.value is None or number.value <= 0:
-            continue
-        written = number.written.lstrip("$")
-        stop = number.start + len(number.written)
-        before = text[: stop - len(written)]
-        currency = None
-        if named := _BEFORE.search(before):
-            currency = _SYMBOLS[named[1]] if named[1] else named[2]
-        elif named := _AFTER.match(text, stop):
-            currency = named[1].upper() if named[1] else _NAMES[named[2].lower()]
-        digits = re.search(r"\d[\d,]*(?:\.(\d+))?", written)
-        unit = Fraction(1)
-        if digits:
-            base = Fraction(digits[0].replace(",", ""))
-            scale = number.value / base if base else Fraction(1)
-            unit = scale / 10 ** len(digits[1] or "")
-        yield _Amount(number.start, stop, number.value, currency, unit)
+def _surroundings(text: str, start: int, stop: int) -> tuple[str, str]:
+    first = max(0, start - _REACH)
+    for end in _END.finditer(text, first, start + 1):
+        if end.end() <= start and _separates(text, end):
+            first = end.end()
+    last = min(len(text), stop + _REACH)
+    for end in _END.finditer(text, stop, last):
+        if _separates(text, end):
+            last = end.start()
+            break
+    return text[first:start], text[stop:last]
 
 
-def _decimal_text(value: Fraction) -> str | None:
-    with localcontext(Context(prec=60)):
-        exact = Decimal(value.numerator) / Decimal(value.denominator)
-    if Fraction(exact) != value:
-        return None
-    text = f"{exact:f}"
-    return text.rstrip("0").rstrip(".") if "." in text else text
+def _separates(text: str, end: re.Match[str]) -> bool:
+    before, after = text[: end.start()][-_NEAR:], text[end.end() :][: 2 * _NEAR]
+    if _AMOUNT_NEXT.match(after):
+        return False
+    ends_a_sentence = _SENTENCE_END.search(before) is not None
+    if "\n" not in end[0]:
+        return before.endswith(";") or (ends_a_sentence and _NEW_SENTENCE.match(after) is not None)
+    if _UNFINISHED.search(before):
+        return False
+    return ends_a_sentence or end[0].count("\n") > 1 or _NEW_LINE.match(after) is not None
 
 
 def _checked_amount(name: DealTermName, value: Fraction, currency: str | None) -> StatedValue:
-    text = _decimal_text(value)
+    text = decimal_text(value)
     try:
         if text is None or value <= 0:
             raise DealRejected(f"{name} must be an exact amount above zero")
@@ -174,46 +204,117 @@ def _checked_amount(name: DealTermName, value: Fraction, currency: str | None) -
     return StatedValue(value=text, currency=currency)
 
 
-def _one_number(name: DealTermName, written: str) -> tuple[Fraction, str | None]:
-    found = {(amount.value, amount.currency) for amount in _amounts(_normalize(written))}
-    if len(found) != 1:
-        raise DealRejected(f"{name} must be one amount above zero")
-    return found.pop()
+def _is_readable(name: DealTermName, amount: Amount) -> bool:
+    return amount.problem is None or (
+        amount.problem == AMBIGUOUS and name is DealTermName.share_price
+    )
 
 
-def _amounts_of(name: DealTermName, amounts: Iterable[_Amount], text: str) -> list[_Amount]:
-    if name in MONEY_TERMS:
-        return [amount for amount in amounts if amount.currency is not None]
-    return [
-        amount
-        for amount in amounts
-        if amount.currency is None and not re.match(r"\s?(?:%|per ?cent)", text[amount.stop :])
-    ]
+def _one_amount(name: DealTermName, written: str) -> tuple[Fraction, str | None]:
+    text = _normalize(written)
+    found = list(amounts(text))
+    if len(found) == 1 and _is_readable(name, found[0]):
+        [amount] = found
+        rest = text[amount.outer_stop :]
+        is_whole = amount.outer_start == 0 and re.fullmatch(_TYPED_AFTER[name], rest, re.I)
+        if is_whole and not (name in SHARE_TERMS and amount.currencies):
+            return amount.value, currency_of(amount.currencies) if amount.currencies else None
+    raise DealRejected(f"{name} must be one amount above zero")
+
+
+def _is_of_kind(name: DealTermName, amount: Amount) -> bool:
+    return (amount.currencies is not None) is (name in MONEY_TERMS)
+
+
+def _is_range(text: str, one: Amount, other: Amount) -> bool:
+    link = _LINK.fullmatch(text[one.outer_stop : other.outer_start])
+    if link is None or one.value == other.value or _COUNTED.match(text, other.outer_stop):
+        return False
+    both_marked = one.currencies is not None and other.currencies is not None
+    if link[1] == "/":
+        return both_marked
+    return link[1].lower() != "and" or both_marked or other.value >= 1000
+
+
+def _reject_inexact(text: str, near: str, amount: Amount, all_amounts: list[Amount]) -> None:
+    at = all_amounts.index(amount)
+    previous = all_amounts[at - 1] if at else None
+    following = all_amounts[at + 1] if at + 1 < len(all_amounts) else None
+    is_range = following is not None and _is_range(text, amount, following)
+    if previous is not None and not is_range:
+        starts_with_a_label = previous.currencies is None and amount.outer_start < amount.start
+        is_range = not starts_with_a_label and _is_range(text, previous, amount)
+    if (
+        is_range
+        or _NOT_EXACT.search(near)
+        or _LIMIT_BEFORE.search(text[: amount.outer_start])
+        or _LIMIT_AFTER.match(text, amount.outer_stop)
+    ):
+        raise DealRejected("the text gives a limit, a range or an estimate, not one amount")
+
+
+def _reject_other_subject(
+    name: DealTermName, text: str, start: int, amount: Amount, all_amounts: list[Amount]
+) -> None:
+    _, forbidden = _LABELS[name]
+    at = all_amounts.index(amount)
+    after = text[amount.outer_stop :]
+    if at + 1 < len(all_amounts):
+        after = text[amount.outer_stop : all_amounts[at + 1].outer_start]
+    attached = rf"{_JOIN}(?:{_FILLER}|of\s)*(?:{forbidden})"
+    names_the_next = rf"{attached}(?:{_JOIN}(?:{_FILLER}))*[\s:(]*(?:(?:of|is|at)\s)?"
+    follows = re.match(attached, after, re.IGNORECASE)
+    if at + 1 < len(all_amounts) and re.fullmatch(names_the_next, after, re.IGNORECASE):
+        follows = None
+    earlier = [other for other in all_amounts[:at] if other.outer_stop <= start]
+    before = text[:start]
+    if earlier:
+        before = text[earlier[-1].outer_stop : start]
+        before = before[found.end() :] if (found := re.match(attached, before, re.I)) else before
+    quote_starts_with_it = not re.search(r"\w", text[start : amount.outer_start])
+    link = (
+        rf"(?:[\s:/&(-]|\b(?:{_FILLER}|{_LINK_WORDS})\b)*"
+        if quote_starts_with_it
+        else (rf"(?:[\s/&(-]|\b(?:{_FILLER}{'|and|or' if name in _VALUATIONS else ''})\b)*")
+    )
+    if (
+        follows
+        or re.search(rf"(?:{forbidden}){link}$", before, re.IGNORECASE)
+        or (name is DealTermName.invested and _AT_ONE_CLOSING.match(after))
+    ):
+        raise _OtherSubject("the text beside the quote is about something else")
 
 
 def _read_amount(
     name: DealTermName, value: str, quote: str, before: str, after: str
 ) -> StatedValue:
-    here = _amounts_of(name, _amounts(quote), quote)
-    around = f"{before}{quote}{after}"
+    text = f"{before}{quote}{after}"
     start, stop = len(before), len(before) + len(quote)
-    in_place = [
+    all_amounts = list(amounts(text))
+    quoted = [
         amount
-        for amount in _amounts_of(name, _amounts(around), around)
-        if amount.start < stop and amount.stop > start
+        for amount in all_amounts
+        if _is_of_kind(name, amount) and amount.start < stop and amount.stop > start
     ]
-    values = {amount.value for amount in here}
-    if len(values) != 1 or {amount.value for amount in in_place} != values:
+    if len({amount.value for amount in quoted}) != 1 or any(
+        amount.start < start or amount.stop > stop for amount in quoted
+    ):
         raise DealRejected("the quote does not state exactly one amount for this field")
-    if _NOT_EXACT.search(f"{before[-_NEAR:]}{quote}") or _RANGE_AFTER.search(after):
-        raise DealRejected("the text gives a limit, a range or an estimate, not one amount")
-    currencies = {amount.currency for amount in here}
-    if len(currencies) != 1:
+    for amount in quoted:
+        if not _is_readable(name, amount):
+            raise DealRejected(str(amount.problem))
+    if SCALED_ELSEWHERE.search(text):
+        raise DealRejected("the text gives the amounts in another unit")
+    for amount in quoted:
+        _reject_inexact(text, f"{before[-_NEAR:]}{quote}", amount, all_amounts)
+        _reject_other_subject(name, text, start, amount, all_amounts)
+    currencies = [amount.currencies for amount in quoted if amount.currencies]
+    currency = currency_of(frozenset.intersection(*currencies)) if currencies else None
+    if currencies and currency is None:
         raise DealRejected("the quote gives more than one currency")
-    [amount] = values
-    if _one_number(name, value)[0] != amount:
+    if _one_amount(name, value)[0] != quoted[0].value:
         raise DealRejected("the value is not the amount in the quote")
-    return _checked_amount(name, amount, currencies.pop())
+    return _checked_amount(name, quoted[0].value, currency)
 
 
 def _read_name(name: DealTermName, value: str, quote: str, around: str) -> StatedValue:
@@ -231,21 +332,31 @@ def _read_name(name: DealTermName, value: str, quote: str, around: str) -> State
     return StatedValue(value=value.strip())
 
 
-def _read_term(name: DealTermName, quoted: _Quoted, block: str, offset: int) -> StatedValue:
-    line_before = block[:offset].rsplit("\n", 1)[-1][-_NEAR:]
-    end = offset + len(quoted.quote)
-    line_after = block[end:].split("\n", 1)[0][:_NEAR]
-    before, quote, after = _spaced(line_before), _normalize(quoted.quote), _spaced(line_after)
+def _read_term(name: DealTermName, quoted: _Quoted, document_text: str, start: int) -> StatedValue:
+    stop = start + len(quoted.quote)
     wanted, forbidden = _LABELS[name]
     is_amount = name in MONEY_TERMS | SHARE_TERMS
+    if is_amount:
+        raw_before, raw_after = _surroundings(document_text, start, stop)
+    else:
+        raw_before = document_text[:start].rsplit("\n", 1)[-1][-_NEAR:]
+        raw_after = document_text[stop:].split("\n", 1)[0][:_NEAR]
+    before, quote, after = _spaced(raw_before), _normalize(quoted.quote), _spaced(raw_after)
     around = quote if is_amount else f"{before}{quote}{after}"
     if not re.search(wanted, around, re.IGNORECASE):
         raise DealRejected("the quote does not name this field")
     if re.search(forbidden, quote, re.IGNORECASE):
-        raise DealRejected("the quote is about something else")
+        raise _OtherSubject("the quote is about something else")
     value = str(quoted.value)
     if is_amount:
         return _read_amount(name, value, quote, before, after)
+    if name is not DealTermName.company_name:
+        if re.search(rf"(?:{forbidden})\W*(?:\w+\W+)?$", before, re.IGNORECASE):
+            raise _OtherSubject("the text beside the quote is about something else")
+        beside = before.rsplit(" ", 1)[-1], after.split(" ", 1)[0]
+        whole = f"{beside[0]}{quote}{beside[1]}".casefold()
+        if not _is_whole_series_name(_normalize(value).casefold(), whole):
+            raise DealRejected("this is not the whole name in the text")
     return _read_name(name, value, quote, around)
 
 
@@ -300,7 +411,7 @@ def _check(
             errors[name] = "quote is not an exact substring of the block"
             continue
         try:
-            stated = _read_term(name, quoted, block, offset)
+            stated = _read_term(name, quoted, document_text, window.start + offset)
         except DealRejected as error:
             errors[name] = str(error)
             continue
@@ -395,15 +506,16 @@ def _merged(name: DealTermName, found: list[StatedValue], doubts: list[str]) -> 
 def _only_valuation(document_text: str) -> StatedValue | None:
     for match in _ONLY_VALUATION.finditer(document_text):
         around = document_text[max(0, match.start() - _NEAR) : match.end()]
-        amounts = [a for a in _amounts(match[0]) if a.currency is not None]
-        if not amounts or _EITHER_KIND.search(around):
+        priced = [a for a in amounts(match[0]) if a.currencies]
+        if not priced or _EITHER_KIND.search(around):
             continue
-        end = match.start() + amounts[0].stop
+        end = match.start() + priced[0].stop
         quote = document_text[match.start() : end]
-        value = _decimal_text(amounts[0].value)
+        value = decimal_text(priced[0].value)
         if value is not None:
             evidence = Evidence(quote=quote, span=Span(start=match.start(), end=end))
-            return StatedValue(value=value, currency=amounts[0].currency, evidence=evidence)
+            currency = currency_of(priced[0].currencies or frozenset())
+            return StatedValue(value=value, currency=currency, evidence=evidence)
     return None
 
 
@@ -476,7 +588,7 @@ def extract_deal(
 def _unit(stated: StatedValue) -> Fraction:
     if stated.evidence is None:
         return Fraction(1)
-    units = [a.unit for a in _amounts(_normalize(stated.evidence.quote)) if a.currency]
+    units = [a.unit for a in amounts(_normalize(stated.evidence.quote)) if a.currencies]
     return max(units, default=Fraction(1))
 
 
@@ -497,9 +609,8 @@ def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
     if len({stated.currency for stated in valuations}) > 1:
         reason = "the invested amount and the valuation are in different currencies"
     elif pre and invested and post:
-        amounts = [Fraction(stated.value) for stated in (pre, invested, post)]
-        computed = amounts[0] + amounts[1]
-        if abs(computed - amounts[2]) > max(map(_unit, valuations)) / 2:
+        computed = Fraction(pre.value) + Fraction(invested.value)
+        if abs(computed - Fraction(post.value)) > max(map(_unit, valuations)) / 2:
             with localcontext(Context(prec=60)):
                 computed_post_money = Decimal(pre.value) + Decimal(invested.value)
             conflict = ValuationConflict(
@@ -561,10 +672,10 @@ def typed_value(
         if not value.strip():
             raise DealRejected(f"{name} must not be blank")
         return StatedValue(value=value.strip())
-    amount, written = _one_number(name, value)
+    amount, written = _one_amount(name, value)
     if name in SHARE_TERMS:
         return _checked_amount(name, amount, None)
-    if currency is not None and not re.fullmatch(_CODES, currency):
+    if currency is not None and not re.fullmatch(CODES, currency):
         raise DealRejected(f"{currency!r} is not a known currency code")
     if currency and written and currency != written:
         raise DealRejected(f"{name} is written in {written}, not in {currency}")
