@@ -108,6 +108,21 @@ def _file_error(message: str, row: int = 1) -> CompanyDataRejected:
     return CompanyDataRejected([RowError(row=row, column="file", message=message)])
 
 
+def _line_break_error(grid: Grid, record: Sequence[str]) -> CompanyDataRejected:
+    message = "a cell holds a line break"
+    if not grid:
+        return _file_error(message)
+    header = grid[0]
+    errors = []
+    for at, cell in enumerate(record):
+        if "\n" in cell or "\r" in cell:
+            name = header[at] if at < len(header) else ""
+            known = isinstance(name, str) and name.strip()
+            column = _short(str(name)) if known else _column_place(at + 1)
+            errors.append(RowError(row=len(grid) + 1, column=column, message=message))
+    return CompanyDataRejected(errors)
+
+
 def _read_csv(data: bytes) -> Grid:
     try:
         text = data.decode("utf-8-sig")
@@ -118,10 +133,10 @@ def _read_csv(data: bytes) -> Grid:
     try:
         for record in reader:
             if reader.line_num != len(grid) + 1:
-                raise _file_error("a cell holds a line break", len(grid) + 1)
+                raise _line_break_error(grid, record)
             grid.append(list(record))
     except csv.Error as error:
-        raise _file_error(f"not valid CSV: {error}", max(reader.line_num, 1)) from error
+        raise _file_error(f"not valid CSV: {error}", len(grid) + 1) from error
     return grid
 
 

@@ -547,6 +547,21 @@ def test_a_stray_workbook_cell_is_reported_at_its_own_row(cell):
     assert (3, "column F") in rejected(text, KPI)
 
 
+@pytest.mark.parametrize(
+    ("rows", "places"),
+    [
+        (['2025-01,"1,2,3', *["2025-02,1,2,3"] * 11], [(2, "file")]),
+        (['2025-01,"1,2,3', "2025-02,1,2,3", '2025-03,"1",2,3'], [(2, "file")]),
+        (["2025-01,1,2,3", '2025-02,1,"2\n0",3'], [(3, "burn")]),
+        (["2025-01,1,2,3", '2025-02,"1\r\n",2,"3\n"'], [(3, "revenue"), (3, "cash")]),
+        (['2025-01,1,2,3,,"a\nb"'], [(2, "column F")]),
+    ],
+    ids=["open quote", "quote closed later", "line break", "two line breaks", "outside the table"],
+)
+def test_a_csv_quoting_error_is_reported_where_it_starts(rows, places):
+    assert rejected(lines(KPI_HEADER, *rows), KPI) == places
+
+
 def test_a_byte_order_mark_and_empty_lines_at_the_end_are_fine():
     data = b"\xef\xbb\xbf" + lines(KPI_HEADER, "2025-01,1,2,3", ",,,", "")
     assert len(parse(data, KPI).months) == 1
