@@ -490,6 +490,82 @@ def test_a_quote_that_does_not_state_its_value_needs_review(
 
 
 @pytest.mark.parametrize(
+    ("clause_type", "name", "value", "quote", "block"),
+    [
+        (
+            AD,
+            "method",
+            "full_ratchet",
+            "full ratchet",
+            "In lieu of {} protection, a formula is used.",
+        ),
+        (AD, "method", "full_ratchet", "full ratchet", "The holders waive any {} adjustment."),
+        (AD, "method", "full_ratchet", "full ratchet", "The {} protection is hereby removed."),
+        (AD, "method", "full_ratchet", "full ratchet", "First {}, then broad-based protection."),
+        (AD, "method", "none", "no anti-dilution adjustment", "There is {} for employee options."),
+        (
+            AD,
+            "method",
+            "none",
+            "no anti-dilution adjustment",
+            "There is {} unless the price falls.",
+        ),
+        (AD, "pay_to_play", True, "pay-to-play", "The company may later add a {} provision."),
+        (AD, "pay_to_play", True, "pay-to-play", "Holders are exempt from any {} provision."),
+        (BC, "investor_seats", 2, "Preferred Stock may remove two directors", "Holders of {}."),
+        (BC, "investor_seats", 2, "Preferred elect two additional directors", "Holders of {}."),
+        (BC, "investor_seats", 2, "Preferred elect two directors", "If a default occurs, the {}."),
+        (BC, "investor_seats", 2, "two directors approved by the Preferred", "Common elects {}."),
+        (BC, "common_seats", 2, "Common Stock have two votes per share", "Holders of {}."),
+        (BC, "common_seats", 2, "Common elect two members", "The Preferred and the {}."),
+        (BC, "common_seats", 2, "Common elect two members", "The {} together with the Preferred."),
+        (BC, "independent_seats", 0, "no independent director", "There is {} who is an employee."),
+        (BC, "independent_seats", 1, "one independent accountant", "The board hires {}."),
+    ],
+)
+def test_a_limited_or_misplaced_statement_needs_review(clause_type, name, value, quote, block):
+    extracted, _ = extract(clause_type, block.format(quote), {name: quoted(value, quote)})
+
+    assert extracted.status is Status.needs_review
+    assert extracted.evidence == {}
+
+
+REAL_STYLE = (
+    "The holders of Series A Preferred, voting as a separate class, shall be entitled to elect two "
+    "(2) members of the Board of Directors at each meeting or pursuant to each consent of the "
+    "stockholders, and to remove from office such directors and to fill any vacancy caused by the "
+    "resignation, death or removal of such directors."
+)
+SERIES_A_SEATS = quoted(
+    2, "Series A Preferred, voting as a separate class, shall be entitled to elect two (2) members"
+)
+
+
+def test_removal_and_consent_terms_do_not_hide_a_clear_seat_count():
+    extracted, _ = extract(BC, REAL_STYLE, {"investor_seats": SERIES_A_SEATS})
+
+    assert extracted.status is Status.ok
+    assert extracted.attributes.investor_seats == 2
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "The holders of Series B Preferred shall be entitled to elect one member.",
+        "One director shall be elected by the holders of Series B Preferred.",
+    ],
+)
+@pytest.mark.parametrize("first", [True, False])
+def test_seats_of_a_second_series_are_never_left_out_silently(other, first):
+    block = f"{other} {REAL_STYLE}" if first else f"{REAL_STYLE} {other}"
+    extracted, requests = extract(BC, block, {"investor_seats": SERIES_A_SEATS})
+
+    assert extracted.status is Status.needs_review
+    assert extracted.attributes.investor_seats is None
+    assert "seats in more than one place" in requests[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
     ("block", "reply", "seats"),
     [
         (

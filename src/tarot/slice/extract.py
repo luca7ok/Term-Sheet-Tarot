@@ -393,6 +393,89 @@ _RULED_OUT: dict[tuple[str, Any], str] = {
         r"\baccru\w+[^;]{0,80}?\b(?:if|when|as|extent) (?:and when )?declared\b"
     ),
 }
+_SEAT_NAMES = ("investor_seats", "common_seats", "independent_seats")
+_METHOD_NAMES = (r"\bbroad[- ]based\b", r"\bnarrow[- ]based\b", r"\bfull[- ]ratchet\b")
+_CANCELLED = re.compile(
+    r"\b(?:unlike|waiv\w+|remov\w+|eliminat\w+|delet\w+|terminat\w+|replac\w+|in lieu of"
+    r"|instead of|rather than|exempt\w*|prohibit\w*|former\w*|previous\w*|ceas\w+|expir\w+"
+    r"|no longer|until|unless|(?:does|do|shall|will) not apply"
+    r"|may (?:\w+ ){0,2}?(?:add|adopt|include|introduce|agree|elect))\b",
+    re.IGNORECASE,
+)
+_ONLY_SOMETIMES = re.compile(
+    r"\b(?:for|if|unless|until|except|upon|with respect to|in connection with|when)\b",
+    re.IGNORECASE,
+)
+_NEAR = 80
+_ELECTS = re.compile(r"\b(?:elect|designat|appoint|choos|chosen|nominat)\w*", re.IGNORECASE)
+_NOT_A_STANDING_SEAT = re.compile(
+    r"\b(?:additional|remov\w+|former\w*|previous\w*|no longer|ceas\w+)\b", re.IGNORECASE
+)
+_ONLY_AFTER_AN_EVENT = re.compile(
+    r"\b(?:if|upon|unless|until|in the event|when)\b[^;]*$", re.IGNORECASE
+)
+_SHARED_BEFORE = re.compile(
+    r"\b(?:common|preferred|series|investors?)\b[^;,]{0,40}\b(?:and|or)\s+"
+    r"(?:the\s+)?(?:holders\s+of\s+)?(?:the\s+)?(?:shares\s+of\s+)?$",
+    re.IGNORECASE,
+)
+_SHARED_AFTER = re.compile(
+    r"^[^;,]{0,40}?\b(?:together|jointly)\s+with\s+(?:the\s+)?(?:holders|common|preferred)\b",
+    re.IGNORECASE,
+)
+_LIMITED_NONE = re.compile(r"^\W*(?:who|that|which|shall|may|is|are)\b", re.IGNORECASE)
+_COUNTED_SEATS = (
+    r"\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b[^.;]{0,30}?"
+    r"\b(?:directors?|members?|individuals?|persons?)\b"
+)
+_VOTES_IN = r"\b(?:elect|designate|appoint|choose|nominate)\b[^.;]{0,30}?"
+_SEATS_OF = {
+    name: re.compile(
+        rf"{holder}(?! stock basis)[^.;]{{0,300}}?{_VOTES_IN}{_COUNTED_SEATS}"
+        rf"|{_COUNTED_SEATS}[^.;]{{0,40}}?\b(?:elected|designated|appointed|chosen) by\b"
+        rf"[^.;,]{{0,60}}?{holder}",
+        re.IGNORECASE,
+    )
+    for name, holder in (
+        ("investor_seats", r"\b(?:preferred|series|investors?)\b"),
+        ("common_seats", r"\bcommon\b"),
+    )
+}
+_SEAT_NOUN = re.compile(
+    r"(?:\s+[\w-]+){0,3}?\s+(?:directors?|members?|seats?|designees?|representatives?)\b"
+    r"|\s+(?:(?:shall|will|to) be |who (?:is|are) )?(?:elected|designated|appointed|chosen) by\b",
+    re.IGNORECASE,
+)
+
+
+def _limited_by_sentence(
+    name: str, value: AttributeValue, quote: str, before: str, after: str
+) -> bool:
+    near = f"{before[-_NEAR:]}{quote}{after[:_NEAR]}"
+    if name == "method" and value != AntiDilutionMethod.none:
+        named = sum(bool(re.search(m, before + quote + after, re.I)) for m in _METHOD_NAMES)
+        return named > 1 or _CANCELLED.search(near) is not None
+    if name == "pay_to_play" and value is True:
+        return _CANCELLED.search(near) is not None
+    if name in ("method", "pay_to_play"):
+        return _ONLY_SOMETIMES.search(near) is not None
+    if name == "independent_seats" and value == 0:
+        return _LIMITED_NONE.match(after) is not None
+    if name in _SEAT_NAMES:
+        return bool(
+            _NOT_A_STANDING_SEAT.search(quote)
+            or _ONLY_AFTER_AN_EVENT.search(before)
+            or (name != "independent_seats" and _SHARED_BEFORE.search(before))
+            or _SHARED_AFTER.search(after)
+        )
+    return False
+
+
+def _has_other_seats(name: str, block: str, start: int, stop: int) -> bool:
+    pattern = _SEATS_OF.get(name)
+    return pattern is not None and any(pattern.search(t) for t in (block[:start], block[stop:]))
+
+
 _CHOICES: dict[str, set[Any]] = {
     "participating": {True, False},
     "seniority": set(StatedSeniority),
@@ -433,7 +516,8 @@ def _seat_counts(text: str, start: int, stop: int) -> list[Fraction | None]:
         joined = any(_JOINED_NUMBERS.fullmatch(gap) for gap in gaps)
         ranged = _SEAT_RANGE_BEFORE.search(text[:first]) or _SEAT_RANGE_AFTER.match(text[last:])
         whole = value is not None and value.denominator == 1 and "%" not in text[first:last]
-        counts.append(value if whole and not (joined or ranged) else None)
+        seats = _SEAT_NOUN.match(text[last:])
+        counts.append(value if whole and seats and not (joined or ranged) else None)
     if not groups and _NO_SEATS.search(text[start:stop]):
         counts.append(Fraction(0))
     return counts
@@ -475,9 +559,13 @@ def _unsupported(
             unclear = None in found or "fraction" in found
             if unclear or found.get(name) != {Fraction(str(value))}:
                 return "the quote does not clearly state this number for this attribute"
-    if name in ("investor_seats", "common_seats", "independent_seats"):
+    if _limited_by_sentence(name, value, quote, before, after):
+        return "the sentence limits or cancels this value"
+    if name in _SEAT_NAMES:
         if _seat_holder(alone) != name:
             return "the quote does not name who elects these seats, or names someone else"
+        if name != "independent_seats" and value != 0 and not _ELECTS.search(alone):
+            return "the quote does not say that this group elects these seats"
         alone, sentence = _blank(_SERIES, alone), _blank(_SERIES, sentence)
         for counts in (_seat_counts(alone, 0, len(alone)), _seat_counts(sentence, start, stop)):
             if counts != [Fraction(str(value))]:
@@ -541,6 +629,9 @@ def _check(
         around = _rest_of_sentence(block, offset, offset + len(quoted.quote))
         if reason := _unsupported(name, quoted.value, quoted.quote, *around):
             checked.errors[name] = reason
+            continue
+        if _has_other_seats(name, block, offset, offset + len(quoted.quote)):
+            checked.errors[name] = "the block gives this group seats in more than one place"
             continue
         checked.values[name] = quoted.value
         checked.evidence[name] = found
