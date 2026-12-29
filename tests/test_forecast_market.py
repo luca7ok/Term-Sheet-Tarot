@@ -179,10 +179,27 @@ def test_every_error_is_listed(tmp_path):
     ],
 )
 def test_a_series_with_a_gap_a_repeat_or_two_units_is_rejected(tmp_path, second, column, message):
-    path = write(tmp_path, row("2025-Q1"), second)
+    year_before = [row(f"2024-Q{number}") for number in (2, 3, 4)]
+    path = write(tmp_path, row("2025-Q1"), second, *year_before)
     assert rejected(path) == [(3, column)]
     with pytest.raises(MarketDataError, match=message):
         load_market_series(path)
+
+
+def test_the_unit_most_rows_use_is_the_right_one(tmp_path):
+    path = write(tmp_path, row("2023-Q4", unit="usd_millions"), *year())
+    assert rejected(path) == [(2, "unit")]
+    with pytest.raises(MarketDataError, match="'usd_millions': this series already uses 'percent'"):
+        load_market_series(path)
+
+
+def test_two_units_used_equally_often_are_both_reported(tmp_path):
+    dollars, percents = year(unit="usd_millions")[:2], year()[2:]
+    path = write(tmp_path, *dollars, *percents)
+    assert rejected(path) == [(2, "unit"), (3, "unit"), (4, "unit"), (5, "unit")]
+    with pytest.raises(MarketDataError) as caught:
+        load_market_series(path)
+    assert "already uses" not in str(caught.value)
 
 
 def test_quarters_may_be_in_any_order_and_cross_a_year(tmp_path):

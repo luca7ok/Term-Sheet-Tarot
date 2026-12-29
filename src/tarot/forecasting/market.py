@@ -3,6 +3,7 @@ import importlib
 import io
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple, cast, get_args
@@ -77,9 +78,14 @@ def _cell_errors(row: int, cells: dict[str, str]) -> list[RowError]:
 
 def _series_errors(rows: list[tuple[int, dict[str, str]]]) -> list[RowError]:
     errors = []
-    unit = rows[0][1]["unit"]
+    units = Counter(cells["unit"] for _, cells in rows).most_common()
+    unit, most = units[0]
+    tied = len(units) > 1 and units[1][1] == most
     for row, cells in rows:
-        if cells["unit"] != unit:
+        if tied:
+            message = f"{cells['unit']!r}: this series uses two units equally often, but needs one"
+            errors.append(RowError(row=row, column="unit", message=message))
+        elif cells["unit"] != unit:
             message = f"{cells['unit']!r}: this series already uses {unit!r}"
             errors.append(RowError(row=row, column="unit", message=message))
     ordered = sorted(rows, key=lambda item: (_index(item[1]["quarter"]), item[0]))
