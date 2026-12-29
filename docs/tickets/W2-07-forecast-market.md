@@ -1,6 +1,6 @@
 # W2-07: Forecast a market series with Timestral
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** `forecast_market(series_id, horizon)` returns 21 quantiles per quarter from the venture-market series, on CPU, with a seasonal naive baseline beside it.
 

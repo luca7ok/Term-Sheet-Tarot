@@ -22,6 +22,9 @@ embed = [
 documents = [
     "docling>=2.159.2",
 ]
+forecast = [
+    "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff",
+]
 
 [dependency-groups]
 dev = [
@@ -36,6 +39,9 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tarot"]
