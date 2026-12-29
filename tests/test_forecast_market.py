@@ -186,6 +186,22 @@ def test_a_series_with_a_gap_a_repeat_or_two_units_is_rejected(tmp_path, second,
         load_market_series(path)
 
 
+def test_a_mistyped_series_id_on_the_newest_row_is_rejected(tmp_path):
+    path = tmp_path / "sources.csv"
+    kept, newest = FIXTURE.read_text().rsplit("down_round_share", 1)
+    path.write_text(kept + "down_round_shares" + newest)
+    assert rejected(path) == [(49, "series_id")]
+    with pytest.raises(MarketDataError, match="'down_round_shares' has 1 of the 4 quarters"):
+        load_market_series(path)
+
+
+def test_a_series_needs_four_quarters(tmp_path):
+    three = year(series="other")[:3]
+    path = write(tmp_path, *three, *year())
+    assert rejected(path) == [(2, "series_id"), (3, "series_id"), (4, "series_id")]
+    assert len(load_market_series(write(tmp_path, *year()))["down_round_share"].points) == 4
+
+
 def test_the_unit_most_rows_use_is_the_right_one(tmp_path):
     path = write(tmp_path, row("2023-Q4", unit="usd_millions"), *year())
     assert rejected(path) == [(2, "unit")]
@@ -203,9 +219,20 @@ def test_two_units_used_equally_often_are_both_reported(tmp_path):
 
 
 def test_quarters_may_be_in_any_order_and_cross_a_year(tmp_path):
-    path = write(tmp_path, row("2025-Q1", "2"), row("2024-Q4", "1"))
+    path = write(
+        tmp_path,
+        row("2025-Q1", "2"),
+        row("2024-Q4", "1"),
+        row("2025-Q2", "3"),
+        row("2024-Q3", "0"),
+    )
     points = load_market_series(path)["down_round_share"].points
-    assert [(p.quarter, p.value) for p in points] == [("2024-Q4", 1), ("2025-Q1", 2)]
+    assert [(p.quarter, p.value) for p in points] == [
+        ("2024-Q3", 0),
+        ("2024-Q4", 1),
+        ("2025-Q1", 2),
+        ("2025-Q2", 3),
+    ]
 
 
 @pytest.mark.parametrize(

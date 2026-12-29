@@ -78,6 +78,13 @@ def _cell_errors(row: int, cells: dict[str, str]) -> list[RowError]:
 
 def _series_errors(rows: list[tuple[int, dict[str, str]]]) -> list[RowError]:
     errors = []
+    if len(rows) < QUARTERS_PER_YEAR:
+        for row, cells in rows:
+            message = (
+                f"{cells['series_id']!r} has {len(rows)} of the {QUARTERS_PER_YEAR} quarters"
+                " a series needs, so check the spelling or add the others"
+            )
+            errors.append(RowError(row=row, column="series_id", message=message))
     units = Counter(cells["unit"] for _, cells in rows).most_common()
     unit, most = units[0]
     tied = len(units) > 1 and units[1][1] == most
