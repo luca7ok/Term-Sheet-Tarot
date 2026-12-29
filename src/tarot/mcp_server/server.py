@@ -1,7 +1,8 @@
 import json
 import logging
 import os
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -24,6 +25,19 @@ from tarot.forecasting.market import (
     timestral_forecaster,
 )
 from tarot.ingest.chunk import chunk, qwen_token_counter
+from tarot.ingest.company import (
+    MAX_FILE_BYTES,
+    CompanyDataKind,
+    CompanyDataRejected,
+    MappingRejected,
+    grid_text,
+    parse_company_data,
+    put_company_data,
+    read_grid,
+)
+from tarot.ingest.company import (
+    SUFFIXES as SHEET_SUFFIXES,
+)
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.ocr import OcrReader, read_page
 from tarot.ingest.parse import (
@@ -45,9 +59,11 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
+from tarot.schemas.company import KpiSeries
 from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
 from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
+from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.rules import RuleError, load_rules, score_clause
 
@@ -149,6 +165,20 @@ class _ClauseResult(TarotModel):
 
 class ScoreResult(_ClauseResult):
     result: RuleResult | None = None
+
+
+class CompanyDataResult(TarotModel):
+    company_id: str
+    kind: CompanyDataKind
+    status: Literal["ok", "rejected", "quarantined"]
+    rows: int = 0
+    too_short_to_forecast: bool | None = Field(
+        default=None, description="Only for a stored KPI sheet: it has under 12 months"
+    )
+    errors: tuple[RowError, ...] = ()
+    suggested_mapping: dict[str, str] = Field(
+        default_factory=dict, description="Column name in the file to template name"
+    )
 
 
 class MarketForecastResult(TarotModel):
@@ -313,6 +343,46 @@ def _trace_clause(
     )
 
 
+def _uploaded_file(d: Deps, path: str, suffixes: Collection[str], named: str) -> Path:
+    p = Path(path).resolve()
+    # the server must not read arbitrary files on its host, only what was uploaded
+    if not p.is_relative_to(d.upload_dir.resolve()):
+        raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
+    if not p.is_file() or p.suffix.lower() not in suffixes:
+        raise ToolError(f"{path}: not an existing {named} file")
+    quarantine = d.upload_dir / "quarantine"
+    # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
+    if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
+        raise ToolError(f"{p.name} is quarantined and cannot be ingested")
+    return p
+
+
+def _screen_upload(d: Deps, text: str) -> PolicyResult:
+    try:
+        screened = d.check_policy(text, Policy.prompt_injection)
+    except PolicyServiceError as error:
+        log.error("upload refused: %s", error)
+        raise ToolError(
+            "Policy service unavailable: the upload was refused and nothing was stored"
+        ) from error
+    if screened.flagged:
+        log.warning(
+            "upload flagged: policy=%s score=%s threshold=%s",
+            screened.policy,
+            screened.score,
+            screened.threshold,
+        )
+    return screened
+
+
+def _quarantine(d: Deps, p: Path, owner_id: str, content_hash: str) -> None:
+    if sha256_hex(p.read_bytes()) != content_hash:
+        raise ToolError(f"{p.name} changed while it was being screened: upload it again")
+    quarantine = d.upload_dir / "quarantine"
+    quarantine.mkdir(exist_ok=True)
+    p.replace(quarantine / f"{sha256_hex(owner_id)[:12]}-{content_hash[:12]}{p.suffix}")
+
+
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
     deps = cache(deps_factory)
     # shortcut: async tools keep sqlite on one thread, but screening and embedding block the loop
@@ -335,16 +405,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             "document_id": document_id,
             "run_id": run_id,
         }
-        p = Path(path).resolve()
-        # the server must not read arbitrary files on its host, only what was uploaded
-        if not p.is_relative_to(d.upload_dir.resolve()):
-            raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
-        if not p.is_file() or p.suffix.lower() not in SUFFIXES:
-            raise ToolError(f"{path}: not an existing .htm/.html/.txt/.pdf/.docx file")
-        quarantine = d.upload_dir / "quarantine"
-        # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
-        if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
-            raise ToolError(f"{p.name} is quarantined and cannot be ingested")
+        p = _uploaded_file(d, path, SUFFIXES, ".htm/.html/.txt/.pdf/.docx")
         document_id = document_id or f"upload-{sha256_hex(p.read_bytes())[:12]}"
         if document_id.lower().startswith("edgar-"):
             raise ToolError(f"{document_id!r} uses the reserved prefix 'edgar-'")
@@ -363,26 +424,11 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             )
         except DocumentRejected as error:
             raise ToolError(f"{p.name} {error}") from error
-        try:
-            screened = d.check_policy(parsed.text, Policy.prompt_injection)
-        except PolicyServiceError as error:
-            log.error("upload refused: %s", error)
-            raise ToolError(
-                "Policy service unavailable: the upload was refused and nothing was stored"
-            ) from error
+        screened = _screen_upload(d, parsed.text)
         content_hash = parsed.document.content_hash
         already_stored = d.store.has_content(document_id, content_hash)
         if screened.flagged:
-            log.warning(
-                "upload flagged: policy=%s score=%s threshold=%s",
-                screened.policy,
-                screened.score,
-                screened.threshold,
-            )
-            if sha256_hex(p.read_bytes()) != content_hash:
-                raise ToolError(f"{p.name} changed while it was being screened: upload it again")
-            quarantine.mkdir(exist_ok=True)
-            p.replace(quarantine / f"{sha256_hex(document_id)[:12]}-{content_hash[:12]}{p.suffix}")
+            _quarantine(d, p, document_id, content_hash)
             quarantined = IngestResult(
                 document_id=document_id,
                 chunks=0,
@@ -550,6 +596,52 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         )
         _trace_clause(d, run, "simulate_payout", result, deal)
         return result
+
+    @mcp.tool(name="load_company_data")
+    async def load_company_data_tool(
+        path: str,
+        company_id: str,
+        kind: CompanyDataKind,
+        mapping: dict[str, str] | None = None,
+    ) -> CompanyDataResult:
+        """Load an uploaded cap table or monthly KPI sheet (.csv or .xlsx). It is stored exactly as
+        written, replacing the older one of this company, or rejected with every bad row and column.
+        If the column names differ, suggested_mapping proposes template names: ask the user, then
+        send the mapping they confirm. Never change a cell value."""
+        d = deps()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", company_id):
+            raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
+        p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
+        with p.open("rb") as file:
+            content = file.read(MAX_FILE_BYTES + 1)
+        try:
+            grid = read_grid(content, p.suffix)
+            screened = _screen_upload(d, grid_text(grid))
+            if screened.flagged:
+                _quarantine(d, p, company_id, sha256_hex(content))
+                return CompanyDataResult(company_id=company_id, kind=kind, status="quarantined")
+            data = parse_company_data(grid, kind, company_id, mapping)
+            file_name = str(p.relative_to(d.upload_dir.resolve()))
+            put_company_data(d.store, data, file_name=file_name, content=content)
+        except CompanyDataRejected as error:
+            return CompanyDataResult(
+                company_id=company_id,
+                kind=kind,
+                status="rejected",
+                errors=error.errors,
+                suggested_mapping=error.suggested_mapping,
+            )
+        except MappingRejected as error:
+            raise ToolError(str(error)) from error
+        return CompanyDataResult(
+            company_id=company_id,
+            kind=kind,
+            status="ok",
+            rows=len(data.months if isinstance(data, KpiSeries) else data.rows),
+            too_short_to_forecast=(
+                data.too_short_to_forecast if isinstance(data, KpiSeries) else None
+            ),
+        )
 
     @mcp.tool(name="forecast_market", annotations=ToolAnnotations(read_only_hint=True))
     async def forecast_market_tool(
