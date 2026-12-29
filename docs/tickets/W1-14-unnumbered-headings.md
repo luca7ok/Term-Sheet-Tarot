@@ -1,6 +1,6 @@
 # W1-14: Find headings without numbers
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** Clauses are found in a term sheet whose headings have no section numbers, such as a line that says only "Liquidation Preference".
 

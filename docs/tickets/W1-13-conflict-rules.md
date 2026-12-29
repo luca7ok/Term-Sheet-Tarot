@@ -1,6 +1,6 @@
 # W1-13: Fix the unnamed-series and seniority conflict rules
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A clause that names no series, but contradicts a named one, stops being scored. Two seniority statements that can both be true stop blocking a valid clause.
 
