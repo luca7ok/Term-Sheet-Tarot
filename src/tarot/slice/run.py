@@ -230,7 +230,7 @@ def run_slice(
             notes += (_NO_DEAL,)
         elif len(clauses) > 1:
             notes += (_AMBIGUOUS_DEAL,)
-        elif clause.attributes.seniority not in (None, StatedSeniority.senior_to_common):
+        elif clause.liquidation_terms().seniority not in (None, StatedSeniority.senior_to_common):
             notes += (_OTHER_PREFERRED,)
         else:
             deal_input = {name: str(value) for name, value in deal._asdict().items()}

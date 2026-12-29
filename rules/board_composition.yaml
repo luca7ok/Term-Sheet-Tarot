@@ -1,0 +1,9 @@
+# Draft weights, to be calibrated in E8 (Week 12).
+clause_type: board_composition
+version: "0.1-draft"
+benchmark: {investor_seats: 2, common_seats: 2, independent_seats: 1}
+rules:
+  - {id: BC-BASE,           when: "true",                          points: 20}
+  - {id: BC-MAJORITY,       when: "investor_majority == true",     points: 25}
+  - {id: BC-NO-INDEPENDENT, when: "independent_seats == 0",        points: 10}
+  - {id: BC-COMMON-MORE,    when: "common_seats > investor_seats", points: -10}

@@ -1,6 +1,6 @@
 # W2-01: Extract and score anti-dilution and board composition
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** The slice handles two more clause types with the same extraction, evidence and scoring path.
 

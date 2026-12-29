@@ -1,14 +1,22 @@
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, ValidationInfo, field_validator, model_validator
 
-from tarot.ontology.clauses import ClauseType, LiquidationPreference, Seniority
+from tarot.ontology.clauses import (
+    AntiDilution,
+    AntiDilutionMethod,
+    BoardComposition,
+    ClauseType,
+    LiquidationPreference,
+    Seniority,
+)
 from tarot.schemas.base import TarotModel
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeConflict, Status
 
 PositiveNumber = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+SeatCount = Annotated[int, Field(ge=0, strict=True)]
 
 
 class StatedSeniority(StrEnum):
@@ -63,17 +71,87 @@ class LiquidationPreferenceAttributes(TarotModel):
         return self
 
 
+class AntiDilutionAttributes(TarotModel):
+    """None means "not stated", never a guess."""
+
+    method: AntiDilutionMethod | None = None
+    pay_to_play: StrictBool | None = None
+
+
+class BoardCompositionAttributes(TarotModel):
+    """None means "not stated", never a guess."""
+
+    investor_seats: SeatCount | None = None
+    common_seats: SeatCount | None = None
+    independent_seats: SeatCount | None = None
+
+    @model_validator(mode="after")
+    def _board_has_a_seat(self) -> Self:
+        if self.investor_seats == self.common_seats == self.independent_seats == 0:
+            raise ValueError("a board needs at least one seat")
+        return self
+
+    @property
+    def investor_majority(self) -> bool | None:
+        investor, common, independent = (
+            self.investor_seats,
+            self.common_seats,
+            self.independent_seats,
+        )
+        if investor is None or common is None or independent is None:
+            return None
+        return investor > common + independent
+
+
+ClauseAttributes = (
+    LiquidationPreferenceAttributes | AntiDilutionAttributes | BoardCompositionAttributes
+)
+ExtractedType = Literal[
+    ClauseType.liquidation_preference, ClauseType.anti_dilution, ClauseType.board_composition
+]
+ATTRIBUTES: dict[ClauseType, type[ClauseAttributes]] = {
+    ClauseType.liquidation_preference: LiquidationPreferenceAttributes,
+    ClauseType.anti_dilution: AntiDilutionAttributes,
+    ClauseType.board_composition: BoardCompositionAttributes,
+}
+
+
+def attributes_of(clause_type: ClauseType, value: object) -> object:
+    model = ATTRIBUTES[clause_type]
+    if isinstance(value, model):
+        return value
+    if isinstance(value, TarotModel):
+        if value.model_dump(exclude_none=True):
+            raise ValueError(f"a {clause_type} clause needs {model.__name__}")
+        return model()
+    return model.model_validate(value)
+
+
 class ExtractedClause(TarotModel):
     document_id: str = Field(min_length=1)
     clause_id: str = Field(min_length=1)
-    clause_type: Literal[ClauseType.liquidation_preference] = ClauseType.liquidation_preference
+    clause_type: ExtractedType = ClauseType.liquidation_preference
     series: str | None = None
     status: Status
     spans: tuple[ClauseSpan, ...] = ()
-    attributes: LiquidationPreferenceAttributes = LiquidationPreferenceAttributes()
+    attributes: ClauseAttributes = Field(
+        default=LiquidationPreferenceAttributes(), validate_default=True
+    )
     evidence: dict[str, Evidence] = Field(default_factory=dict)
     conflicts: tuple[AttributeConflict, ...] = ()
     confidence: float | None = Field(default=None, ge=0, le=1, strict=True)
+
+    @field_validator("attributes", mode="before")
+    @classmethod
+    def _attributes_of_the_clause_type(cls, value: object, info: ValidationInfo) -> object:
+        if "clause_type" not in info.data:
+            return value
+        return attributes_of(info.data["clause_type"], value)
+
+    def liquidation_terms(self) -> LiquidationPreferenceAttributes:
+        if not isinstance(self.attributes, LiquidationPreferenceAttributes):
+            raise ValueError(f"{self.clause_id} is {self.clause_type}, not liquidation_preference")
+        return self.attributes
 
     @model_validator(mode="after")
     def _evidence_matches_attributes(self) -> Self:
@@ -91,7 +169,7 @@ class ExtractedClause(TarotModel):
         for conflict in self.conflicts:
             for value, _ in conflict.pairs:
                 # rejects an unknown name as well as a value of the wrong type or range
-                LiquidationPreferenceAttributes.model_validate({conflict.attribute: value})
+                ATTRIBUTES[self.clause_type].model_validate({conflict.attribute: value})
             if getattr(self.attributes, conflict.attribute) is not None:
                 raise ValueError(f"conflicting attribute {conflict.attribute!r} must be null")
         return self
@@ -116,11 +194,33 @@ _GOLD_SENIORITY = {
 }
 
 
-def to_gold(clause: ExtractedClause, sole_series: bool) -> LiquidationPreference | None:
+def to_gold(
+    clause: ExtractedClause, sole_series: bool
+) -> LiquidationPreference | AntiDilution | BoardComposition | None:
     # a clause that is not ok may have lost its cap, and cap=None means uncapped in the ontology
     if clause.status is not Status.ok:
         return None
-    a = clause.attributes
+    match clause.attributes:
+        case AntiDilutionAttributes(
+            method=AntiDilutionMethod() as method, pay_to_play=bool() as pay
+        ):
+            return AntiDilution(method=method, pay_to_play=pay)
+        case BoardCompositionAttributes(
+            investor_seats=int() as investor,
+            common_seats=int() as common,
+            independent_seats=int() as independent,
+        ):
+            return BoardComposition(
+                investor_seats=investor, common_seats=common, independent_seats=independent
+            )
+        case LiquidationPreferenceAttributes():
+            return _liquidation_gold(clause.attributes, sole_series)
+    return None
+
+
+def _liquidation_gold(
+    a: LiquidationPreferenceAttributes, sole_series: bool
+) -> LiquidationPreference | None:
     if a.multiple is None or a.participating is None or a.seniority is None:
         return None
     seniority = _GOLD_SENIORITY.get(a.seniority)

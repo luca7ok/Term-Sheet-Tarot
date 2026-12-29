@@ -1,6 +1,6 @@
 # W1-16: Re-read key OCR numbers with a second engine
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** RapidOCR reads each key number again. If both engines agree, the clause is scored. If they differ, the user is asked.
 

@@ -255,7 +255,7 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
 
 
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
-    return not _is_sole_series(run) or clause.attributes.seniority not in (
+    return not _is_sole_series(run) or clause.liquidation_terms().seniority not in (
         None,
         StatedSeniority.senior_to_common,
     )

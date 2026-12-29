@@ -27,7 +27,7 @@ def preferred_holder(clause: ExtractedClause) -> str:
 def simulate_payout(
     clause: ExtractedClause, exit_value: Decimal, invested: Decimal, ownership: Decimal
 ) -> PayoutResult:
-    terms = clause.attributes
+    terms = clause.liquidation_terms()
     if clause.status is not Status.ok:
         raise ValueError(f"clause status must be ok, not {clause.status}")
     if terms.multiple is None:
