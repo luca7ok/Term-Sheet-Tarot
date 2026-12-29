@@ -762,7 +762,7 @@ _CHOSEN_BY = re.compile(
 _NOT_A_SEAT_BEFORE = re.compile(
     r"\b(?:quorum|committees?)\b[^.;]{0,60}$"
     r"|\b(?:approval|consent|vote|request|presence|signed|called|removal|between) (?:of|by)?\W*$"
-    r"|\b(?:such|these|those|said|any)\W*$",
+    r"|\b(?:such|these|those|said|any|if|when|whenever)\W*$",
     re.IGNORECASE,
 )
 _NOT_A_SEAT_AFTER = re.compile(r"^[^.;]{0,60}?\b(?:quorum|committees?)\b", re.IGNORECASE)

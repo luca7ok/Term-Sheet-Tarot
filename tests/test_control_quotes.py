@@ -484,6 +484,11 @@ def test_common_wording_of_a_seat_count_is_scored(sentence, quote):
             )
         ),
         (
+            "The holders of Preferred Stock elect two (3) directors.",
+            3,
+            "Preferred Stock elect two (3) directors",
+        ),
+        (
             "The holders of Preferred Stock elect two directors or more.",
             2,
             "Preferred Stock elect two directors",
@@ -689,6 +694,7 @@ def test_a_board_size_that_equals_the_counts_is_scored(size, first):
         "The approval of two directors is required for a loan.",
         "Each director has one vote and serves for one year.",
         "The audit committee shall have two members.",
+        "If one director resigns, the holders who elected that director fill the vacancy.",
         "Such three directors shall serve until their successors are elected.",
         "The Chief Executive Officer reports to the Board of Directors.",
         "The Chief Executive Officer shall attend each meeting of the Board.",
