@@ -1,6 +1,6 @@
 # W1-12: Check that a quote supports its value
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A quote that is really in the document but says something else no longer passes. "one times" with a value of 3 becomes `needs_review` instead of a scored clause.
 
