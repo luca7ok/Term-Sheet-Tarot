@@ -562,6 +562,20 @@ def test_a_csv_quoting_error_is_reported_where_it_starts(rows, places):
     assert rejected(lines(KPI_HEADER, *rows), KPI) == places
 
 
+def corrupted(data, part):
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        start = book.getinfo(part).header_offset + 30 + len(part)
+    return data[:start] + b"\xff" * 20 + data[start + 20 :]
+
+
+def test_a_damaged_workbook_is_rejected():
+    book = kpi_book(None)
+    unknown_style = patched(book, SHEET, b'<c r="D2"', b'<c r="D2" s="99"')
+    unknown_string = patched(book, SHEET, b'<c r="D2" t="n"', b'<c r="D2" t="s"')
+    for data in (unknown_style, unknown_string, corrupted(book, SHEET), book[: len(book) // 2]):
+        assert rejected(data, KPI, suffix=".xlsx") == [(1, "file")]
+
+
 def test_a_byte_order_mark_and_empty_lines_at_the_end_are_fine():
     data = b"\xef\xbb\xbf" + lines(KPI_HEADER, "2025-01,1,2,3", ",,,", "")
     assert len(parse(data, KPI).months) == 1

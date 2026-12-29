@@ -4,6 +4,7 @@ import importlib
 import io
 import re
 import zipfile
+import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -116,9 +117,8 @@ def _line_break_error(grid: Grid, record: Sequence[str]) -> CompanyDataRejected:
     errors = []
     for at, cell in enumerate(record):
         if "\n" in cell or "\r" in cell:
-            name = header[at] if at < len(header) else ""
-            known = isinstance(name, str) and name.strip()
-            column = _short(str(name)) if known else _column_place(at + 1)
+            name = str(header[at]).strip() if at < len(header) else ""
+            column = _short(name) if name else _column_place(at + 1)
             errors.append(RowError(row=len(grid) + 1, column=column, message=message))
     return CompanyDataRejected(errors)
 
@@ -253,8 +253,17 @@ def _blank_merged(grid: Grid, ranges: Sequence[str]) -> None:
                 grid[row - 1][column - 1] = ""
 
 
+def _has_known_style(cell: Any) -> bool:
+    try:
+        return cell.value is None or cell.style_array is not None
+    except IndexError:
+        return False
+
+
 def _sheet_grid(sheet: Any, formulas: Collection[tuple[int, int]]) -> Grid:
-    rows = sheet.iter_rows(max_row=MAX_ROWS + 1, max_col=MAX_COLUMNS)
+    rows = list(sheet.iter_rows(max_row=MAX_ROWS + 1, max_col=MAX_COLUMNS))
+    if not all(map(_has_known_style, chain(*rows))):
+        raise _file_error(_UNREADABLE)
     return [
         [
             _cell_text(cell.value, cell.data_type, (row, column) in formulas)
@@ -294,10 +303,14 @@ def _read_xlsx(data: bytes) -> Grid:
         raise
     except (
         zipfile.BadZipFile,
-        KeyError,
+        zlib.error,
+        LookupError,
         TypeError,
         ValueError,
         SyntaxError,
+        OSError,
+        EOFError,
+        RuntimeError,
     ) as error:
         raise _file_error(_UNREADABLE) from error
 
