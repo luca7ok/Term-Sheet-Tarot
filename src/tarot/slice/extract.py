@@ -394,7 +394,8 @@ _RULED_OUT: dict[tuple[str, Any], str] = {
     ),
 }
 _SEAT_NAMES = ("investor_seats", "common_seats", "independent_seats")
-_METHOD_NAMES = (r"\bbroad[- ]+based\b", r"\bnarrow[- ]+based\b", r"\bfull[- ]+ratchet\b")
+_METHOD_NAMES = (r"\bbroad[- ]+based\b", r"\bnarrow[- ]+based\b", r"\bratchet\b")
+_WEIGHTED_AVERAGE = re.compile(r"\bweighted[- ]+average\b", re.IGNORECASE)
 _CANCELLED = re.compile(
     r"\b(?:unlike|waiv\w+|remov\w+|eliminat\w+|delet\w+|terminat\w+|replac\w+|in lieu of"
     r"|instead of|rather than|exempt\w*|prohibit\w*|former\w*|previous\w*|ceas\w+|expir\w+"
@@ -452,10 +453,9 @@ def _limited_by_sentence(
     name: str, value: AttributeValue, quote: str, before: str, after: str
 ) -> bool:
     near = f"{before[-_NEAR:]}{quote}{after[:_NEAR]}"
-    if name == "method" and value != AntiDilutionMethod.none:
-        named = sum(bool(re.search(m, before + quote + after, re.I)) for m in _METHOD_NAMES)
-        return named > 1 or _CANCELLED.search(near) is not None
-    if name == "pay_to_play" and value is True:
+    if (name == "method" and value != AntiDilutionMethod.none) or (
+        name == "pay_to_play" and value is True
+    ):
         return _CANCELLED.search(near) is not None
     if name in ("method", "pay_to_play"):
         return _ONLY_SOMETIMES.search(near) is not None
@@ -469,6 +469,14 @@ def _limited_by_sentence(
             or _SHARED_AFTER.search(after)
         )
     return False
+
+
+def _names_another_method(name: str, value: AttributeValue, block: str) -> bool:
+    if name != "method":
+        return False
+    named = sum(bool(re.search(method, block, re.IGNORECASE)) for method in _METHOD_NAMES)
+    ratchet = value == AntiDilutionMethod.full_ratchet
+    return named > 1 or (ratchet and _WEIGHTED_AVERAGE.search(block) is not None)
 
 
 def _has_other_seats(name: str, before: str, after: str) -> bool:
@@ -636,6 +644,9 @@ def _check(
         around = _rest_of_sentence(block, offset, stop)
         if reason := _unsupported(name, quoted.value, quoted.quote, *around):
             checked.errors[name] = reason
+            continue
+        if _names_another_method(name, quoted.value, _normalize(block)):
+            checked.errors[name] = "the block names more than one method"
             continue
         if _has_other_seats(name, *map(_normalize_inside, (block[:offset], block[stop:]))):
             checked.errors[name] = "the block gives this group seats in more than one place"

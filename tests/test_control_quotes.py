@@ -95,3 +95,42 @@ def test_a_clear_statement_with_line_breaks_and_special_hyphens_is_scored():
         (1, "one\nindependent director"),
     )
     assert_scored(BC, board, seats, 20)
+
+
+BROAD_BASIS = "The conversion price adjusts on a broad-based weighted average basis. "
+RATCHET_BASIS = "The conversion price adjusts on a full ratchet basis. "
+
+
+@pytest.mark.parametrize(
+    ("block", "value", "quote"),
+    [
+        (
+            BROAD_BASIS + "During the first 18 months the adjustment is on a full ratchet basis. ",
+            BROAD,
+            "broad-based weighted average",
+        ),
+        (
+            BROAD_BASIS + "During the first 18 months the adjustment is on a ratchet basis. ",
+            BROAD,
+            "broad-based weighted average",
+        ),
+        (
+            RATCHET_BASIS + "After 18 months the adjustment is on a weighted average basis. ",
+            RATCHET,
+            "full ratchet",
+        ),
+        (
+            RATCHET_BASIS + "After 18 months the adjustment is on a narrow-based basis. ",
+            RATCHET,
+            "full ratchet",
+        ),
+    ],
+)
+def test_a_second_method_in_another_sentence_needs_review(block, value, quote):
+    assert_held(AD, block + NO_PAY_TO_PLAY, method(value, quote))
+
+
+def test_a_method_that_the_block_repeats_is_scored():
+    block = BROAD_BASIS + "The broad-based weighted average formula is below. " + NO_PAY_TO_PLAY
+    reply = method(BROAD, "adjusts on a broad-based weighted average basis")
+    assert_scored(AD, block, reply, 20)
