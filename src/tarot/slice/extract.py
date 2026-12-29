@@ -590,6 +590,8 @@ def _limited_by_sentence(
             or (value == 0 and _no_seats_is_limited(before, quote, after))
             or (value != 0 and _seats_are_denied(before, quote))
             or _seats_are_joint(name, before, quote, after)
+            or _is_not_a_board_seat(before, quote, after)
+            or (name == "independent_seats" and value != 0 and _NOT_INDEPENDENT.search(quote))
         )
     return False
 
@@ -704,6 +706,102 @@ def _states_the_seats(name: str, quote: str) -> bool:
         return not (_ONLY_SOME_OF_THEM.search(gap) or _ANOTHER_STATEMENT.search(gap))
     passive = _ELECTED_BY_HOLDER[name].search(after)
     return passive is not None and not _ONLY_SOME_OF_THEM.search(passive["gap"])
+
+
+_NOT_INDEPENDENT = re.compile(
+    rf"(?:{_NOT}\b|\bnon\b|\bnone\b)(?:[\s-]+(?!and\b|but\b)\w+){{0,4}}?[\s-]+independent\b"
+    r"|\bnon-?independent\b",
+    re.IGNORECASE,
+)
+_COMMITTEE_BEFORE = re.compile(r"\bcommittees?\b[^;,]*$", re.IGNORECASE)
+_COMMITTEE_AFTER = re.compile(
+    r"^(?:(?!\bwhom?\b)[^.;,]){0,60}?\b(?:(?:serve|sit)\b(?:(?!\bwhom?\b)[^.;,]){0,40}?"
+    r"|(?:directors?|members?|seats?) (?:of|on|to) (?:(?:the|each|any|its) )?(?:\w+ ){0,2}?)"
+    r"\bcommittees?\b",
+    re.IGNORECASE,
+)
+
+
+def _is_not_a_board_seat(before: str, quote: str, after: str) -> bool:
+    count = next((first for first, _, _ in _number_groups(quote)), len(quote))
+    return bool(
+        _COMMITTEE_BEFORE.search(before + quote[:count])
+        or _COMMITTEE_AFTER.search(quote[count:] + after)
+    )
+
+
+_BOARD_SEAT = (
+    r"(?:\s+(?!(?:of|per|for|each|to|by|in|or|and|at|on|votes?|class(?:es)?|days?|years?|terms?"
+    r"|holders?|shares?)\b)[\w-]+){0,3}?"
+    r"\s+(?:directors?|directorships?|members?|seats?|designees?|representatives?)\b"
+)
+_UNCOVERED_SEAT = re.compile(
+    rf"{_BOARD_SEAT}"
+    r"|\s+(?:(?:shall|will|to) be )?(?:elected|designated|appointed|chosen|nominated|mutually"
+    r"|jointly)\b"
+    r"|\s+(?:individuals?|persons?)\b[^.;]{0,60}?\b(?:elect|designat|appoint|nominat|chosen|mutual)",
+    re.IGNORECASE,
+)
+_BOARD_HAS = re.compile(
+    r"\bboard\b[^.;:]{0,80}?\b(?:have|has|having|consists?|consisting|comprised?|comprises"
+    r"|comprising|composed|made up|set|fixed)\b(?: (?:initially|of|at|a|total|exactly|up|to))*\W*$"
+    r"|\b(?:number of (?:the )?(?:\w+ )?directors|size of (?:the|its) board)\b[^.;:]{0,80}?"
+    r"\b(?:be|is|at|to)\W*$",
+    re.IGNORECASE,
+)
+_IS_THE_BOARD = re.compile(
+    r"^-(?:member|person|seat|director) board\b"
+    r"|^[^.;]{0,30}?\bconstitut\w+ (?:the )?(?:(?:whole|entire|full) )?board\b",
+    re.IGNORECASE,
+)
+_CHOSEN_BY = re.compile(
+    r"^[^.;,:]{0,60}?\b(?:independent|(?:elected|designated|appointed|chosen|nominated)\b"
+    r"[^.;,:]{0,20}\bby)\b",
+    re.IGNORECASE,
+)
+_NOT_A_SEAT_BEFORE = re.compile(
+    r"\b(?:quorum|committees?)\b[^.;]{0,60}$"
+    r"|\b(?:approval|consent|vote|request|presence|signed|called|removal|between) (?:of|by)?\W*$"
+    r"|\b(?:such|these|those|said|any)\W*$",
+    re.IGNORECASE,
+)
+_NOT_A_SEAT_AFTER = re.compile(r"^[^.;]{0,60}?\b(?:quorum|committees?)\b", re.IGNORECASE)
+_SEAT_WITHOUT_A_COUNT = re.compile(
+    r"\b(?:an additional|another|an? (?:second|third|fourth|fifth))(?: [\w-]+){0,2}? "
+    r"(?:director|member|seat)\b"
+    r"|\b(?:chief executive officer|ceo|founders?)\b[^.;,]{0,40}?\b(?:shall|will|is|are|must)\b"
+    r"(?: \w+){0,2}? (?:(?:a|one|the) (?:\w+ )?(?:director|member|seat)|directors"
+    r"|(?:serve|sit) on the board)\b"
+    rf"|\b(?:{_SEAT_NUMBER}){_SEATS_FOLLOW}[^.]{{0,400}}?(?:[,;]| and) (?:and )?(?:\(\w{{1,3}}\) )?"
+    r"(?:the |its )?(?:(?:company|corporation)'s )?(?:then[- ]\w+ )?"
+    r"(?:chief executive officer|ceo)\b(?=\W*(?:[,;.]|$|and\b|who\b))",
+    re.IGNORECASE,
+)
+
+
+def _leaves_seats_out(block: str, covered: list[tuple[int, int]], total: int) -> bool:
+    """Tells if the block has a board size other than total, or a seat outside the quotes."""
+    if _SEAT_WITHOUT_A_COUNT.search(block):
+        return True
+    for first, last, value in _number_groups(_blank(_SERIES, _blank(_REFERENCE, block))):
+        before, after = re.split(r"\.\s", block[:first])[-1], block[last:]
+        quoted = any(first < stop and last > start for start, stop in covered)
+        not_whole = value is not None and (value.denominator != 1 or value == 0)
+        if quoted or not_whole or "%" in block[first:last]:
+            continue
+        is_size = _BOARD_HAS.search(before) and not _CHOSEN_BY.search(after)
+        if is_size or _IS_THE_BOARD.search(after):
+            if not _SEAT_RANGE_BEFORE.search(before) and value != total:
+                return True
+        elif (
+            _UNCOVERED_SEAT.match(after)
+            and not _SEAT_RANGE_AFTER.match(after)
+            and not _SEAT_RANGE_BEFORE.search(before)
+            and not _NOT_A_SEAT_BEFORE.search(before)
+            and not _NOT_A_SEAT_AFTER.search(after)
+        ):
+            return True
+    return False
 
 
 def _seat_holder(quote: str) -> str | None:
@@ -856,6 +954,19 @@ def _check(
             continue
         checked.values[name] = quoted.value
         checked.evidence[name] = found
+
+    seats = {name: value for name, value in checked.values.items() if name in _SEAT_NAMES}
+    if seats and not checked.errors:
+        block = _blank(_ABBREVIATION, document_text[span.start : span.end])
+        covered = [
+            (
+                len(_normalize(block[: checked.evidence[name].span.start - span.start])),
+                len(_normalize(block[: checked.evidence[name].span.end - span.start])),
+            )
+            for name in seats
+        ]
+        if _leaves_seats_out(_normalize(block), covered, sum(seats.values())):
+            checked.errors["reply"] = "the block gives a board size or a seat that no count covers"
 
     cap, participating = "participation_cap_multiple", "participating"
     if cap in checked.values and checked.values.get(participating) is False:

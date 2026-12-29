@@ -612,3 +612,166 @@ def test_jointly_elected_seats_are_not_investor_seats(sentence, quote):
 def test_a_class_that_votes_alone_is_scored(investor, common, joined):
     block = f"The {investor}{joined}{common}. {INDEPENDENT_ONE}"
     assert_scored(BC, block, seats_of((2, investor), (2, common)), 20)
+
+
+THREE_ONE = "The holders of Preferred Stock elect three directors. " + COMMON_ONE
+
+
+def three_one(independent=(1, "one independent director")):
+    reply = seats_of((3, "Preferred Stock elect three directors"))
+    return reply | {"independent_seats": quoted(*independent)}
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        (
+            f"The Board has six directors. {THREE_ONE} One director shall be the Chief Executive "
+            f"Officer. {INDEPENDENT_ONE}"
+        ),
+        (f"The Board has six directors. {THREE_ONE} {INDEPENDENT_ONE}"),
+        (f"The Board has four directors. {THREE_ONE} {INDEPENDENT_ONE}"),
+        (f"The authorized number of directors shall be six (6). {THREE_ONE} {INDEPENDENT_ONE}"),
+        (f"The Corporation has a six-member board. {THREE_ONE} {INDEPENDENT_ONE}"),
+        (f"The Board shall consist of five (6) directors. {THREE_ONE} {INDEPENDENT_ONE}"),
+        (f"{THREE_ONE} One director shall be the Chief Executive Officer. {INDEPENDENT_ONE}"),
+        (f"{THREE_ONE} The Chief Executive Officer shall be a director. {INDEPENDENT_ONE}"),
+        (f"{THREE_ONE} One seat shall be held by the founders. {INDEPENDENT_ONE}"),
+        (f"{THREE_ONE} The founders may appoint an additional director. {INDEPENDENT_ONE}"),
+        (
+            f"{THREE_ONE} {INDEPENDENT_ONE} Two directors shall be elected by all stockholders "
+            "voting together."
+        ),
+        (
+            f"{THREE_ONE} The Common designates one independent director. The Preferred approves "
+            "one independent director."
+        ),
+        "Three directors elected by the holders of Preferred Stock, one director elected by the "
+        "holders of Common Stock, the Company's Chief Executive Officer, and one independent "
+        "director.",
+    ],
+)
+def test_a_seat_that_the_counts_do_not_cover_needs_review(block):
+    reply = three_one()
+    if "Three directors elected by" in block:
+        reply |= seats_of(
+            (3, "Three directors elected by the holders of Preferred Stock"),
+            (1, "one director elected by the holders of Common Stock"),
+        )
+    assert_held(BC, block, reply)
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        "The Board shall have five directors.",
+        "The Board of Directors of the Corporation shall consist of five (5) members.",
+        "The authorized number of directors shall be five.",
+        "The size of the Board shall be set at five (5) directors.",
+        "Five directors shall constitute the entire Board.",
+        "The Board shall consist of not more than nine directors.",
+    ],
+)
+@pytest.mark.parametrize("first", [True, False])
+def test_a_board_size_that_equals_the_counts_is_scored(size, first):
+    seats = f"{THREE_ONE} {INDEPENDENT_ONE}"
+    assert_scored(BC, f"{size} {seats}" if first else f"{seats} {size}", three_one(), 45)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "Any one or more directors may be removed with cause.",
+        "A quorum of three directors is required.",
+        "Three directors shall constitute a quorum.",
+        "A meeting may be called by any two directors.",
+        "The approval of two directors is required for a loan.",
+        "Each director has one vote and serves for one year.",
+        "The audit committee shall have two members.",
+        "Such three directors shall serve until their successors are elected.",
+        "The Chief Executive Officer reports to the Board of Directors.",
+        "The Chief Executive Officer shall attend each meeting of the Board.",
+        "The directors shall be divided into three classes.",
+    ],
+)
+def test_a_number_that_is_not_a_seat_is_ignored(extra):
+    assert_scored(BC, f"{THREE_ONE} {INDEPENDENT_ONE} {extra}", three_one(), 45)
+
+
+def test_a_chief_executive_who_holds_a_counted_seat_is_covered():
+    block = (
+        "The Board has four directors. The holders of Preferred Stock elect two directors. The "
+        "holders of Common Stock elect one director, who shall be the Chief Executive Officer. "
+        + INDEPENDENT_ONE
+    )
+    assert_scored(BC, block, seats_of((2, "Preferred Stock elect two directors")), 20)
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "There are two directors who are not independent.",
+            "two directors who are not independent",
+        ),
+        ("There are two non-independent directors.", "two non-independent directors"),
+        ("Two directors need not be independent.", "Two directors need not be independent"),
+        (
+            "The audit committee shall include at all times two independent directors.",
+            "two independent directors",
+        ),
+        (
+            "Two independent directors shall serve on the audit committee.",
+            "Two independent directors",
+        ),
+        (
+            "The nominating committee has two members, both independent.",
+            "two members, both independent",
+        ),
+    ],
+)
+def test_a_seat_that_is_not_an_independent_board_seat_needs_review(sentence, quote):
+    assert_held(BC, f"{THREE_ONE} {sentence}", three_one((2, quote)))
+
+
+@pytest.mark.parametrize(
+    ("sentence", "quote"),
+    [
+        (
+            "One independent director shall be elected, who shall chair the audit committee.",
+            "One independent director",
+        ),
+        (
+            "There is one director who is independent and is not an employee.",
+            "one director who is independent",
+        ),
+        (
+            "One independent director shall be elected by all stockholders voting together as a "
+            "single class.",
+            "One independent director",
+        ),
+    ],
+)
+def test_common_wording_of_an_independent_seat_is_scored(sentence, quote):
+    assert_scored(BC, f"{THREE_ONE} {sentence}", three_one((1, quote)), 45)
+
+
+def test_a_committee_seat_is_not_an_investor_seat():
+    sentence = "The holders of Preferred Stock may appoint two members of each committee."
+    quote = "Preferred Stock may appoint two members"
+    assert_held(BC, seat_block(sentence), seats_of((2, quote)))
+
+
+def test_an_investor_director_who_serves_on_a_committee_is_scored():
+    sentence = "The holders of Preferred Stock elect two directors, one of whom sits on each "
+    quote = "Preferred Stock elect two directors"
+    assert_scored(BC, seat_block(sentence + "committee."), seats_of((2, quote)), 20)
+
+
+def test_a_seat_that_the_model_leaves_out_needs_review():
+    block = seat_block(PREFERRED_TWO)
+    reply = {"investor_seats": quoted(2, "Preferred Stock elect two directors")}
+    extracted, requests = extract(BC, block, reply)
+    assert extracted.status is Status.needs_review
+    assert extracted.attributes.investor_seats == 2
+    assert "a seat that no count covers" in requests[1]["messages"][-1]["content"]
