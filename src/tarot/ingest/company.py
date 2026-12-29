@@ -262,6 +262,8 @@ def _workbook_grid(data: bytes) -> Grid:
         grid = _sheet_grid(sheet, scan.formulas[part])
         if any(cell != "" for row in grid for cell in row):
             _blank_merged(grid, scan.merged[part])
+            while grid[0] and _is_blank(grid[0][-1]):
+                grid[0].pop()
             used.append(grid)
     if len(used) > 1:
         raise _file_error(f"the workbook has {len(used)} sheets with data: keep only one")

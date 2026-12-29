@@ -461,6 +461,16 @@ def test_a_value_hidden_under_a_merged_cell_is_not_loaded():
     assert rejected(merged("C2:D2"), KPI, suffix=".xlsx") == [(2, "cash")]
 
 
+@pytest.mark.parametrize("cell", ["F3", "E2"])
+def test_a_stray_workbook_cell_is_reported_at_its_own_row(cell):
+    data = kpi_book(lambda book: book.active.__setitem__(cell, "oops"))
+    places = rejected(data, KPI, suffix=".xlsx")
+    assert (int(cell[1]), f"column {cell[0]}") in places
+    assert all(row != 1 for row, _ in places)
+    text = lines(KPI_HEADER, "2025-01,1,2,3", ",,,,,oops")
+    assert (3, "column F") in rejected(text, KPI)
+
+
 def test_a_byte_order_mark_and_empty_lines_at_the_end_are_fine():
     data = b"\xef\xbb\xbf" + lines(KPI_HEADER, "2025-01,1,2,3", ",,,", "")
     assert len(parse(data, KPI).months) == 1
