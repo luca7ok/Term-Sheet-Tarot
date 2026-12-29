@@ -273,8 +273,8 @@ _BEFORE = (
     r"(?<!immediately )\b(?:prior (?:and in preference )?to|in preference to|before|ahead of"
     rf"|senior to)\b{_UP_TO_A_CLASS}"
 )
-_RATCHET_METHODS = r"(?:full[- ]ratchet|(?:broad|narrow)[- ]based|weighted[- ]average)"
-_PAY_TO_PLAY = r"pay[- ]to[- ]play\b"
+_RATCHET_METHODS = r"(?:full[- ]+ratchet|(?:broad|narrow)[- ]+based|weighted[- ]+average)"
+_PAY_TO_PLAY = r"pay[- ]+to[- ]+play\b"
 # shortcut: lists only the wording of the G1 filings and of section 3.2, so any other wording
 # needs review. Add phrases when real filings are sent to review for wording that is clear.
 _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
@@ -331,16 +331,16 @@ _FILING_WORDINGS: dict[str, tuple[_Wording, ...]] = {
     "method": (
         (rf"{_NOT}[^.;]{{0,30}}?\b{_RATCHET_METHODS}", lambda value: False),
         (
-            r"\bbroad[- ]based\b",
+            r"\bbroad[- ]+based\b",
             lambda value: value == AntiDilutionMethod.broad_based_weighted_average,
         ),
         (
-            r"\bnarrow[- ]based\b",
+            r"\bnarrow[- ]+based\b",
             lambda value: value == AntiDilutionMethod.narrow_based_weighted_average,
         ),
-        (r"\bfull[- ]ratchet\b", lambda value: value == AntiDilutionMethod.full_ratchet),
+        (r"\bfull[- ]+ratchet\b", lambda value: value == AntiDilutionMethod.full_ratchet),
         (
-            r"\bweighted[- ]average\b",
+            r"\bweighted[- ]+average\b",
             lambda value: (
                 value
                 in (
@@ -394,7 +394,7 @@ _RULED_OUT: dict[tuple[str, Any], str] = {
     ),
 }
 _SEAT_NAMES = ("investor_seats", "common_seats", "independent_seats")
-_METHOD_NAMES = (r"\bbroad[- ]based\b", r"\bnarrow[- ]based\b", r"\bfull[- ]ratchet\b")
+_METHOD_NAMES = (r"\bbroad[- ]+based\b", r"\bnarrow[- ]+based\b", r"\bfull[- ]+ratchet\b")
 _CANCELLED = re.compile(
     r"\b(?:unlike|waiv\w+|remov\w+|eliminat\w+|delet\w+|terminat\w+|replac\w+|in lieu of"
     r"|instead of|rather than|exempt\w*|prohibit\w*|former\w*|previous\w*|ceas\w+|expir\w+"
@@ -471,9 +471,9 @@ def _limited_by_sentence(
     return False
 
 
-def _has_other_seats(name: str, block: str, start: int, stop: int) -> bool:
+def _has_other_seats(name: str, before: str, after: str) -> bool:
     pattern = _SEATS_OF.get(name)
-    return pattern is not None and any(pattern.search(t) for t in (block[:start], block[stop:]))
+    return pattern is not None and any(pattern.search(text) for text in (before, after))
 
 
 _CHOICES: dict[str, set[Any]] = {
@@ -534,6 +534,12 @@ def _choices_left(name: str, text: str, start: int, stop: int) -> set[Any]:
     return left
 
 
+def _normalize_inside(text: str) -> str:
+    """Keeps a space at each end, so that the parts of a text can be joined again."""
+    first, last = (" " if edge.isspace() else "" for edge in (text[:1], text[-1:]))
+    return f"{first}{_normalize(text)}{last}"
+
+
 def _unsupported(
     name: str, value: AttributeValue, quote: str, before: str, after: str
 ) -> str | None:
@@ -559,7 +565,7 @@ def _unsupported(
             unclear = None in found or "fraction" in found
             if unclear or found.get(name) != {Fraction(str(value))}:
                 return "the quote does not clearly state this number for this attribute"
-    if _limited_by_sentence(name, value, quote, before, after):
+    if _limited_by_sentence(name, value, *map(_normalize_inside, (quote, before, after))):
         return "the sentence limits or cancels this value"
     if name in _SEAT_NAMES:
         if _seat_holder(alone) != name:
@@ -626,11 +632,12 @@ def _check(
             checked.errors[name] = "quote is not an exact substring of the block"
             continue
         block, offset = document_text[span.start : span.end], start - span.start
-        around = _rest_of_sentence(block, offset, offset + len(quoted.quote))
+        stop = offset + len(quoted.quote)
+        around = _rest_of_sentence(block, offset, stop)
         if reason := _unsupported(name, quoted.value, quoted.quote, *around):
             checked.errors[name] = reason
             continue
-        if _has_other_seats(name, block, offset, offset + len(quoted.quote)):
+        if _has_other_seats(name, *map(_normalize_inside, (block[:offset], block[stop:]))):
             checked.errors[name] = "the block gives this group seats in more than one place"
             continue
         checked.values[name] = quoted.value
