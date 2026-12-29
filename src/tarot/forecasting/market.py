@@ -119,6 +119,12 @@ def load_market_series(path: Path) -> dict[str, Series]:
         text = path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as error:
         raise refuse("file", "the file is not UTF-8") from error
+    if text.startswith("\ufeff"):
+        message = (
+            "the file starts with a byte order mark (BOM): save it as UTF-8 without a BOM,"
+            " not as 'CSV UTF-8' in Excel"
+        )
+        raise refuse("header", message)
     reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     rows: list[tuple[int, list[str]]] = []
     start = 1

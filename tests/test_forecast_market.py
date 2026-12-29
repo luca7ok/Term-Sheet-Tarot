@@ -256,6 +256,13 @@ def test_a_quote_closed_on_a_later_row_is_reported_where_it_opens(tmp_path):
     assert rejected(write(tmp_path, *rows)) == [(3, "source_url")]
 
 
+def test_a_byte_order_mark_is_named_in_the_error(tmp_path):
+    path = write(tmp_path, *year(), header="\ufeff" + HEADER)
+    assert rejected(path) == [(1, "header")]
+    with pytest.raises(MarketDataError, match="byte order mark.*without a BOM"):
+        load_market_series(path)
+
+
 def test_a_file_without_data_or_not_in_utf8_is_rejected(tmp_path):
     assert rejected(write(tmp_path)) == [(1, "file")]
     (tmp_path / "sources.csv").write_bytes(b"\xff\xfe")
