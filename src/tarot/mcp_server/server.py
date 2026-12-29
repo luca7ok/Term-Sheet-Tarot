@@ -42,6 +42,18 @@ from tarot.ingest.parse import (
 from tarot.ingest.second_reader import read_page_again
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
+from tarot.retention import (
+    DOCUMENT_SUFFIXES,
+    QUARANTINE_FOLDER,
+    DeletionRefused,
+    DeletionResult,
+    OwnerKind,
+    Places,
+    delete_company_data,
+    delete_document,
+    quarantine_prefix,
+    record_upload,
+)
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import (
     ChunkingVariant,
@@ -60,7 +72,6 @@ from tarot.slice.rules import RuleError, load_rules, score_clause
 
 log = logging.getLogger(__name__)
 
-SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
 # shortcut: slice/run.py loads the same file, load it once in slice/rules.py when W2-01 adds more
 _RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
 
@@ -322,11 +333,21 @@ def _uploaded_file(d: Deps, path: str, suffixes: Collection[str], named: str) ->
         raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
     if not p.is_file() or p.suffix.lower() not in suffixes:
         raise ToolError(f"{path}: not an existing {named} file")
-    quarantine = d.upload_dir / "quarantine"
+    quarantine = d.upload_dir / QUARANTINE_FOLDER
     # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
     if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
         raise ToolError(f"{p.name} is quarantined and cannot be ingested")
     return p
+
+
+def _record_upload(d: Deps, p: Path, kind: OwnerKind, owner_id: str) -> None:
+    name = str(p.relative_to(d.upload_dir.resolve()))
+    try:
+        record_upload(
+            d.store, kind, owner_id, file_name=name, content_hash=sha256_hex(p.read_bytes())
+        )
+    except DeletionRefused as error:
+        raise ToolError(f"{owner_id!r} cannot be uploaded: {error}") from error
 
 
 def _screen_upload(d: Deps, text: str) -> PolicyResult:
@@ -350,9 +371,9 @@ def _screen_upload(d: Deps, text: str) -> PolicyResult:
 def _quarantine(d: Deps, p: Path, owner_id: str, content_hash: str) -> None:
     if sha256_hex(p.read_bytes()) != content_hash:
         raise ToolError(f"{p.name} changed while it was being screened: upload it again")
-    quarantine = d.upload_dir / "quarantine"
+    quarantine = d.upload_dir / QUARANTINE_FOLDER
     quarantine.mkdir(exist_ok=True)
-    p.replace(quarantine / f"{sha256_hex(owner_id)[:12]}-{content_hash[:12]}{p.suffix}")
+    p.replace(quarantine / f"{quarantine_prefix(owner_id)}{content_hash[:12]}{p.suffix}")
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
@@ -377,7 +398,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             "document_id": document_id,
             "run_id": run_id,
         }
-        p = _uploaded_file(d, path, SUFFIXES, ".htm/.html/.txt/.pdf/.docx")
+        p = _uploaded_file(d, path, DOCUMENT_SUFFIXES, ".htm/.html/.txt/.pdf/.docx")
         document_id = document_id or f"upload-{sha256_hex(p.read_bytes())[:12]}"
         if document_id.lower().startswith("edgar-"):
             raise ToolError(f"{document_id!r} uses the reserved prefix 'edgar-'")
@@ -390,6 +411,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
+        _record_upload(d, p, OwnerKind.document, document_id)
         try:
             parsed, cached = load_or_parse(
                 d.store, p, document_id, DocumentSource.UPLOAD, ocr=d.ocr
@@ -569,6 +591,28 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         _trace_clause(d, run, "simulate_payout", result, deal)
         return result
 
+    @mcp.tool(
+        name="delete_document",
+        annotations=ToolAnnotations(destructive_hint=True, idempotent_hint=True),
+    )
+    async def delete_document_tool(
+        document_id: str | None = None, company_id: str | None = None
+    ) -> DeletionResult:
+        """Delete an upload and everything made from it: the file, any quarantined copy, page
+        images, stored text, index entries and run traces. This cannot be undone, so call it only
+        when the user asks for it. With a company_id instead, delete the cap table and KPI sheet of
+        that company. If the status is "deletion not finished", call it again later."""
+        d = deps()
+        places = Places(d.store, d.qdrant, d.upload_dir, d.runs)
+        try:
+            if document_id and company_id is None:
+                return delete_document(places, document_id)
+            if company_id and document_id is None:
+                return delete_company_data(places, company_id)
+        except DeletionRefused as error:
+            raise ToolError(str(error)) from error
+        raise ToolError("give either a document_id or a company_id")
+
     @mcp.tool(name="load_company_data")
     async def load_company_data_tool(
         path: str,
@@ -584,6 +628,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", company_id):
             raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
         p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
+        _record_upload(d, p, OwnerKind.company, company_id)
         content = p.read_bytes()
         try:
             grid = read_grid(content, p.suffix)

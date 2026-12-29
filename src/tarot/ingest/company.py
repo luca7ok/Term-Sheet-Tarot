@@ -447,7 +447,7 @@ _TERMS = (
 )
 _CAN_BE_NONE = frozenset(_TERMS)
 
-_TABLE = (
+TABLE = (
     "CREATE TABLE IF NOT EXISTS company_data (company_id TEXT, kind TEXT, data_json TEXT,"
     " file_name TEXT, content_hash TEXT, loaded_at TEXT, PRIMARY KEY (company_id, kind))"
 )
@@ -458,7 +458,7 @@ def put_company_data(
 ) -> None:
     kind = CompanyDataKind.cap_table if isinstance(data, CapTable) else CompanyDataKind.kpi
     with store.db:
-        store.db.execute(_TABLE)
+        store.db.execute(TABLE)
         store.db.execute(
             "INSERT OR REPLACE INTO company_data VALUES (?, ?, ?, ?, ?, ?)",
             (
@@ -474,7 +474,7 @@ def put_company_data(
 
 def _stored(store: Store, company_id: str, kind: CompanyDataKind) -> str | None:
     with store.db:
-        store.db.execute(_TABLE)
+        store.db.execute(TABLE)
     row = store.db.execute(
         "SELECT data_json FROM company_data WHERE company_id = ? AND kind = ?", (company_id, kind)
     ).fetchone()
