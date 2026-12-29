@@ -178,6 +178,40 @@ def test_bad_kpi_rows_are_rejected_with_their_place(rows, places):
     assert rejected(lines(KPI_HEADER, *rows), KPI) == places
 
 
+@pytest.mark.parametrize(
+    ("row", "column"),
+    [
+        ("2025-01,1,000,900,", "burn"),
+        ("2025-01,007,1,1", "revenue"),
+        ("2025-01,1,-05.5,1", "burn"),
+        ("2025-01,1e3,1,1", "revenue"),
+        ("2025-01,1_000,1,1", "revenue"),
+        ("2025-01, 5 ,1,1", "revenue"),
+    ],
+)
+def test_a_number_that_is_not_written_plainly_is_rejected(row, column):
+    assert (2, column) in rejected(lines(KPI_HEADER, row), KPI)
+
+
+@pytest.mark.parametrize("value", ["1e3", "1_000", " 5 ", "0500"])
+def test_an_invested_amount_that_is_not_written_plainly_is_rejected(value):
+    data = lines(CAP_HEADER, f"Ana,common,5,{value},none,none,none,none")
+    assert rejected(data, CAP) == [(2, "invested")]
+
+
+@pytest.mark.parametrize("value", ["05", "00"])
+def test_a_whole_number_with_a_leading_zero_is_rejected(value):
+    data = lines(CAP_HEADER, f"Ana,common,{value},0,none,none,none,none")
+    assert rejected(data, CAP) == [(2, "shares")]
+
+
+def test_zero_and_fractions_below_one_are_plain_numbers():
+    [month] = parse(lines(KPI_HEADER, "2025-01,0,-0.50,0.05"), KPI).months
+    assert (month.revenue, month.burn, month.cash) == (0, Decimal("-0.50"), Decimal("0.05"))
+    [row] = parse(lines(CAP_HEADER, "Ana,common,0,0.0,none,none,none,none"), CAP).rows
+    assert (row.shares, row.invested) == (0, 0)
+
+
 def test_months_may_cross_a_year_and_cash_may_be_negative():
     series = parse(lines(KPI_HEADER, "2024-12,1,-2,3", "2025-01,1,2,-3"), KPI)
     assert [(m.month, m.burn, m.cash) for m in series.months] == [

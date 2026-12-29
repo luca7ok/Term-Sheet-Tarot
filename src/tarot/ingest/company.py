@@ -376,13 +376,13 @@ def _short(text: str) -> str:
 
 
 def _number(text: str) -> Decimal:
-    if not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", text):
+    if not re.fullmatch(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?", text):
         raise ValueError("write a plain number, such as 1250000.50")
     return Decimal(text)
 
 
 def _whole(text: str) -> int:
-    if not re.fullmatch(r"-?[0-9]{1,18}", text):
+    if not re.fullmatch(r"-?(0|[1-9][0-9]{0,17})", text):
         raise ValueError("write a whole number, such as 1000000")
     return int(text)
 
