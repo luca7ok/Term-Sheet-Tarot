@@ -22,6 +22,7 @@ from tarot.schemas.extraction import (
 )
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeValue, Status
+from tarot.slice.holders import unsupported_choice
 from tarot.slice.verify import (
     _NOT,
     _NOT_MONEY,
@@ -56,6 +57,15 @@ _SYSTEMS: dict[ClauseType, str] = {
     "common_seats: whole number of directors elected by the holders of common stock. "
     "independent_seats: whole number of independent directors. Quote the words that name who "
     "elects each count. " + _SERIES_FIELD,
+    ClauseType.drag_along: _INSTRUCTIONS.format(clause="drag-along right")
+    + "trigger_holders: list of every group whose approval triggers the forced sale: board, "
+    "preferred_majority, common_majority. founder_carve_outs: true or false, whether founders "
+    "are excepted from the forced sale. " + _SERIES_FIELD,
+    ClauseType.protective_provisions: _INSTRUCTIONS.format(clause="protective provisions")
+    + "veto_matters: list of every matter that needs the consent of the preferred holders: "
+    "amend_charter, new_senior_security, change_board_size, dividends, liquidation_or_sale, "
+    "debt_above_threshold, redemption. Quote the whole list of matters. voting_threshold: "
+    "majority, or supermajority for any vote above 50 percent. " + _SERIES_FIELD,
 }
 
 
@@ -72,7 +82,7 @@ def _reply_schema(model: type[ClauseAttributes]) -> dict[str, Any]:
     attributes = model.model_json_schema()
     properties: dict[str, Any] = {"series": {"type": ["string", "null"]}}
     for name, prop in attributes["properties"].items():
-        non_null_schema = prop["anyOf"][0]
+        non_null_schema = {k: v for k, v in prop["anyOf"][0].items() if k != "uniqueItems"}
         properties[name] = {
             "type": "object",
             "properties": {
@@ -944,6 +954,11 @@ def _check(
         stop = offset + len(quoted.quote)
         around = _rest_of_sentence(block, offset, stop)
         if reason := _unsupported(name, quoted.value, quoted.quote, *around):
+            checked.errors[name] = reason
+            continue
+        whole = _blank(_ABBREVIATION, block)
+        parts = map(_normalize_inside, (whole[offset:stop], whole[:offset], whole[stop:]))
+        if reason := unsupported_choice(name, quoted.value, *parts):
             checked.errors[name] = reason
             continue
         if _names_another_method(name, quoted.value, _normalize(block)):

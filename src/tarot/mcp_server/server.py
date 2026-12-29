@@ -295,9 +295,11 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
         return None
     if _is_preference(record):
         return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
-    # shortcut: other clause types are read as ontology types until W2-01 and W2-02 extract them
+    stored = json.dumps(record.output)
     try:
-        return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
+        if "attributes" in record.output:
+            return to_gold(ExtractedClause.model_validate_json(stored), _is_sole_series(run))
+        return CLAUSE_ADAPTER.validate_json(stored)
     except ValidationError as error:
         raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
 

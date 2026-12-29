@@ -30,6 +30,10 @@ _FALLBACK_QUERIES: dict[ClauseType, str] = {
         "How is the conversion price of the preferred stock adjusted for a dilutive issue?"
     ),
     ClauseType.board_composition: "How many directors does each class of stock elect?",
+    ClauseType.drag_along: "Whose approval forces the other holders to join a sale of the company?",
+    ClauseType.protective_provisions: (
+        "Which actions need the consent of the holders of preferred stock?"
+    ),
 }
 _FALLBACK_HITS = 5
 _INVESTOR_SEATS = "investor_seats"

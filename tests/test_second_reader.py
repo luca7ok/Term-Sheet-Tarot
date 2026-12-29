@@ -21,6 +21,7 @@ from test_slice import quoted
 
 from tarot import traces
 from tarot.ingest import second_reader
+from tarot.ingest.ocr import review_ocr_numbers
 from tarot.ingest.parse import PAGE_IMAGE_FOLDER
 from tarot.ingest.second_reader import (
     PageReading,
@@ -412,6 +413,93 @@ def test_two_readings_that_differ_block_the_score_and_are_both_traced(tmp_path):
             "candidates": [],
         }
     ]
+
+
+VETO = "Without the consent of holders of more than 50% of the Preferred Stock, it may not merge."
+MORE_THAN_HALF = "more than 50% of the Preferred Stock"
+
+
+def compare_vote(first, again, threshold, quote):
+    clause = clause_of(
+        first,
+        clause_type=ClauseType.protective_provisions,
+        voting_threshold=(threshold, quote),
+    )
+    return compare(first, again, clause=clause)
+
+
+def test_a_voting_percentage_that_the_second_reader_reads_differently_needs_review():
+    clause, notes, (reading,) = compare_vote(
+        VETO, VETO.replace("50%", "60%"), "majority", MORE_THAN_HALF
+    )
+    assert clause.status is Status.needs_review
+    assert notes == ('Check by hand: voting_threshold on page 1 was read as "50%" and as "60%"',)
+    assert (reading.first, reading.second, reading.comparison) == ("50%", "60%", Comparison.differ)
+
+
+@pytest.mark.parametrize(
+    ("threshold", "words"),
+    [
+        ("majority", "more than 50% of the Preferred Stock"),
+        ("supermajority", "at least 66 2/3% of the Preferred Stock"),
+        ("supermajority", "sixty-six and two-thirds percent (66 2/3%) of the Preferred Stock"),
+        ("supermajority", "at least two-thirds (2/3) of the Preferred Stock"),
+        ("supermajority", "at least sixty percent (60%) of the Preferred Stock"),
+    ],
+)
+def test_a_voting_percentage_that_both_readers_read_alike_is_accepted(threshold, words):
+    text = VETO.replace(MORE_THAN_HALF, words)
+    clause, notes, readings = compare_vote(text, text, threshold, words)
+    assert (clause.status, notes) == (Status.ok, ())
+    assert {reading.comparison for reading in readings} == {Comparison.agree}
+
+
+@pytest.mark.parametrize(
+    ("words", "again"),
+    [
+        ("at least 66 2/3% of the Preferred Stock", "at least 60 2/3% of the Preferred Stock"),
+        ("at least two-thirds (2/3) of the", "at least two-thirds (1/3) of the"),
+    ],
+)
+def test_a_voting_fraction_that_differs_needs_review(words, again):
+    text = VETO.replace(MORE_THAN_HALF, words)
+    clause, notes, _ = compare_vote(text, text.replace(words, again), "supermajority", words)
+    assert clause.status is Status.needs_review
+    assert len(notes) == 1
+
+
+@pytest.mark.parametrize(
+    ("threshold", "words"),
+    [
+        ("majority", "a majority of the Series D-1 Preferred, voting as one class"),
+        ("supermajority", "at least two-thirds of the Preferred"),
+    ],
+)
+def test_a_threshold_in_words_has_no_number_to_compare(threshold, words):
+    text = VETO.replace(MORE_THAN_HALF, words)
+    clause, notes, readings = compare_vote(text, "", threshold, words)
+    assert (clause.status, notes, readings) == (Status.ok, (), ())
+    pages = (scanned(1, 0, len(text)),)
+    assert review_ocr_numbers(clause, pages) == (clause, ())
+
+
+def test_a_voting_percentage_with_one_reader_only_needs_review():
+    clause, _, _ = compare_vote(VETO, VETO, "majority", MORE_THAN_HALF)
+    reviewed, (note,) = review_ocr_numbers(clause, (scanned(1, 0, len(VETO)),))
+    assert reviewed.status is Status.needs_review
+    assert note.startswith("Check by hand: voting_threshold read from a scanned page")
+
+
+def test_the_vote_that_triggers_a_drag_along_is_read_twice():
+    text = "If the holders of 70% of the Preferred Stock approve a sale, each holder shall sell."
+    clause = clause_of(
+        text,
+        clause_type=ClauseType.drag_along,
+        trigger_holders=(["preferred_majority"], "the holders of 70% of the Preferred Stock"),
+    )
+    reviewed, _, (reading,) = compare(text, text.replace("70%", "10%"), clause=clause)
+    assert reviewed.status is Status.needs_review
+    assert reading.comparison is Comparison.differ
 
 
 HARMLESS = {"5", "5X", "5 x", "5x x", "5X x", "5 x x", "5 X x"}

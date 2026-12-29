@@ -376,7 +376,7 @@ def test_clause_span_rejects(bad, message):
 
 
 def test_other_clause_types_are_rejected():
-    rejects("Input should be", clause_type="drag_along")
+    rejects("Input should be", clause_type="founder_vesting")
 
 
 @pytest.mark.parametrize("value", ["none", "declared_unpaid_only", "cumulative"])

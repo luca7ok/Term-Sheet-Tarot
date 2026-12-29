@@ -253,7 +253,7 @@ def rule_file(clause_type, *conditions, benchmark=None, extra=()):
         ),
         (rule_file("board_composition", benchmark={"common_seats": 1}), "benchmark common_seats"),
         (rule_file("board_composition", benchmark={"multiple": 1.0}), "Extra inputs"),
-        (rule_file("drag_along"), "Input should be"),
+        (rule_file("founder_vesting"), "Input should be"),
     ],
 )
 def test_rule_file_rejects(data, message):
