@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -17,11 +17,16 @@ from pydantic import Field, JsonValue, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
+from tarot.forecasting.market import (
+    SOURCES,
+    Forecaster,
+    MarketDataError,
+    forecast_market,
+    timestral_forecaster,
+)
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.company import (
-    SUFFIXES as SHEET_SUFFIXES,
-)
-from tarot.ingest.company import (
+    MAX_FILE_BYTES,
     CompanyDataKind,
     CompanyDataRejected,
     MappingRejected,
@@ -29,6 +34,9 @@ from tarot.ingest.company import (
     parse_company_data,
     put_company_data,
     read_grid,
+)
+from tarot.ingest.company import (
+    SUFFIXES as SHEET_SUFFIXES,
 )
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.ocr import OcrReader, read_page
@@ -51,6 +59,7 @@ from tarot.retention import (
     Places,
     delete_company_data,
     delete_document,
+    file_hash,
     quarantine_prefix,
     record_upload,
 )
@@ -65,6 +74,7 @@ from tarot.schemas import (
 )
 from tarot.schemas.company import KpiSeries
 from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
+from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
@@ -90,6 +100,8 @@ class Deps:
     runs: Path
     ocr: OcrReader | None = None
     second_ocr: OcrReader | None = None
+    load_forecaster: Callable[[], Forecaster] | None = None
+    market_data: Path = SOURCES
 
 
 def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
@@ -100,11 +112,18 @@ def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
             (folder / page.image).write_bytes(parsed.page_images[page.number])
 
 
+def allows_cpu() -> bool:
+    setting = os.environ.get("TAROT_EMBED_ALLOW_CPU", "0")
+    if setting not in ("0", "1"):
+        raise ValueError(f"TAROT_EMBED_ALLOW_CPU must be 0 or 1, not {setting!r}")
+    return setting == "1"
+
+
 def default_deps() -> Deps:
     return Deps(
         Store(Path(os.environ.get("TAROT_DB", "data/tarot.db"))),
         QdrantClient(url=os.environ.get("QDRANT_URL", "http://localhost:6333")),
-        qwen_embedder(),
+        qwen_embedder(allow_cpu=allows_cpu()),
         qwen_token_counter(),
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
@@ -112,6 +131,8 @@ def default_deps() -> Deps:
         traces.RUNS,
         read_page,
         read_page_again,
+        cache(timestral_forecaster),
+        Path(os.environ.get("TAROT_MARKET_DATA", SOURCES)),
     )
 
 
@@ -170,6 +191,12 @@ class CompanyDataResult(TarotModel):
     suggested_mapping: dict[str, str] = Field(
         default_factory=dict, description="Column name in the file to template name"
     )
+
+
+class MarketForecastResult(TarotModel):
+    status: Status
+    reason: str | None = None
+    forecast: QuantileForecast | None = None
 
 
 class PayoutToolResult(_ClauseResult):
@@ -270,7 +297,7 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
 
 
 def _shares_the_exit(run: _Run, clause: ExtractedClause) -> bool:
-    return not _is_sole_series(run) or clause.attributes.seniority not in (
+    return not _is_sole_series(run) or clause.liquidation_terms().seniority not in (
         None,
         StatedSeniority.senior_to_common,
     )
@@ -343,9 +370,7 @@ def _uploaded_file(d: Deps, path: str, suffixes: Collection[str], named: str) ->
 def _record_upload(d: Deps, p: Path, kind: OwnerKind, owner_id: str) -> None:
     name = str(p.relative_to(d.upload_dir.resolve()))
     try:
-        record_upload(
-            d.store, kind, owner_id, file_name=name, content_hash=sha256_hex(p.read_bytes())
-        )
+        record_upload(d.store, kind, owner_id, file_name=name, content_hash=file_hash(p))
     except DeletionRefused as error:
         raise ToolError(f"{owner_id!r} cannot be uploaded: {error}") from error
 
@@ -629,7 +654,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
         p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
         _record_upload(d, p, OwnerKind.company, company_id)
-        content = p.read_bytes()
+        with p.open("rb") as file:
+            content = file.read(MAX_FILE_BYTES + 1)
         try:
             grid = read_grid(content, p.suffix)
             screened = _screen_upload(d, grid_text(grid))
@@ -637,6 +663,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 _quarantine(d, p, company_id, sha256_hex(content))
                 return CompanyDataResult(company_id=company_id, kind=kind, status="quarantined")
             data = parse_company_data(grid, kind, company_id, mapping)
+            file_name = str(p.relative_to(d.upload_dir.resolve()))
+            put_company_data(d.store, data, file_name=file_name, content=content)
         except CompanyDataRejected as error:
             return CompanyDataResult(
                 company_id=company_id,
@@ -647,8 +675,6 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             )
         except MappingRejected as error:
             raise ToolError(str(error)) from error
-        file_name = str(p.relative_to(d.upload_dir.resolve()))
-        put_company_data(d.store, data, file_name=file_name, content=content)
         return CompanyDataResult(
             company_id=company_id,
             kind=kind,
@@ -658,5 +684,57 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 data.too_short_to_forecast if isinstance(data, KpiSeries) else None
             ),
         )
+
+    @mcp.tool(name="forecast_market", annotations=ToolAnnotations(read_only_hint=True))
+    async def forecast_market_tool(
+        series_id: str, horizon: int, document_id: str | None = None, run_id: str | None = None
+    ) -> MarketForecastResult:
+        """Forecast a venture-market series, such as down_round_share, for the next quarters: 21
+        quantiles per quarter, beside a seasonal naive baseline. It describes the market, not this
+        company. With the document_id and run_id of an existing run, the call is traced."""
+        d = deps()
+        if (document_id is None) != (run_id is None):
+            raise ToolError("give document_id and run_id together, or neither")
+        run = None
+        if document_id is not None and run_id is not None:
+            run = _open_run(d, document_id, run_id)
+        if d.load_forecaster is None:
+            raise ToolError("no forecasting model is set up")
+        load = d.load_forecaster
+
+        def model(values: Sequence[float], quarters: int) -> list[list[float]]:
+            try:
+                return load()(values, quarters)
+            except (ImportError, OSError, RuntimeError) as error:
+                log.error("market forecast failed: %s", error)
+                raise ToolError("the forecasting model is not available") from error
+
+        try:
+            forecast = forecast_market(series_id, horizon, model, d.market_data)
+        except (FileNotFoundError, MarketDataError, ValueError) as error:
+            raise ToolError(str(error)) from error
+        found = forecast is not None
+        result = MarketForecastResult(
+            status=Status.ok if found else Status.missing_evidence,
+            reason=None if found else f"there is no market series {series_id!r}",
+            forecast=forecast,
+        )
+        if run is not None and document_id is not None and run_id is not None:
+            _trace(
+                d,
+                "forecast_market",
+                {
+                    "series_id": series_id,
+                    "horizon": horizon,
+                    "document_id": document_id,
+                    "run_id": run_id,
+                },
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=run.text_sha256,
+                status=result.status,
+            )
+        return result
 
     return mcp

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -88,6 +89,11 @@ def _tables(store: Store) -> sqlite3.Connection:
     return store.db
 
 
+def file_hash(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def quarantine_prefix(owner_id: str) -> str:
     return f"{sha256_hex(owner_id)[:12]}-"
 
@@ -155,7 +161,7 @@ def _plain_uploads(upload_dir: Path) -> Iterator[tuple[Path, str]]:
 def _delete_files(places: Places, kind: OwnerKind, owner_id: str, hashes: _Hashes) -> int:
     count = 0
     for path, name in _plain_uploads(places.upload_dir):
-        content_hash = sha256_hex(path.read_bytes())
+        content_hash = file_hash(path)
         file = (name, content_hash)
         is_shared = content_hash in hashes.of_others and file not in hashes.own_files
         if content_hash in hashes.own and file not in hashes.files_of_others and not is_shared:
@@ -307,7 +313,7 @@ def _delete_leftovers(places: Places, now: datetime) -> int:
     old = []
     for path, name in _plain_uploads(places.upload_dir):
         is_upload = any(path.suffix.lower() in suffixes for suffixes in _SUFFIXES.values())
-        if is_upload and (name, sha256_hex(path.read_bytes())) not in recorded:
+        if is_upload and (name, file_hash(path)) not in recorded:
             old.append(path)
     for path in (places.upload_dir / QUARANTINE_FOLDER).glob("*"):
         if not any(path.name.startswith(prefix) for prefix in prefixes):

@@ -1,5 +1,6 @@
 import csv
 import io
+import tracemalloc
 import zipfile
 from datetime import datetime
 from decimal import Decimal
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font
 from pydantic import ValidationError
 from test_mcp_server import call, make_deps, refusal
 
@@ -143,6 +145,23 @@ def test_one_share_class_has_one_set_of_terms():
     assert rejected(lines(CAP_HEADER, PREFERRED, other), CAP) == [(3, "liquidation_multiple")]
 
 
+@pytest.mark.parametrize("name", ["Series A ", " Series A", "series a", "SERIES A"])
+def test_one_share_class_is_written_one_way(name):
+    same = PREFERRED.replace("Fund,Series A", f"Bo,{name}")
+    assert rejected(lines(CAP_HEADER, PREFERRED, same), CAP) == [(3, "share_class")]
+    other = same.replace(",3,1", ",3,2")
+    assert rejected(lines(CAP_HEADER, PREFERRED, other), CAP) == [
+        (3, "share_class"),
+        (3, "seniority_rank"),
+    ]
+
+
+def test_a_share_class_is_stored_as_written():
+    rows = (PREFERRED.replace("Series A", "Series A "), PREFERRED.replace("Series A", "Series A-1"))
+    table = parse(lines(CAP_HEADER, *rows), CAP)
+    assert [row.share_class for row in table.rows] == ["Series A ", "Series A-1"]
+
+
 @pytest.mark.parametrize(
     ("header", "place"),
     [
@@ -163,6 +182,23 @@ def test_a_missing_extra_repeated_or_unnamed_column_is_rejected(header, place):
         (["2025-01,1,1,1", "2025-01,1,1,1"], [(3, "month")]),
         (["2025-01,1,1,1", "2025-03,1,1,1"], [(3, "month")]),
         (["2025-02,1,1,1", "2025-01,1,1,1"], [(3, "month")]),
+        ([f"2025-{month},1,1,1" for month in ("01", "02", "01", "03")], [(4, "month")]),
+        (
+            [f"2025-{month},1,1,1" for month in ("01", "02", "01", "04")],
+            [(4, "month"), (5, "month")],
+        ),
+        (
+            [f"2025-{month},1,1,1" for month in ("01", "03", "02", "04")],
+            [(3, "month"), (4, "month")],
+        ),
+        (
+            ["2025-01,1,1,1", "2026-02,1,1,1", "2025-03,1,1,1", "2025-04,1,1,1"],
+            [(3, "month"), (4, "month")],
+        ),
+        (
+            [f"2025-{month},1,1,1" for month in ("01", "03", "02", "05")],
+            [(3, "month"), (4, "month"), (5, "month")],
+        ),
         (["2025-1,1,1,1"], [(2, "month")]),
         (["2025-13,1,1,1"], [(2, "month")]),
         (["Jan-25,1,1,1"], [(2, "month")]),
@@ -174,6 +210,40 @@ def test_a_missing_extra_repeated_or_unnamed_column_is_rejected(header, place):
 )
 def test_bad_kpi_rows_are_rejected_with_their_place(rows, places):
     assert rejected(lines(KPI_HEADER, *rows), KPI) == places
+
+
+@pytest.mark.parametrize(
+    ("row", "column"),
+    [
+        ("2025-01,1,000,900,", "burn"),
+        ("2025-01,007,1,1", "revenue"),
+        ("2025-01,1,-05.5,1", "burn"),
+        ("2025-01,1e3,1,1", "revenue"),
+        ("2025-01,1_000,1,1", "revenue"),
+        ("2025-01, 5 ,1,1", "revenue"),
+    ],
+)
+def test_a_number_that_is_not_written_plainly_is_rejected(row, column):
+    assert (2, column) in rejected(lines(KPI_HEADER, row), KPI)
+
+
+@pytest.mark.parametrize("value", ["1e3", "1_000", " 5 ", "0500"])
+def test_an_invested_amount_that_is_not_written_plainly_is_rejected(value):
+    data = lines(CAP_HEADER, f"Ana,common,5,{value},none,none,none,none")
+    assert rejected(data, CAP) == [(2, "invested")]
+
+
+@pytest.mark.parametrize("value", ["05", "00"])
+def test_a_whole_number_with_a_leading_zero_is_rejected(value):
+    data = lines(CAP_HEADER, f"Ana,common,{value},0,none,none,none,none")
+    assert rejected(data, CAP) == [(2, "shares")]
+
+
+def test_zero_and_fractions_below_one_are_plain_numbers():
+    [month] = parse(lines(KPI_HEADER, "2025-01,0,-0.50,0.05"), KPI).months
+    assert (month.revenue, month.burn, month.cash) == (0, Decimal("-0.50"), Decimal("0.05"))
+    [row] = parse(lines(CAP_HEADER, "Ana,common,0,0.0,none,none,none,none"), CAP).rows
+    assert (row.shares, row.invested) == (0, 0)
 
 
 def test_months_may_cross_a_year_and_cash_may_be_negative():
@@ -207,6 +277,40 @@ def test_a_renamed_column_loads_only_with_the_confirmed_mapping():
 
 
 @pytest.mark.parametrize(
+    ("column", "header"),
+    [
+        ("participating", "Non-Participating"),
+        ("participating", "not participating"),
+        ("invested", "unvested"),
+        ("invested", "uninvested"),
+        ("shares", "sharez"),
+    ],
+)
+def test_a_column_that_only_looks_like_a_template_name_is_not_suggested(column, header):
+    with pytest.raises(CompanyDataRejected) as caught:
+        parse(lines(CAP_HEADER.replace(column, header), PREFERRED), CAP)
+    assert caught.value.suggested_mapping == {}
+
+
+@pytest.mark.parametrize(
+    ("column", "header"),
+    [
+        ("share_class", "Share Class"),
+        ("share_class", "Series"),
+        ("shares", "Number of shares"),
+        ("invested", "Amount Invested"),
+        ("liquidation_multiple", "Liquidation Preference"),
+        ("participating", "PARTICIPATING"),
+        ("seniority_rank", "Seniority"),
+    ],
+)
+def test_a_column_with_a_known_other_name_is_suggested(column, header):
+    with pytest.raises(CompanyDataRejected) as caught:
+        parse(lines(CAP_HEADER.replace(column, header), PREFERRED), CAP)
+    assert caught.value.suggested_mapping == {header: column}
+
+
+@pytest.mark.parametrize(
     ("mapping", "message"),
     [
         ({"Shareholder": "holder", "shares": "holder"}, "two columns would become 'holder'"),
@@ -218,6 +322,14 @@ def test_a_renamed_column_loads_only_with_the_confirmed_mapping():
 def test_a_wrong_mapping_is_refused(mapping, message):
     with pytest.raises(MappingRejected, match=message):
         parse(lines(SHAREHOLDER, COMMON), CAP, mapping)
+
+
+@pytest.mark.parametrize(
+    "mapping", [{"revenue": "burn", "burn": "revenue"}, {"revenue": "revenue"}]
+)
+def test_a_mapping_may_not_rename_a_template_column(mapping):
+    with pytest.raises(MappingRejected, match="'revenue' already has a template name"):
+        parse(lines(KPI_HEADER, "2025-01,100,5,900"), KPI, mapping)
 
 
 @pytest.mark.parametrize("value", ["$5", "n/a"])
@@ -290,6 +402,214 @@ def test_a_workbook_that_unpacks_too_large_is_rejected(monkeypatch):
     assert rejected(kpi_book(None), KPI, suffix=".xlsx") == [(1, "file")]
 
 
+SHEET = "xl/worksheets/sheet1.xml"
+END = b"</sheetData>"
+
+
+def patched(data, part, old, new):
+    out = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(data)) as before,
+        zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as after,
+    ):
+        for name in before.namelist():
+            content = before.read(name)
+            if name == part:
+                assert old in content
+                content = content.replace(old, new, 1)
+            after.writestr(name, content)
+    return out.getvalue()
+
+
+def after_the_rows(xml):
+    return patched(kpi_book(None), SHEET, END, END + xml)
+
+
+def merged(*refs):
+    ranges = b"".join(b'<mergeCell ref="%s"/>' % ref.encode() for ref in refs)
+    return after_the_rows(b"<mergeCells>" + ranges + b"</mergeCells>")
+
+
+def styled_far_away(book):
+    for sheet in [book.active, *(book.create_sheet() for _ in range(15))]:
+        sheet["AX5001"].font = Font(bold=True)
+
+
+def peak_megabytes(read):
+    tracemalloc.start()
+    try:
+        read()
+        return tracemalloc.get_traced_memory()[1] / 1e6
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        merged("A3:A1048576"),
+        merged("A3:B1048576"),
+        after_the_rows(b'<hyperlinks><hyperlink ref="A3:B1048576" location="x"/></hyperlinks>'),
+        kpi_book(styled_far_away),
+    ],
+    ids=["merged column", "merged columns", "linked columns", "sixteen sheets"],
+)
+def test_a_small_workbook_that_spans_many_cells_loads_in_little_memory(data):
+    assert len(data) < 20_000
+    assert peak_megabytes(lambda: parse(data, KPI, suffix=".xlsx")) < 100
+
+
+def with_rows(xml):
+    return patched(kpi_book(None), SHEET, END, xml + END)
+
+
+def many_strings(xml, cells=b""):
+    kind = b"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+    part = b'<Override PartName="/xl/sharedStrings.xml" ContentType="' + kind + b'"/></Types>'
+    out = io.BytesIO(patched(with_rows(cells), "[Content_Types].xml", b"</Types>", part))
+    with zipfile.ZipFile(out, "a", zipfile.ZIP_DEFLATED) as book:
+        book.writestr("xl/sharedStrings.xml", STRINGS + xml + b"</sst>")
+    return out.getvalue()
+
+
+STRINGS = b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+REPEATED = b"".join(
+    b'<row r="%d"><c r="F%d" t="s"><v>0</v></c></row>' % (row, row) for row in range(3, 1003)
+)
+LONG_TAG = b'<row r="3"><c ' + b" ".join(b'a%d=""' % i for i in range(20_000)) + b"/></row>"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        with_rows(b"<row>" + b"<c/>" * 500_000 + b"</row>"),
+        with_rows(b"<row>" + b"<v/>" * 500_000 + b"</row>"),
+        with_rows(b"<row><c>" + b"<v/>" * 500_000 + b"</c></row>"),
+        with_rows(b"<row/>" * 2_000_000),
+        with_rows(b'<row r="999999999999"/>'),
+        with_rows(LONG_TAG),
+        patched(kpi_book(None), "xl/styles.xml", b"</cellXfs>", b"<xf/>" * 500_000 + b"</cellXfs>"),
+        many_strings(b"<si/>" * 500_000),
+        many_strings(b"<si><t>" + b"a" * 1_000_000 + b"</t></si>", REPEATED),
+        patched(merged(*["A3:AX5001"] * 1000), SHEET, END, b'<row r="5001"><c/></row>' + END),
+        kpi_book(lambda book: [book.create_sheet() for _ in range(company.MAX_SHEETS)]),
+        patched(kpi_book(None), SHEET, b"<worksheet", b"<!DOCTYPE x []><worksheet"),
+    ],
+    ids=[
+        "cells",
+        "values in a row",
+        "values in a cell",
+        "rows",
+        "a far row number",
+        "a long tag",
+        "styles",
+        "strings",
+        "one long string in many cells",
+        "overlapping merges",
+        "sheets",
+        "a document type",
+    ],
+)
+def test_a_small_workbook_that_would_need_much_memory_is_refused(data):
+    assert len(data) < 200_000
+    places = []
+    peak = peak_megabytes(lambda: places.extend(rejected(data, KPI, suffix=".xlsx")))
+    assert places == [(1, "file")]
+    assert peak < 100
+
+
+@pytest.mark.parametrize("cell", ["AY2", "A5002", "AY5002"])
+def test_a_cell_past_the_limits_is_refused_and_never_dropped(cell):
+    data = kpi_book(lambda book: book.active.__setitem__(cell, "oops"))
+    assert rejected(data, KPI, suffix=".xlsx") == [(1, "file")]
+    inside = read_grid(kpi_book(lambda book: book.active.__setitem__("AX5001", "oops")), ".xlsx")
+    assert (len(inside), len(inside[-1]), inside[-1][-1]) == (5001, 50, "oops")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        b'<row r="3"><c r="F3"><v>1</v></c><c r="A3"/></row>',
+        b'<row r="2"><c r="F2"><v>1</v></c></row>',
+        b'<row r="3"><c r="F4"><v>1</v></c></row>',
+    ],
+    ids=["cells out of order", "a row twice", "a cell of another row"],
+)
+def test_a_workbook_with_contradicting_places_is_refused(rows):
+    assert rejected(with_rows(rows), KPI, suffix=".xlsx") == [(1, "file")]
+
+
+def test_a_full_sheet_with_styles_and_merged_cells_beside_the_table_loads():
+    def change(book):
+        sheet = book.active
+        for row in months(5000 - 1)[1:]:
+            sheet.append([typed(cell) for cell in row.split(",")])
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        sheet.merge_cells("G1:J3")
+        sheet.column_dimensions["A"].width = 30
+        book.create_sheet("Notes")["A1"].font = Font(bold=True)
+
+    data = xlsx([KPI_HEADER.split(","), [typed(cell) for cell in months(1)[0].split(",")]], change)
+    trailing = patched(data, SHEET, END, b'<row r="1048576" ht="12.8"/>' + END)
+    series = parse(trailing, KPI, suffix=".xlsx")
+    assert (len(series.months), series.months[-1].cash) == (4999, 1000 - 4998)
+
+
+def test_a_merged_title_above_the_table_is_rejected_with_its_place():
+    def change(book):
+        book.active.insert_rows(1)
+        book.active["A1"] = "Acme KPIs"
+        book.active.merge_cells("A1:D1")
+
+    places = rejected(kpi_book(change), KPI, suffix=".xlsx")
+    assert (1, "Acme KPIs") in places
+    assert (1, "month") in places
+
+
+def test_a_value_hidden_under_a_merged_cell_is_not_loaded():
+    assert rejected(merged("C2:D2"), KPI, suffix=".xlsx") == [(2, "cash")]
+
+
+@pytest.mark.parametrize("cell", ["F3", "E2"])
+def test_a_stray_workbook_cell_is_reported_at_its_own_row(cell):
+    data = kpi_book(lambda book: book.active.__setitem__(cell, "oops"))
+    places = rejected(data, KPI, suffix=".xlsx")
+    assert (int(cell[1]), f"column {cell[0]}") in places
+    assert all(row != 1 for row, _ in places)
+    text = lines(KPI_HEADER, "2025-01,1,2,3", ",,,,,oops")
+    assert (3, "column F") in rejected(text, KPI)
+
+
+@pytest.mark.parametrize(
+    ("rows", "places"),
+    [
+        (['2025-01,"1,2,3', *["2025-02,1,2,3"] * 11], [(2, "file")]),
+        (['2025-01,"1,2,3', "2025-02,1,2,3", '2025-03,"1",2,3'], [(2, "file")]),
+        (["2025-01,1,2,3", '2025-02,1,"2\n0",3'], [(3, "burn")]),
+        (["2025-01,1,2,3", '2025-02,"1\r\n",2,"3\n"'], [(3, "revenue"), (3, "cash")]),
+        (['2025-01,1,2,3,,"a\nb"'], [(2, "column F")]),
+    ],
+    ids=["open quote", "quote closed later", "line break", "two line breaks", "outside the table"],
+)
+def test_a_csv_quoting_error_is_reported_where_it_starts(rows, places):
+    assert rejected(lines(KPI_HEADER, *rows), KPI) == places
+
+
+def corrupted(data, part):
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        start = book.getinfo(part).header_offset + 30 + len(part)
+    return data[:start] + b"\xff" * 20 + data[start + 20 :]
+
+
+def test_a_damaged_workbook_is_rejected():
+    book = kpi_book(None)
+    unknown_style = patched(book, SHEET, b'<c r="D2"', b'<c r="D2" s="99"')
+    unknown_string = patched(book, SHEET, b'<c r="D2" t="n"', b'<c r="D2" t="s"')
+    for data in (unknown_style, unknown_string, corrupted(book, SHEET), book[: len(book) // 2]):
+        assert rejected(data, KPI, suffix=".xlsx") == [(1, "file")]
+
+
 def test_a_byte_order_mark_and_empty_lines_at_the_end_are_fine():
     data = b"\xef\xbb\xbf" + lines(KPI_HEADER, "2025-01,1,2,3", ",,,", "")
     assert len(parse(data, KPI).months) == 1
@@ -352,6 +672,22 @@ def test_a_rejected_sheet_stores_nothing_and_keeps_the_older_one(tmp_path):
     assert len(get_kpi_series(deps.store, "acme").months) == 3
 
 
+def test_an_empty_kpi_sheet_never_replaces_a_stored_series(tmp_path):
+    deps = make_deps(tmp_path)
+    empty = upload(deps, "empty.csv", lines(KPI_HEADER))
+    for _ in range(2):
+        first = load(deps, empty)
+        assert (first["status"], first["rows"], first["too_short_to_forecast"]) == ("ok", 0, True)
+    assert get_kpi_series(deps.store, "acme").months == ()
+    load(deps, upload(deps, "good.csv", lines(KPI_HEADER, *months(3))))
+    again = load(deps, empty)
+    assert again["status"] == "rejected"
+    assert [(e["row"], e["column"]) for e in again["errors"]] == [(2, "month")]
+    assert len(get_kpi_series(deps.store, "acme").months) == 3
+    other = call(deps, "load_company_data", path=empty, company_id="other", kind="kpi")
+    assert other.structured_content["status"] == "ok"
+
+
 def test_the_tool_suggests_a_mapping_and_loads_once_it_is_sent_back(tmp_path):
     deps = make_deps(tmp_path)
     path = upload(deps, "c.csv", lines(SHAREHOLDER, COMMON))
@@ -404,3 +740,14 @@ def test_nothing_is_stored_when_the_policy_service_is_down(tmp_path):
     ask = {"path": path, "company_id": "acme", "kind": "kpi"}
     assert "Policy service unavailable" in refusal(deps, "load_company_data", **ask)
     assert get_kpi_series(deps.store, "acme") is None
+
+
+def test_a_huge_file_is_refused_without_reading_all_of_it(tmp_path):
+    deps = make_deps(tmp_path)
+    path = upload(deps, "k.csv", b"month")
+    with open(path, "r+b") as file:
+        file.truncate(200_000_000)
+    results = []
+    assert peak_megabytes(lambda: results.append(load(deps, path))) < 50
+    assert results[0]["status"] == "rejected"
+    assert [(e["row"], e["column"]) for e in results[0]["errors"]] == [(1, "file")]

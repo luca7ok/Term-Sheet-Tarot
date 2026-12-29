@@ -1,14 +1,17 @@
+import contextlib
 import csv
 import importlib
 import io
 import re
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+import zlib
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from difflib import get_close_matches
 from enum import StrEnum
-from typing import NamedTuple
+from itertools import chain, product
+from typing import Any, NamedTuple
+from xml.parsers import expat
 
 from pydantic import ValidationError
 
@@ -29,7 +32,18 @@ MAX_FILE_BYTES = 5_000_000
 MAX_UNPACKED_BYTES = 30_000_000
 MAX_ROWS = 5000
 MAX_COLUMNS = 50
+MAX_SHEETS = 20
+MAX_ELEMENTS = 2_000_000
+MAX_DETAILS = 100_000
 NONE = "none"
+
+_CHUNK_BYTES = 65_536
+_LAST_SHEET_ROW = 1_048_576
+_SHEET_NAMESPACE = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_CELL_TAGS = frozenset({"row", "c", "v", "f", "is", "t"})
+_MOST_CHILDREN = {"row": MAX_COLUMNS + 1, "c": 8, "v": 0, "f": 0, "t": 0, "is": 1000, "si": 1000}
+_UNREADABLE = "the file is not a readable XLSX workbook"
+_TOO_MANY_CELLS = f"use at most {MAX_ROWS} rows and {MAX_COLUMNS} columns"
 
 
 class CompanyDataKind(StrEnum):
@@ -95,6 +109,20 @@ def _file_error(message: str, row: int = 1) -> CompanyDataRejected:
     return CompanyDataRejected([RowError(row=row, column="file", message=message)])
 
 
+def _line_break_error(grid: Grid, record: Sequence[str]) -> CompanyDataRejected:
+    message = "a cell holds a line break"
+    if not grid:
+        return _file_error(message)
+    header = grid[0]
+    errors = []
+    for at, cell in enumerate(record):
+        if "\n" in cell or "\r" in cell:
+            name = str(header[at]).strip() if at < len(header) else ""
+            column = _short(name) if name else _column_place(at + 1)
+            errors.append(RowError(row=len(grid) + 1, column=column, message=message))
+    return CompanyDataRejected(errors)
+
+
 def _read_csv(data: bytes) -> Grid:
     try:
         text = data.decode("utf-8-sig")
@@ -105,10 +133,10 @@ def _read_csv(data: bytes) -> Grid:
     try:
         for record in reader:
             if reader.line_num != len(grid) + 1:
-                raise _file_error("a cell holds a line break", len(grid) + 1)
+                raise _line_break_error(grid, record)
             grid.append(list(record))
     except csv.Error as error:
-        raise _file_error(f"not valid CSV: {error}", max(reader.line_num, 1)) from error
+        raise _file_error(f"not valid CSV: {error}", len(grid) + 1) from error
     return grid
 
 
@@ -127,47 +155,164 @@ def _cell_text(value: object, kind: str, is_formula: bool) -> Cell:
     return str(value)
 
 
-def _read_xlsx(data: bytes) -> Grid:
-    load_workbook = importlib.import_module("openpyxl").load_workbook
+class _WorkbookScan:
+    def __init__(self) -> None:
+        self.merged: dict[str, list[str]] = {}
+        self.formulas: dict[str, set[tuple[int, int]]] = {}
+        self._place = importlib.import_module("openpyxl.utils").coordinate_to_tuple
+        self._elements = 0
+        self._details = 0
+        self._sheets = 0
+        self._row = 0
+        self._column = 0
+        self._part = ""
+        self._room = [MAX_ELEMENTS]
+
+    def read(self, archive: zipfile.ZipFile) -> None:
+        parts = archive.infolist()
+        if sum(part.file_size for part in parts) > MAX_UNPACKED_BYTES:
+            raise _file_error("the workbook is too large")
+        for part in parts:
+            if part.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise _file_error(_UNREADABLE)
+            self._part = part.filename
+            self.merged[self._part], self.formulas[self._part] = [], set()
+            self._row = self._column = 0
+            self._room = [MAX_ELEMENTS]
+            parser = expat.ParserCreate(namespace_separator=" ")
+            parser.StartElementHandler = self._start
+            parser.EndElementHandler = self._end
+            parser.StartDoctypeDeclHandler = self._doctype
+            read = 0
+            with archive.open(part) as content, contextlib.suppress(expat.ExpatError):
+                while chunk := content.read(_CHUNK_BYTES):
+                    parser.Parse(chunk, False)
+                    read += len(chunk)
+                    if read - parser.CurrentByteIndex > _CHUNK_BYTES:
+                        raise _file_error("the workbook is too large")
+
+    def _doctype(self, *_: object) -> None:
+        raise _file_error(_UNREADABLE)
+
+    def _end(self, _: str) -> None:
+        self._room.pop()
+
+    def _start(self, name: str, attributes: dict[str, str]) -> None:
+        namespace, _, tag = name.rpartition(" ")
+        if namespace != _SHEET_NAMESPACE:
+            tag = ""
+        self._elements += 1 + len(attributes)
+        self._details += tag not in _CELL_TAGS
+        self._sheets += tag == "sheet"
+        self._room[-1] -= 1
+        if self._elements > MAX_ELEMENTS or self._details > MAX_DETAILS or self._room[-1] < 0:
+            raise _file_error("the workbook is too large")
+        if self._sheets > MAX_SHEETS:
+            raise _file_error(f"the workbook has more than {MAX_SHEETS} sheets: keep only one")
+        self._room.append(_MOST_CHILDREN.get(tag, MAX_ELEMENTS))
+        if tag == "sheetData":
+            self._row = 0
+        elif tag == "row":
+            self._start_row(attributes)
+        elif tag == "c" and self._row:
+            self._start_cell(attributes)
+        elif tag == "f" and self._row:
+            self.formulas[self._part].add((self._row, self._column))
+        elif tag == "mergeCell":
+            self.merged[self._part].append(attributes["ref"])
+
+    def _start_row(self, attributes: dict[str, str]) -> None:
+        row = int(attributes.get("r", self._row + 1))
+        if not self._row < row <= _LAST_SHEET_ROW:
+            raise _file_error(_UNREADABLE)
+        self._row, self._column = row, 0
+
+    def _start_cell(self, attributes: dict[str, str]) -> None:
+        row, column = self._row, self._column + 1
+        if "r" in attributes:
+            row, column = self._place(attributes["r"])
+        if row != self._row or column <= self._column:
+            raise _file_error(_UNREADABLE)
+        if row > MAX_ROWS + 1 or column > MAX_COLUMNS:
+            raise _file_error(_TOO_MANY_CELLS)
+        self._column = column
+
+
+def _blank_merged(grid: Grid, ranges: Sequence[str]) -> None:
+    boundaries = importlib.import_module("openpyxl.utils").range_boundaries
+    area = 0
+    for merged in ranges:
+        left, top, right, bottom = boundaries(merged)
+        rows = range(top, min(bottom, len(grid)) + 1)
+        columns = range(left, min(right, MAX_COLUMNS) + 1)
+        area += len(rows) * len(columns)
+        if area > (MAX_ROWS + 1) * MAX_COLUMNS:
+            raise _file_error(_UNREADABLE)
+        for row, column in product(rows, columns):
+            if (row, column) != (top, left):
+                grid[row - 1][column - 1] = ""
+
+
+def _has_known_style(cell: Any) -> bool:
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED_BYTES:
-                raise _file_error("the workbook is too large")
-        formulas = load_workbook(io.BytesIO(data))
-        values = load_workbook(io.BytesIO(data), data_only=True)
+        return cell.value is None or cell.style_array is not None
+    except IndexError:
+        return False
+
+
+def _sheet_grid(sheet: Any, formulas: Collection[tuple[int, int]]) -> Grid:
+    rows = list(sheet.iter_rows(max_row=MAX_ROWS + 1, max_col=MAX_COLUMNS))
+    if not all(map(_has_known_style, chain(*rows))):
+        raise _file_error(_UNREADABLE)
+    return [
+        [
+            _cell_text(cell.value, cell.data_type, (row, column) in formulas)
+            for column, cell in enumerate(cells, 1)
+        ]
+        for row, cells in enumerate(rows, 1)
+    ]
+
+
+def _workbook_grid(data: bytes) -> Grid:
+    scan = _WorkbookScan()
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        scan.read(archive)
+    load_workbook = importlib.import_module("openpyxl").load_workbook
+    book = load_workbook(io.BytesIO(data), read_only=True, keep_links=False, data_only=True)
+    used: list[Grid] = []
+    for sheet in book.worksheets:
+        part = sheet._worksheet_path
+        grid = _sheet_grid(sheet, scan.formulas[part])
+        if any(cell != "" for row in grid for cell in row):
+            _blank_merged(grid, scan.merged[part])
+            while grid[0] and _is_blank(grid[0][-1]):
+                grid[0].pop()
+            used.append(grid)
+    if len(used) > 1:
+        raise _file_error(f"the workbook has {len(used)} sheets with data: keep only one")
+    letters = sum(len(cell) for row in chain(*used) for cell in row if isinstance(cell, str))
+    if letters > MAX_FILE_BYTES:
+        raise _file_error("the workbook is too large")
+    return used[0] if used else []
+
+
+def _read_xlsx(data: bytes) -> Grid:
+    try:
+        return _workbook_grid(data)
+    except CompanyDataRejected:
+        raise
     except (
         zipfile.BadZipFile,
-        KeyError,
+        zlib.error,
+        LookupError,
         TypeError,
         ValueError,
         SyntaxError,
+        OSError,
+        EOFError,
+        RuntimeError,
     ) as error:
-        if isinstance(error, CompanyDataRejected):
-            raise
-        raise _file_error("the file is not a readable XLSX workbook") from error
-    if any(s.max_row > MAX_ROWS + 1 or s.max_column > MAX_COLUMNS for s in formulas.worksheets):
-        raise _file_error(f"use at most {MAX_ROWS} rows and {MAX_COLUMNS} columns")
-    used = [
-        sheet.title
-        for sheet in formulas.worksheets
-        if any(cell.value is not None for row in sheet.iter_rows() for cell in row)
-    ]
-    if len(used) > 1:
-        raise _file_error(f"the workbook has {len(used)} sheets with data: keep only one")
-    if not used:
-        return []
-    formula_sheet, value_sheet = formulas[used[0]], values[used[0]]
-    return [
-        [
-            _cell_text(value.value, value.data_type, formula.data_type == "f")
-            for formula, value in zip(formula_row, value_row, strict=False)
-        ]
-        for formula_row, value_row in zip(
-            formula_sheet.iter_rows(),
-            value_sheet.iter_rows(max_row=formula_sheet.max_row, max_col=formula_sheet.max_column),
-            strict=True,
-        )
-    ]
+        raise _file_error(_UNREADABLE) from error
 
 
 def _column_place(number: int) -> str:
@@ -196,7 +341,7 @@ def read_grid(data: bytes, suffix: str) -> Grid:
     if not grid:
         raise _file_error("the file is empty")
     if len(grid) > MAX_ROWS + 1 or max(map(len, grid)) > MAX_COLUMNS:
-        raise _file_error(f"use at most {MAX_ROWS} rows and {MAX_COLUMNS} columns")
+        raise _file_error(_TOO_MANY_CELLS)
     return grid
 
 
@@ -211,8 +356,7 @@ def _suggest(missing: Sequence[str], unknown: Sequence[str]) -> dict[str, str]:
     suggested: dict[str, str] = {}
     for column in unknown:
         plain = re.sub(r"[^a-z0-9]+", "_", column.lower()).strip("_")
-        close = get_close_matches(plain, left, n=1, cutoff=0.75)
-        wanted = plain if plain in left else _ALIASES.get(plain) or (close[0] if close else None)
+        wanted = plain if plain in left else _ALIASES.get(plain)
         if wanted in left:
             suggested[column] = wanted
             left.remove(wanted)
@@ -233,6 +377,9 @@ def _columns(
     for target in mapping.values():
         if mapped.count(target) > 1:
             raise MappingRejected(f"two columns would become {target!r}")
+    for source in mapping:
+        if source in wanted:
+            raise MappingRejected(f"{source!r} already has a template name")
     errors: list[RowError] = []
     unknown: list[str] = []
     columns: list[str | None] = []
@@ -257,13 +404,13 @@ def _short(text: str) -> str:
 
 
 def _number(text: str) -> Decimal:
-    if not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", text):
+    if not re.fullmatch(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?", text):
         raise ValueError("write a plain number, such as 1250000.50")
     return Decimal(text)
 
 
 def _whole(text: str) -> int:
-    if not re.fullmatch(r"-?[0-9]{1,18}", text):
+    if not re.fullmatch(r"-?(0|[1-9][0-9]{0,17})", text):
         raise ValueError("write a whole number, such as 1000000")
     return int(text)
 
@@ -374,7 +521,11 @@ def _class_errors(rows: Sequence[tuple[int, CapTableRow]]) -> list[RowError]:
     first: dict[str, tuple[int, CapTableRow]] = {}
     errors: list[RowError] = []
     for number, row in rows:
-        first_number, same_class = first.setdefault(row.share_class, (number, row))
+        name = row.share_class.strip().casefold()
+        first_number, same_class = first.setdefault(name, (number, row))
+        if row.share_class != same_class.share_class:
+            message = f"row {first_number} writes this class as {_short(same_class.share_class)!r}"
+            errors.append(RowError(row=number, column="share_class", message=message))
         errors += [
             RowError(row=number, column=column, message=f"row {first_number} has another value")
             for column, value, wanted in zip(
@@ -386,24 +537,28 @@ def _class_errors(rows: Sequence[tuple[int, CapTableRow]]) -> list[RowError]:
 
 
 def _month_errors(months: Sequence[tuple[int, str | None]]) -> list[RowError]:
-    seen: dict[str, int] = {}
+    seen: dict[int, int] = {}
     errors: list[RowError] = []
     before: str | None = None
     for row, month in months:
-        if month is not None:
-            message = None
-            if month in seen:
-                message = f"{month} is already in row {seen[month]}"
-            elif before is not None and month_index(month) < month_index(before):
-                message = f"{month} is out of order after {before}"
-            elif before is not None and month_index(month) > month_index(before) + 1:
-                following = month_index(before) + 1
-                gap = f"{following // 12:04d}-{following % 12 + 1:02d}"
-                message = f"{gap} is missing before {month}"
-            if message:
-                errors.append(RowError(row=row, column="month", message=message))
-            seen.setdefault(month, row)
-        before = month
+        if month is None:
+            before = None
+            continue
+        index = month_index(month)
+        start = month_index(before) if before is not None else index
+        missing = next((at for at in range(start + 1, index) if at not in seen), None)
+        message = None
+        if index in seen:
+            message = f"{month} is already in row {seen[index]}"
+        elif index < start:
+            message = f"{month} is out of order after {before}"
+        elif missing is not None:
+            message = f"{missing // 12:04d}-{missing % 12 + 1:02d} is missing before {month}"
+        if message:
+            errors.append(RowError(row=row, column="month", message=message))
+        if index not in seen:
+            seen[index] = row
+            before = month
     return errors
 
 
@@ -456,6 +611,11 @@ TABLE = (
 def put_company_data(
     store: Store, data: CapTable | KpiSeries, *, file_name: str, content: bytes
 ) -> None:
+    if isinstance(data, KpiSeries) and not data.months:
+        stored = get_kpi_series(store, data.company_id)
+        if stored and stored.months:
+            message = f"the sheet has no months: the {len(stored.months)} stored months were kept"
+            raise CompanyDataRejected([RowError(row=2, column="month", message=message)])
     kind = CompanyDataKind.cap_table if isinstance(data, CapTable) else CompanyDataKind.kpi
     with store.db:
         store.db.execute(TABLE)

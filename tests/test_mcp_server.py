@@ -93,6 +93,7 @@ def test_tools_listed(tmp_path):
             "simulate_payout",
             "load_company_data",
             "delete_document",
+            "forecast_market",
         }
 
     session(tmp_path, body)
