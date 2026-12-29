@@ -2,14 +2,18 @@ import base64
 import html
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from tarot.schemas import Page, PageEngine, Span, Status
+from tarot.schemas.extraction import ExtractedClause
+
 DEFAULT_URL = "http://localhost:8080"
 TIMEOUT_SECONDS = 300
 IMAGE_FILE_TYPE = 1
+KEY_NUMBERS = frozenset({"multiple", "participation_cap_multiple", "original_issue_price"})
 
 OcrReader = Callable[[bytes], str]
 
@@ -80,3 +84,28 @@ def read_page(png: bytes, http: httpx.Client | None = None) -> str:
         )
     pages = reply.result.layout_parsing_results
     return markdown_to_text("\n\n".join(page.markdown.text for page in pages))
+
+
+def _overlaps(one: Span, other: Span) -> bool:
+    return one.start < other.end and other.start < one.end
+
+
+def review_ocr_numbers(
+    clause: ExtractedClause, pages: Sequence[Page]
+) -> tuple[ExtractedClause, tuple[str, ...]]:
+    scanned = [
+        page.span
+        for page in pages
+        if page.engine is PageEngine.paddleocr_vl and page.span is not None
+    ]
+    read_once = sorted(
+        name
+        for name, evidence in clause.evidence.items()
+        if name in KEY_NUMBERS and any(_overlaps(evidence.span, page) for page in scanned)
+    )
+    if not read_once:
+        return clause, ()
+    note = f"Check by hand: {', '.join(read_once)} read from a scanned page by one OCR reader only"
+    if clause.status is not Status.ok:
+        return clause, (note,)
+    return clause.model_copy(update={"status": Status.needs_review}), (note,)

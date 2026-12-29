@@ -9,11 +9,16 @@ import pytest
 from pydantic import ValidationError
 from test_mcp_server import make_deps, snapshot
 from test_parse_documents import ingest
+from test_slice import quoted
 
+from tarot import traces
 from tarot.ingest.chunk import chunk
-from tarot.ingest.ocr import OcrServiceError, markdown_to_text, read_page
+from tarot.ingest.ocr import OcrServiceError, markdown_to_text, read_page, review_ocr_numbers
 from tarot.ingest.parse import PAGE_IMAGE_FOLDER, page_spans
-from tarot.schemas import ChunkingVariant, Document, Page, PageEngine, Span
+from tarot.llm import LlmClient
+from tarot.schemas import ChunkingVariant, Document, Page, PageEngine, Span, Status
+from tarot.schemas.extraction import ClauseSpan, Evidence, ExtractedClause
+from tarot.slice.run import run_slice
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MIXED = (FIXTURES / "ocr_pages.pdf").read_bytes()
@@ -25,6 +30,7 @@ SCANNED_PAGE = (
 )
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 OCR_URL = "http://ocr.test"
+READ_ONCE = "Check by hand: multiple read from a scanned page by one OCR reader only"
 HASH = "a" * 64
 
 
@@ -335,3 +341,132 @@ def test_page_spans(pages, text, spans):
 def test_page_spans_refuses_text_that_is_not_its_pages(pages, text):
     with pytest.raises(ValueError, match="does not hold exactly the characters of its pages"):
         page_spans(pages, text)
+
+
+DOCUMENT = "Series A receives two times the price, and the cap is three times."
+
+
+def clause(status=Status.ok, **quotes):
+    evidence = {}
+    for name, quote in quotes.items():
+        start = DOCUMENT.index(quote)
+        evidence[name] = Evidence(quote=quote, span=Span(start=start, end=start + len(quote)))
+    values = {"multiple": 2.0, "participating": True, "participation_cap_multiple": 3.0}
+    return ExtractedClause(
+        document_id="d",
+        clause_id="d/lp/1",
+        series="Series A",
+        status=status,
+        spans=(ClauseSpan(start=0, end=len(DOCUMENT), chunk_id="c1"),),
+        attributes={name: values[name] for name in quotes},
+        evidence=evidence,
+    )
+
+
+END = len(DOCUMENT)
+TWO = DOCUMENT.index("two times")
+AFTER_TWO = TWO + len("two times")
+
+
+def split_at(cut, *, scanned_first):
+    if scanned_first:
+        return scanned(1, 0, cut), page(2, start=cut, end=END)
+    return page(1, start=0, end=cut), scanned(2, cut, END)
+
+
+@pytest.mark.parametrize(
+    ("pages", "status"),
+    [
+        ((scanned(1, 0, END),), Status.needs_review),
+        (split_at(TWO, scanned_first=False), Status.needs_review),
+        (split_at(AFTER_TWO - 1, scanned_first=False), Status.needs_review),
+        (split_at(TWO + 1, scanned_first=True), Status.needs_review),
+        (split_at(AFTER_TWO, scanned_first=True), Status.needs_review),
+    ],
+)
+def test_a_key_number_touching_an_ocr_page_needs_review(pages, status):
+    reviewed, notes = review_ocr_numbers(clause(multiple="two times"), pages)
+    assert reviewed.status is status
+    assert notes == (READ_ONCE,)
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        (page(1, start=0, end=END),),
+        split_at(AFTER_TWO, scanned_first=False),
+        split_at(TWO, scanned_first=True),
+        (),
+    ],
+)
+def test_the_same_key_number_from_a_digital_page_is_ok(pages):
+    digital = clause(multiple="two times")
+    assert review_ocr_numbers(digital, pages) == (digital, ())
+
+
+def test_only_key_numbers_on_an_ocr_page_need_review():
+    pages = split_at(AFTER_TWO, scanned_first=False)
+    plain = clause(multiple="two times", participating="two times the price")
+    capped = clause(multiple="two times", participation_cap_multiple="three times")
+
+    assert review_ocr_numbers(plain, pages) == (plain, ())
+    reviewed, notes = review_ocr_numbers(capped, pages)
+    assert reviewed.status is Status.needs_review
+    assert notes == (
+        "Check by hand: participation_cap_multiple read from a scanned page by one OCR reader only",
+    )
+
+
+def test_a_clause_already_in_doubt_keeps_its_status_and_gets_the_note():
+    doubtful = clause(Status.needs_review, multiple="two times")
+    assert review_ocr_numbers(doubtful, (scanned(1, 0, END),)) == (doubtful, (READ_ONCE,))
+
+
+def fake_model(replies):
+    def handler(request: httpx.Request) -> httpx.Response:
+        block = json.loads(request.content)["messages"][1]["content"]
+        reply = next((r for marker, r in replies.items() if marker in block), {})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+
+    return LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+SERIES_A = {
+    "series": "Series A",
+    "multiple": quoted(1, "one times"),
+    "participating": quoted(False, "and no more"),
+}
+SERIES_B = {"series": "Series B", "multiple": quoted(2, "two times")}
+
+
+def test_a_clause_crossing_onto_a_scanned_page_is_read_once_and_only_ocr_numbers_wait(tmp_path):
+    deps = deps_with(tmp_path, FakeOcr())
+    ingest(tmp_path, deps, "mixed.pdf", MIXED)
+    client = fake_model({"Series B Preferred receive": SERIES_B, "Series A Preferred": SERIES_A})
+
+    readings = run_slice("mine", "r1", deps, client, deal=None, runs=deps.runs)
+
+    parsed = stored(deps)
+    first, scanned_page, _ = parsed.document.pages
+    series_a, series_b = readings
+    assert [r.clause.series for r in readings] == ["Series A", "Series B"]
+    (span,) = series_a.clause.spans
+    assert span.start < first.span.end and span.end > scanned_page.span.start
+    assert (
+        "receive one times the original issue price\nbefore any payment"
+        in parsed.text[span.start : span.end]
+    )
+    assert series_a.status is Status.ok
+    assert series_a.sheet is not None
+    assert series_b.status is Status.needs_review
+    assert series_b.sheet is None
+    assert READ_ONCE in series_b.notes
+    extracted = {
+        record.clause_id: record.status
+        for record in traces.read("r1", deps.runs)
+        if record.step == "extract"
+    }
+    assert extracted == {
+        series_a.clause.clause_id: Status.ok,
+        series_b.clause.clause_id: Status.needs_review,
+    }
