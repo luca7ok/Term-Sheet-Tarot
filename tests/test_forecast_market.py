@@ -138,6 +138,27 @@ def test_a_bad_cell_is_rejected_with_its_row_and_column(tmp_path, bad, column):
     assert rejected(path) == [(3, column)]
 
 
+def year(**cells):
+    return [row(f"2024-Q{number}", **cells) for number in range(1, 5)]
+
+
+@pytest.mark.parametrize("value", ["100.01", "1775"])
+def test_a_percent_above_100_is_rejected(tmp_path, value):
+    path = write(tmp_path, *year(), row(value=value))
+    assert rejected(path) == [(6, "value")]
+
+
+def test_a_percent_above_100_is_listed_beside_the_other_errors_of_its_row(tmp_path):
+    path = write(tmp_path, *year(), row("2025Q1", value="1775"))
+    assert rejected(path) == [(6, "quarter"), (6, "value")]
+
+
+@pytest.mark.parametrize(("value", "unit"), [("100", "percent"), ("1775", "usd_millions")])
+def test_a_percent_of_100_and_a_larger_dollar_value_are_accepted(tmp_path, value, unit):
+    path = write(tmp_path, *year(unit=unit), row(value=value, unit=unit))
+    assert load_market_series(path)["down_round_share"].points[-1].value == float(value)
+
+
 def test_every_error_is_listed(tmp_path):
     path = write(tmp_path, row("2025Q1"), row(), row(value="x", unit="y"))
     assert rejected(path) == [(2, "quarter"), (4, "value"), (4, "unit")]

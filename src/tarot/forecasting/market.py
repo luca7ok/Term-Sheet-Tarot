@@ -22,6 +22,7 @@ MODEL = "mistralai/Timestral-209M"
 MODEL_REVISION = "9874d252ab0aae16f7f7c999f98f98d6ad7d8365"
 QUARTERS_PER_YEAR = 4
 MAX_HORIZON = 40
+MAX_PERCENT = 100
 
 Forecaster = Callable[[Sequence[float], int], list[list[float]]]
 
@@ -59,6 +60,12 @@ def _cell_errors(row: int, cells: dict[str, str]) -> list[RowError]:
         for name, (pattern, rule) in _FORMATS.items()
         if not pattern.fullmatch(cells[name])
     ]
+    number = _FORMATS["value"][0].fullmatch(cells["value"])
+    if number and cells["unit"] == "percent" and float(number[0]) > MAX_PERCENT:
+        message = (
+            f"{cells['value']!r}: a percent cannot be above 100, so check the value and the unit"
+        )
+        errors.append(RowError(row=row, column="value", message=message))
     if cells["unit"] not in get_args(Unit):
         message = f"{cells['unit']!r}: use {' or '.join(get_args(Unit))}"
         errors.append(RowError(row=row, column="unit", message=message))
