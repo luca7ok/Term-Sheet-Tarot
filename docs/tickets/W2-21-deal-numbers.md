@@ -1,6 +1,6 @@
 # W2-21: Extract deal numbers and list what is missing
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** The system reads the company name, round, series, invested amount, valuation, share price and share counts from the term sheet, each with its quote. It returns one list of what is missing for the user to fill in.
 
