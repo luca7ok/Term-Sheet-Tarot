@@ -8,21 +8,24 @@ import re
 import sqlite3
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Literal, Self
 from xml.etree import ElementTree
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
+from tarot.ingest.ocr import OcrReader, OcrServiceError
 from tarot.ontology.clauses import HEADINGS
 from tarot.schemas import (
     Document,
     DocumentSource,
     EdgarMetadata,
     FileType,
+    Page,
+    PageEngine,
     Span,
     TarotModel,
     sha256_hex,
@@ -30,7 +33,7 @@ from tarot.schemas import (
 
 DB_PATH = Path("data/tarot.db")
 PARSER_VERSION = "stdlib-regex-3"  # bump when parsing output changes, forces a re-parse
-PDF_PARSER_VERSION = "pdfium-1"
+PDF_PARSER_VERSION = "pdfium-2"
 DOCX_PARSER_VERSION = "docling-1"
 FILE_TYPES = {
     ".htm": FileType.HTML,
@@ -42,6 +45,9 @@ SCAN_FOOTER_MAX_CHARS = 300
 DOCX_MAX_BYTES = 100_000_000
 WORD_XML_MAX_BYTES = 20_000_000
 SCAN_MIN_IMAGE_SHARE = 0.5
+OCR_DPI = 200
+PAGE_IMAGE_FOLDER = "pages"
+PDF_POINTS_PER_INCH = 72
 FOOTNOTE_MIN_RISE = 0.1
 NEXT_LINE_MIN_RISE = 1.0
 SUPERSCRIPT_HEIGHT = 1000
@@ -118,6 +124,7 @@ class ParsedDocument(TarotModel):
     document: Document
     text: str
     headings: tuple[Heading, ...] = ()
+    page_images: dict[int, bytes] = Field(default_factory=dict, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def _headings_inside_text(self) -> Self:
@@ -473,17 +480,48 @@ def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
     return pages
 
 
-def _pdf_text(raw: bytes) -> str:
+def _render_pages(raw: bytes, numbers: list[int]) -> dict[int, bytes]:
+    pdfium = _import_extra("pypdfium2")
+    images: dict[int, bytes] = {}
+    with pdfium.PdfDocument(raw) as pdf:
+        for number in numbers:
+            bitmap = pdf[number - 1].render(scale=OCR_DPI / PDF_POINTS_PER_INCH, grayscale=True)
+            png = io.BytesIO()
+            bitmap.to_pil().save(png, format="PNG")
+            images[number] = png.getvalue()
+    return images
+
+
+def _read_by_ocr(ocr: OcrReader, number: int, png: bytes) -> str:
+    try:
+        text = ocr(png)
+    except OcrServiceError as error:
+        raise DocumentRejected(f"page {number} could not be read: {error}") from error
+    if not any(map(_visible, text)):
+        raise DocumentRejected(f"page {number} is scanned, but OCR found no text on it")
+    return text
+
+
+ReadPages = list[tuple[PageEngine, str]]
+
+
+def _pdf_text(raw: bytes, ocr: OcrReader | None) -> tuple[str, ReadPages, dict[int, bytes]]:
     pages = _pdf_pages(raw)
-    scanned = [str(n) for n, (kind, _) in enumerate(pages, 1) if kind == "scanned"]
+    scanned = [n for n, (kind, _) in enumerate(pages, 1) if kind == "scanned"]
+    read: ReadPages = [(PageEngine.pdfium, page) for _, page in pages]
+    images: dict[int, bytes] = {}
     if scanned:
-        noun, verb = ("page", "is") if len(scanned) == 1 else ("pages", "are")
-        raise DocumentRejected(
-            f"{noun} {', '.join(scanned)} {verb} scanned and {verb} not supported yet"
-        )
-    text = "\n".join(page for _, page in pages).replace("\r\n", "\n")
+        if ocr is None:
+            noun, verb = ("page", "is") if len(scanned) == 1 else ("pages", "are")
+            raise DocumentRejected(
+                f"{noun} {', '.join(map(str, scanned))} {verb} scanned and {verb} not supported yet"
+            )
+        images = _render_pages(raw, scanned)
+        for number, png in images.items():
+            read[number - 1] = (PageEngine.paddleocr_vl, _read_by_ocr(ocr, number, png))
+    text = "\n".join(page for _, page in read).replace("\r\n", "\n")
     text = HYPHEN_BEFORE_CLAUSE_RE.sub("-\n", text).replace("\x02", "-")
-    return SPLIT_HEADING_RE.sub(r"\1 ", _normalize(CONTROL_RE.sub(" ", text)))
+    return SPLIT_HEADING_RE.sub(r"\1 ", _normalize(CONTROL_RE.sub(" ", text))), read, images
 
 
 def _docx_text(raw: bytes) -> str:
@@ -493,12 +531,41 @@ def _docx_text(raw: bytes) -> str:
     return text
 
 
-def _document_text(raw: bytes, file_type: FileType) -> str:
+def _document_text(
+    raw: bytes, file_type: FileType, ocr: OcrReader | None
+) -> tuple[str, ReadPages, dict[int, bytes]]:
     _check_file(raw, file_type)
-    text = _pdf_text(raw) if file_type is FileType.PDF else _docx_text(raw)
+    if file_type is FileType.PDF:
+        text, read, images = _pdf_text(raw, ocr)
+    else:
+        text, read, images = _docx_text(raw), [], {}
     if not text.strip():
         raise DocumentRejected("contains no text")
-    return text
+    return text, read, images
+
+
+def _visible(char: str) -> bool:
+    return char == "\x02" or not (char.isspace() or CONTROL_RE.match(char))
+
+
+def page_spans(page_texts: Sequence[str], text: str) -> list[Span | None]:
+    if not page_texts:
+        return []
+    counts = [sum(map(_visible, page)) for page in page_texts]
+    positions = [i for i, char in enumerate(text) if not char.isspace()]
+    if len(positions) != sum(counts):
+        raise ValueError("the merged text does not hold exactly the characters of its pages")
+    spans: list[Span | None] = []
+    first = 0
+    for count in counts:
+        last = first + count - 1
+        spans.append(Span(start=positions[first], end=positions[last] + 1) if count else None)
+        first += count
+    return spans
+
+
+def page_image_name(content_hash: str, number: int) -> str:
+    return f"{content_hash}-page-{number}.png"
 
 
 def parse_file(
@@ -508,11 +575,14 @@ def parse_file(
     edgar: EdgarMetadata | None = None,
     *,
     kind: str | None = None,
+    ocr: OcrReader | None = None,
 ) -> ParsedDocument:
     raw = Path(path).read_bytes()
     file_type = _file_type(path)
+    read: ReadPages = []
+    images: dict[int, bytes] = {}
     if file_type in (FileType.PDF, FileType.DOCX):
-        text = _document_text(raw, file_type)
+        text, read, images = _document_text(raw, file_type, ocr)
     else:
         try:
             text = raw.decode("utf-8")
@@ -523,15 +593,27 @@ def parse_file(
         stripper.feed(text)
         text = unescape("".join(stripper.parts))
     text = _normalize(text)
+    content_hash = sha256_hex(raw)
+    spans = page_spans([page for _, page in read], text)
+    pages = tuple(
+        Page(
+            number=number,
+            engine=engine,
+            span=span,
+            image=page_image_name(content_hash, number) if number in images else None,
+        )
+        for number, ((engine, _), span) in enumerate(zip(read, spans, strict=True), 1)
+    )
     doc = Document(
         document_id=document_id,
         source=source,
         file_type=file_type,
-        content_hash=sha256_hex(raw),
+        content_hash=content_hash,
         edgar=edgar,
         kind=kind,
+        pages=pages,
     )
-    return ParsedDocument(document=doc, text=text, headings=find_headings(text))
+    return ParsedDocument(document=doc, text=text, headings=find_headings(text), page_images=images)
 
 
 def _parser_version(file_type: str) -> str:
@@ -595,6 +677,7 @@ def load_or_parse(
     edgar: EdgarMetadata | None = None,
     *,
     kind: str | None = None,
+    ocr: OcrReader | None = None,
 ) -> tuple[ParsedDocument, bool]:
     cached = store.get(document_id)
     if (
@@ -604,7 +687,7 @@ def load_or_parse(
         and cached.document.content_hash == sha256_hex(Path(path).read_bytes())
     ):
         return cached, True
-    return parse_file(path, document_id, source, edgar, kind=kind), False
+    return parse_file(path, document_id, source, edgar, kind=kind, ocr=ocr), False
 
 
 def parse_and_store(
