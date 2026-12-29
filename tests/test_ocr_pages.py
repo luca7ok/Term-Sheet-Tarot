@@ -1,23 +1,40 @@
 import base64
 import dataclasses
 import json
+import sys
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
+import numpy as np
 import pytest
 from pydantic import ValidationError
-from test_mcp_server import make_deps, snapshot
+from test_mcp_server import call, make_deps, snapshot
 from test_parse_documents import ingest
 from test_slice import quoted
 
 from tarot import traces
+from tarot.ingest import parse
 from tarot.ingest.chunk import chunk
 from tarot.ingest.ocr import OcrServiceError, markdown_to_text, read_page, review_ocr_numbers
-from tarot.ingest.parse import PAGE_IMAGE_FOLDER, page_spans
+from tarot.ingest.parse import (
+    OCR_MAX_PAGES,
+    OCR_MAX_PIXELS,
+    PAGE_IMAGE_FOLDER,
+    DocumentRejected,
+    PageImage,
+    page_spans,
+)
 from tarot.llm import LlmClient
 from tarot.schemas import ChunkingVariant, Document, Page, PageEngine, Span, Status
-from tarot.schemas.extraction import ClauseSpan, Evidence, ExtractedClause
+from tarot.schemas.extraction import (
+    ClauseSpan,
+    Evidence,
+    ExtractedClause,
+    LiquidationPreferenceAttributes,
+)
 from tarot.slice.run import run_slice
 
 pytestmark = pytest.mark.usefixtures("pdf_reader")
@@ -31,6 +48,7 @@ SCANNED_PAGE = (
 )
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 OCR_URL = "http://ocr.test"
+RENDER_PAGES = parse._render_pages
 READ_ONCE = "Check by hand: multiple read from a scanned page by one OCR reader only"
 HASH = "a" * 64
 
@@ -321,6 +339,24 @@ def test_read_page_error_never_echoes_the_reply_text(monkeypatch):
         ('<div style="text-align: center;"><img src="imgs/x.jpg" /></div>\nText', "\nText"),
         ("![Figure](imgs/chart.jpg)\nText", "\nText"),
         ("2 * 3 * 4 stays", "2 * 3 * 4 stays"),
+        ("$2.50<sup>1</sup> per share", "$2.50^1 per share"),
+        ("$2.50<sup> 1 </sup> per share", "$2.50^1 per share"),
+        ("H<sub>2</sub>O and the 5<sup>th</sup> year", "H_2O and the 5th year"),
+        ("$1.00<br>2x preference", "$1.00\n2x preference"),
+        ("<p>Cap: 3</p><p>5 years</p>", "Cap: 3\n5 years\n"),
+        ("Cap: 3<div>5 years</div>", "Cap: 3\n5 years\n"),
+        ("<td>2<br/>50</td>", "2\n50 "),
+        ("price is 2.50 $ ^{1} $ per share", "price is 2.50 ^1 per share"),
+        ("receive  $ 1.5x^{2} $ the original", "receive  1.5x^2 the original"),
+        ("the 5^{th} and $5^{th}$ year", "the 5th and 5th year"),
+        ("total of $10^{6}$ shares", "total of 10^6 shares"),
+        (
+            "exceed  $ 1\\frac{1}{2} $ times or  $ 1.5\\times $ cost",
+            "exceed  1 1/2 times or  1.5x cost",
+        ),
+        ("$2.50^{1} per share or $3.00 later", "$2.50^1 per share or $3.00 later"),
+        ("$2.50 and $ 1.5x^{2} $ and $3.00", "$2.50 and 1.5x^2 and $3.00"),
+        (r"\$2.50 or 150\% of it", "$2.50 or 150% of it"),
     ],
 )
 def test_markdown_to_text(markdown, text):
@@ -472,3 +508,168 @@ def test_a_clause_crossing_onto_a_scanned_page_is_read_once_and_only_ocr_numbers
         series_a.clause.clause_id: Status.ok,
         series_b.clause.clause_id: Status.needs_review,
     }
+
+
+class FakePage:
+    def __init__(self, number, size, shade, asked):
+        self.number, self.size, self.shade, self.asked = number, size, shade, asked
+
+    def get_size(self):
+        return self.size
+
+    def render(self, scale, grayscale):
+        width, height = (max(1, round(side * scale)) for side in self.size)
+        self.asked.append((self.number, width * height))
+        if width * height > OCR_MAX_PIXELS * 1.01:
+            raise MemoryError
+        pixels = np.full((800, 800, 1), 255, dtype=np.uint8)
+        pixels[100:120, 100:300] = self.shade
+        return SimpleNamespace(
+            to_pil=lambda: SimpleNamespace(save=lambda file, format: file.write(self.png())),
+            to_numpy=lambda: pixels,
+        )
+
+    def png(self):
+        return PNG_SIGNATURE + b"page %d" % self.number
+
+
+def scanned_pdf(monkeypatch, *pages):
+    asked = []
+    fakes = [FakePage(n, size, shade, asked) for n, (size, shade) in enumerate(pages, 1)]
+    module = SimpleNamespace(PdfDocument=lambda raw: nullcontext(fakes))
+    monkeypatch.setitem(sys.modules, "pypdfium2", module)
+    monkeypatch.setattr(parse, "_render_pages", RENDER_PAGES)
+    return asked
+
+
+LETTER = (612, 792)
+
+
+def test_the_asked_page_is_rendered_and_no_other(monkeypatch):
+    asked = scanned_pdf(monkeypatch, (LETTER, 0), (LETTER, 0), (LETTER, 0))
+    assert parse._render_pages(b"", [2]) == {2: PageImage(PNG_SIGNATURE + b"page 2", True)}
+    assert asked == [(2, 1700 * 2200)]
+
+
+@pytest.mark.parametrize("size", [(1700, 2200), (14400, 14400), (10_000_000, 10_000_000)])
+def test_a_large_page_is_rendered_smaller(monkeypatch, size):
+    asked = scanned_pdf(monkeypatch, (size, 0))
+    parse._render_pages(b"", [1])
+    ((_, pixels),) = asked
+    assert pixels == pytest.approx(OCR_MAX_PIXELS, rel=0.01)
+
+
+@pytest.mark.parametrize("error", [MemoryError(), RuntimeError("pdfium"), OSError("png")])
+def test_a_page_that_cannot_be_rendered_is_named_and_nothing_is_stored(
+    tmp_path, monkeypatch, error
+):
+    def fail(self, scale, grayscale):
+        raise error
+
+    scanned_pdf(monkeypatch, (LETTER, 0), (LETTER, 0))
+    monkeypatch.setattr(FakePage, "render", fail)
+    monkeypatch.setattr(parse, "_pdf_pages", lambda raw: [("text", "A"), ("scanned", "")])
+    deps = deps_with(tmp_path, FakeOcr())
+    refused(tmp_path, deps, "mixed.pdf page 2 could not be turned into an image")
+
+
+def test_an_empty_page_size_is_refused(monkeypatch):
+    scanned_pdf(monkeypatch, ((0, 792), 0))
+    with pytest.raises(DocumentRejected, match="page 1 could not be turned into an image"):
+        parse._render_pages(b"", [1])
+
+
+@pytest.mark.parametrize(("count", "accepted"), [(OCR_MAX_PAGES, True), (OCR_MAX_PAGES + 1, False)])
+def test_the_number_of_scanned_pages_is_limited(monkeypatch, count, accepted):
+    ocr = FakeOcr("text")
+    asked = scanned_pdf(monkeypatch, *[(LETTER, 0)] * count)
+    monkeypatch.setattr(parse, "_pdf_pages", lambda raw: [("scanned", "")] * count)
+    if accepted:
+        parse._pdf_text(b"", ocr)
+        assert len(ocr.images) == count
+        return
+    with pytest.raises(DocumentRejected, match=f"has {count} scanned pages, and at most 100"):
+        parse._pdf_text(b"", ocr)
+    assert asked == [] and ocr.images == []
+
+
+BLANK, FAINT = 255, 235
+
+
+def test_a_blank_scanned_page_is_kept_without_text(tmp_path, monkeypatch):
+    scanned_pdf(monkeypatch, (LETTER, 0), (LETTER, BLANK), (LETTER, 0))
+    monkeypatch.setattr(parse, "_pdf_pages", lambda raw: [("scanned", "")] * 3)
+    texts = iter(["Section 1.1 Dividends. Six", "", "percent."])
+    deps = deps_with(tmp_path, lambda png: next(texts))
+
+    assert not ingest(tmp_path, deps, "mixed.pdf", MIXED).is_error
+
+    first, blank, last = stored(deps).document.pages
+    assert blank == Page(number=2, engine=PageEngine.pdfium)
+    assert {first.engine, last.engine} == {PageEngine.paddleocr_vl}
+    assert len(list((tmp_path / PAGE_IMAGE_FOLDER).iterdir())) == 2
+
+
+def test_a_page_with_faint_ink_and_no_ocr_text_is_refused(tmp_path, monkeypatch):
+    scanned_pdf(monkeypatch, (LETTER, FAINT))
+    monkeypatch.setattr(parse, "_pdf_pages", lambda raw: [("scanned", "")])
+    deps = deps_with(tmp_path, FakeOcr(""))
+    refused(tmp_path, deps, "mixed.pdf page 1 is scanned, but OCR found no text on it")
+
+
+def test_text_found_on_a_page_without_ink_is_kept(monkeypatch):
+    scanned_pdf(monkeypatch, (LETTER, BLANK))
+    monkeypatch.setattr(parse, "_pdf_pages", lambda raw: [("scanned", "")])
+    text, _, images = parse._pdf_text(b"", FakeOcr("two times"))
+    assert (text, list(images)) == ("two times", [1])
+
+
+def test_dust_is_not_ink():
+    pixels = np.full((2200, 1700), 250, dtype=np.uint8)
+    pixels[::17, ::13] = 120
+    assert not parse._has_ink(pixels)
+    pixels[400:404, 300:340] = 30
+    assert parse._has_ink(pixels)
+
+
+def test_the_url_password_is_not_shown(monkeypatch):
+    monkeypatch.setenv("TAROT_OCR_URL", "http://user:p@ss@ocr.test:99")
+    http = httpx.Client(transport=httpx.MockTransport(connection_refused))
+    with pytest.raises(OcrServiceError) as raised:
+        read_page(b"page image", http)
+    assert str(raised.value) == (
+        "OCR request to http://ocr.test:99/layout-parsing failed: connection refused"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "quote"),
+    [
+        ("multiple", "two times"),
+        ("participation_cap_multiple", "three times"),
+        ("original_issue_price", "two times the price"),
+    ],
+)
+def test_each_key_number_is_held(name, quote):
+    start = DOCUMENT.index(quote)
+    evidence = Evidence(quote=quote, span=Span(start=start, end=start + len(quote)))
+    held = clause(multiple="two times").model_copy(
+        update={
+            "attributes": LiquidationPreferenceAttributes.model_validate({name: 2.0}),
+            "evidence": {name: evidence},
+        }
+    )
+    reviewed, _ = review_ocr_numbers(held, (scanned(1, 0, END),))
+    assert reviewed.status is Status.needs_review
+
+
+def test_the_tools_say_why_a_clause_is_held(tmp_path):
+    deps = deps_with(tmp_path, FakeOcr())
+    ingest(tmp_path, deps, "mixed.pdf", MIXED)
+    client = fake_model({"Series B Preferred receive": SERIES_B, "Series A Preferred": SERIES_A})
+    _, held = run_slice("mine", "r1", deps, client, deal=None, runs=deps.runs)
+    asked = {"document_id": "mine", "run_id": "r1", "clause_id": held.clause.clause_id}
+    deal = {"exit_value": "10", "invested": "1", "ownership": "0.1"}
+    for tool, extra in (("score_clause", {}), ("simulate_payout", deal)):
+        result = call(deps, tool, **asked, **extra).structured_content
+        assert (result["status"], result["reason"]) == ("needs_review", READ_ONCE)

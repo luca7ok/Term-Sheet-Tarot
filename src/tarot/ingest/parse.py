@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Sequence
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, NamedTuple, Self
 from xml.etree import ElementTree
 
 from pydantic import Field, model_validator
@@ -46,6 +46,10 @@ DOCX_MAX_BYTES = 100_000_000
 WORD_XML_MAX_BYTES = 20_000_000
 SCAN_MIN_IMAGE_SHARE = 0.5
 OCR_DPI = 200
+OCR_MAX_PIXELS = 25_000_000
+OCR_MAX_PAGES = 100
+BLANK_BLOCK_PIXELS = 8
+BLANK_MAX_CONTRAST = 12
 PAGE_IMAGE_FOLDER = "pages"
 PDF_POINTS_PER_INCH = 72
 FOOTNOTE_MIN_RISE = 0.1
@@ -480,24 +484,52 @@ def _pdf_pages(raw: bytes) -> list[tuple[str, str]]:
     return pages
 
 
-def _render_pages(raw: bytes, numbers: list[int]) -> dict[int, bytes]:
+class PageImage(NamedTuple):
+    png: bytes
+    has_ink: bool
+
+
+def _has_ink(pixels: Any) -> bool:
+    size = BLANK_BLOCK_PIXELS
+    rows, columns = (length // size * size for length in pixels.shape[:2])
+    if not rows or not columns:
+        return True
+    blocks = pixels[:rows, :columns].reshape(rows // size, size, columns // size, size)
+    shades = blocks.mean(axis=(1, 3))
+    return bool(shades.max() - shades.min() > BLANK_MAX_CONTRAST)
+
+
+def _render_pages(raw: bytes, numbers: list[int]) -> dict[int, PageImage]:
     pdfium = _import_extra("pypdfium2")
-    images: dict[int, bytes] = {}
+    images: dict[int, PageImage] = {}
     with pdfium.PdfDocument(raw) as pdf:
         for number in numbers:
-            bitmap = pdf[number - 1].render(scale=OCR_DPI / PDF_POINTS_PER_INCH, grayscale=True)
-            png = io.BytesIO()
-            bitmap.to_pil().save(png, format="PNG")
-            images[number] = png.getvalue()
+            try:
+                page = pdf[number - 1]
+                width, height = page.get_size()
+                scale = min(
+                    OCR_DPI / PDF_POINTS_PER_INCH, math.sqrt(OCR_MAX_PIXELS / (width * height))
+                )
+                bitmap = page.render(scale=scale, grayscale=True)
+                png = io.BytesIO()
+                bitmap.to_pil().save(png, format="PNG")
+                has_ink = _has_ink(bitmap.to_numpy().squeeze())
+            except (RuntimeError, ArithmeticError, MemoryError, OSError, ValueError) as error:
+                raise DocumentRejected(
+                    f"page {number} could not be turned into an image"
+                ) from error
+            images[number] = PageImage(png.getvalue(), has_ink)
     return images
 
 
-def _read_by_ocr(ocr: OcrReader, number: int, png: bytes) -> str:
+def _read_by_ocr(ocr: OcrReader, number: int, image: PageImage) -> str | None:
     try:
-        text = ocr(png)
+        text = ocr(image.png)
     except OcrServiceError as error:
         raise DocumentRejected(f"page {number} could not be read: {error}") from error
     if not any(map(_visible, text)):
+        if not image.has_ink:
+            return None
         raise DocumentRejected(f"page {number} is scanned, but OCR found no text on it")
     return text
 
@@ -516,9 +548,15 @@ def _pdf_text(raw: bytes, ocr: OcrReader | None) -> tuple[str, ReadPages, dict[i
             raise DocumentRejected(
                 f"{noun} {', '.join(map(str, scanned))} {verb} scanned and {verb} not supported yet"
             )
-        images = _render_pages(raw, scanned)
-        for number, png in images.items():
-            read[number - 1] = (PageEngine.paddleocr_vl, _read_by_ocr(ocr, number, png))
+        if len(scanned) > OCR_MAX_PAGES:
+            raise DocumentRejected(
+                f"has {len(scanned)} scanned pages, and at most {OCR_MAX_PAGES} can be read"
+            )
+        for number, image in _render_pages(raw, scanned).items():
+            page_text = _read_by_ocr(ocr, number, image)
+            if page_text is not None:
+                read[number - 1] = (PageEngine.paddleocr_vl, page_text)
+                images[number] = image.png
     text = "\n".join(page for _, page in read).replace("\r\n", "\n")
     text = HYPHEN_BEFORE_CLAUSE_RE.sub("-\n", text).replace("\x02", "-")
     return SPLIT_HEADING_RE.sub(r"\1 ", _normalize(CONTROL_RE.sub(" ", text))), read, images

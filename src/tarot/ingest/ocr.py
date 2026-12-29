@@ -23,6 +23,20 @@ _ROW_END_RE = re.compile(r"</tr\s*>", re.I)
 _TAG_RE = re.compile(
     r"</?(?:table|thead|tbody|tr|td|th|div|img|br|p|span|sup|sub|b|i|u|center)\b[^<>]*>", re.I
 )
+_BREAK_RE = re.compile(
+    r"<br\b[^<>]*>(?!\s*\n)|</(?:p|div)\s*>(?!\s*\n)|(?<=[^\s>])(?=<(?:p|div)\b)", re.I
+)
+_MATH_RE = re.compile(
+    r"(?<!\\)\$(?=[^$\n]*[\\^_])"
+    r"((?:\\[A-Za-z]+|\\.|[A-Za-z]{1,2}(?![A-Za-z])|[^$\\A-Za-z\n])*)(?<!\\)\$"
+)
+_FRACTION_RE = re.compile(r"\\[dt]?frac\s*\{\s*(\d+)\s*\}\s*\{\s*(\d+)\s*\}")
+_TIMES_RE = re.compile(r"\s*\\times(?![A-Za-z])")
+_ESCAPED_RE = re.compile(r"\\([%$&#_])")
+_RAISED_RE = re.compile(
+    r"\^\s*(?:\{\s*([^{}]*?)\s*\}|(?=\w))|<sup\b[^<>]*>\s*(.*?)\s*</sup\s*>", re.I
+)
+_LOWERED_DIGIT_RE = re.compile(r"_\{\s*(\d+)\s*\}|<sub\b[^<>]*>\s*(\d+)\s*</sub\s*>", re.I)
 _HEADING_MARK_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+", re.M)
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 
@@ -49,13 +63,29 @@ class _Reply(BaseModel):
     result: _Result | None = None
 
 
+def _raised(match: re.Match[str]) -> str:
+    text = match[1] if match[1] is not None else match[2] or ""
+    return text if text.isalpha() else f"^{text}"
+
+
 def markdown_to_text(markdown: str) -> str:
     text = _IMAGE_RE.sub("", markdown)
+    text = _MATH_RE.sub(lambda match: match[1].strip(), text)
+    text = _FRACTION_RE.sub(r" \1/\2", text)
+    text = _TIMES_RE.sub("x", text)
+    text = _ESCAPED_RE.sub(r"\1", text)
+    text = _RAISED_RE.sub(_raised, text)
+    text = _LOWERED_DIGIT_RE.sub(lambda match: f"_{match[1] or match[2]}", text)
+    text = _BREAK_RE.sub("\n", text)
     text = _CELL_END_RE.sub(" ", text)
     text = _ROW_END_RE.sub("\n", text)
     text = _TAG_RE.sub("", text)
     text = _HEADING_MARK_RE.sub("", text)
     return html.unescape(_BOLD_RE.sub(r"\1", text))
+
+
+def _without_credentials(url: str) -> str:
+    return re.sub(r"//[^/]*@", "//", url)
 
 
 def read_page(png: bytes, http: httpx.Client | None = None) -> str:
@@ -72,7 +102,9 @@ def read_page(png: bytes, http: httpx.Client | None = None) -> str:
     try:
         response = http.post(url, json=body)
     except (httpx.HTTPError, httpx.InvalidURL) as error:
-        raise OcrServiceError(f"OCR request to {url} failed: {error}") from error
+        raise OcrServiceError(
+            f"OCR request to {_without_credentials(url)} failed: {error}"
+        ) from error
     try:
         reply = _Reply.model_validate_json(response.content)
     except ValidationError as error:

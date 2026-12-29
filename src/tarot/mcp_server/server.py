@@ -204,6 +204,11 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
         ) from error
 
 
+def _held_reason(run: _Run, clause_id: str) -> str | None:
+    notes = _newest_extraction(run)[clause_id].input.get("notes")
+    return "; ".join(map(str, notes)) if isinstance(notes, list) and notes else None
+
+
 def _is_preference(record: TraceRecord) -> bool:
     return record.output.get("clause_type") == ClauseType.liquidation_preference
 
@@ -464,7 +469,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = clause.status, None, None
+        status, reason, scored = clause.status, _held_reason(run, clause_id), None
         if status is Status.ok:
             try:
                 scored = score_clause(clause, _RULES)
@@ -497,7 +502,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         amounts = {name: _number(name, text) for name, text in deal.items()}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, payout = clause.status, None, None
+        status, reason, payout = clause.status, _held_reason(run, clause_id), None
         if status is Status.ok and _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         elif status is Status.ok:
