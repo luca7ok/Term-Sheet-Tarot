@@ -906,3 +906,42 @@ def test_two_named_series_with_different_terms_give_no_warning(tmp_path):
     }
     filing = filing_with(tmp_path, replies, ONE, series_b)
     assert confirm(filing, "multiple", 1)["warnings"] == []
+
+
+def test_query_graph_uses_the_settled_clause_of_every_type(tmp_path):
+    filing, _ = board_run(tmp_path, {"Section 4.6": BOARD_REPLY | {"common_seats": None}}, BOARD)
+    run = {"document_id": "d", "run_id": "r1"}
+    before = call(filing.deps, "query_graph", **run).structured_content
+    assert before["not_checked"] == [BOARD_ID]
+
+    for name, seats in (("common_seats", 2), ("investor_seats", 2), ("independent_seats", 1)):
+        settled = confirm_seats(filing, name, seats)
+    assert settled["status"] == "ok"
+
+    after = call(filing.deps, "query_graph", **run).structured_content
+    assert after["not_checked"] == []
+    assert list(after["expansions"]) == ["board_composition"]
+
+
+def test_a_stored_choice_that_is_no_longer_valid_is_refused_with_its_reason(conflict):
+    confirm(conflict, "multiple", 1.5)
+    path = conflict.runs / "r1" / "trace.jsonl"
+    *lines, last = path.read_text().splitlines()
+    record = json.loads(last)
+    record["input"]["value"] = -1
+    path.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
+    before = trace_bytes(conflict)
+    deal = {"exit_value": "10", "invested": "1", "ownership": "0.1"}
+    graph = {"document_id": "d", "run_id": "r1"}
+
+    for tool, arguments in (
+        ("score_clause", HANDLES),
+        ("simulate_payout", HANDLES | deal),
+        ("query_graph", graph),
+        ("confirm_value", HANDLES | {"attribute": "multiple", "value": 1.5}),
+    ):
+        text = refusal(conflict.deps, tool, **arguments)
+        assert f"a stored choice for clause {LP1!r} in run 'r1' is no longer valid" in text
+        assert "multiple: Input should be greater than 0" in text
+        assert "extract the clauses again" in text
+    assert trace_bytes(conflict) == before

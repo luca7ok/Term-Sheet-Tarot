@@ -271,9 +271,8 @@ def _extracted_clause(run: _Run, clause_id: str) -> ExtractedClause:
     try:
         return ExtractedClause.model_validate_json(json.dumps(record.output))
     except ValidationError as error:
-        raise ToolError(
-            f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
-        ) from error
+        needed = "valid" if "attributes" in record.output else "a valid liquidation preference"
+        raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not {needed}") from error
 
 
 def _choices(run: _Run, clause_id: str) -> list[Choice]:
@@ -308,7 +307,13 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
     if not choices:
         return clause
     others = [_extracted_clause(run, other) for other in _comparable_ids(run, clause_id)]
-    return settle(clause, choices, run.text, others)
+    try:
+        return settle(clause, choices, run.text, others)
+    except ChoiceRejected as error:
+        raise ToolError(
+            f"a stored choice for clause {clause_id!r} in run {run.records[0].run_id!r} is no "
+            f"longer valid ({error}): extract the clauses again"
+        ) from error
 
 
 def _score(
@@ -344,15 +349,12 @@ def _is_sole_series(run: _Run) -> bool:
 
 
 def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
-    if _is_preference(record):
+    if "attributes" in record.output:
         return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
     if record.status is not Status.ok:
         return None
-    stored = json.dumps(record.output)
     try:
-        if "attributes" in record.output:
-            return to_gold(ExtractedClause.model_validate_json(stored), _is_sole_series(run))
-        return CLAUSE_ADAPTER.validate_json(stored)
+        return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
     except ValidationError as error:
         raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
 
@@ -645,6 +647,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         extracted = _extracted_clause(run, clause_id)
+        _stored_clause(run, clause_id)
         arguments: dict[str, JsonValue] = {
             "document_id": document_id,
             "run_id": run_id,
