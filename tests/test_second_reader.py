@@ -29,6 +29,7 @@ from tarot.ingest.second_reader import (
     read_page_again,
     stored_page_reader,
 )
+from tarot.ontology.clauses import ClauseType
 from tarot.schemas import Span, Status
 from tarot.schemas.extraction import ClauseSpan, Evidence, ExtractedClause
 from tarot.schemas.ocr import Comparison, OcrReading
@@ -39,7 +40,9 @@ pytestmark = pytest.mark.usefixtures("pdf_reader")
 TEXT = "Holders of Series A Preferred receive 1.5x the original issue price before any payment."
 
 
-def clause_of(text, status=Status.ok, conflicts=(), **quoted):
+def clause_of(
+    text, status=Status.ok, conflicts=(), clause_type=ClauseType.liquidation_preference, **quoted
+):
     evidence = {}
     for name, (_, quote) in quoted.items():
         start = text.index(quote)
@@ -47,6 +50,7 @@ def clause_of(text, status=Status.ok, conflicts=(), **quoted):
     return ExtractedClause(
         document_id="d",
         clause_id="d/lp/1",
+        clause_type=clause_type,
         status=status,
         spans=(ClauseSpan(start=0, end=len(text), chunk_id="c1"),),
         attributes={name: value for name, (value, _) in quoted.items()},
@@ -527,3 +531,37 @@ def test_every_section_that_states_the_number_is_compared(tmp_path):
     differs, comparisons = run("other", f"{one}\n{other.replace('two times', 'three times')}")
     assert (differs.status, comparisons) == (Status.needs_review, ["agree", "differ"])
     assert differs.sheet is None
+
+
+BOARD = (
+    "The holders of Preferred Stock elect two (2) directors. The holders of Common Stock elect "
+    "one director. The board has no independent directors."
+)
+SEATS = {
+    "investor_seats": (2, "holders of Preferred Stock elect two (2) directors"),
+    "common_seats": (1, "holders of Common Stock elect one director"),
+}
+
+
+@pytest.mark.parametrize(
+    ("again", "status", "comparisons"),
+    [
+        (BOARD, Status.ok, ["agree", "agree"]),
+        (BOARD.replace("elect one", "elect 1"), Status.ok, ["agree", "agree"]),
+        (BOARD.replace("two (2)", "three (3)"), Status.needs_review, ["agree", "differ"]),
+        (BOARD.replace("elect one", "elect four"), Status.needs_review, ["differ", "agree"]),
+    ],
+)
+def test_seat_counts_are_read_twice(again, status, comparisons):
+    clause = clause_of(BOARD, clause_type=ClauseType.board_composition, **SEATS)
+    reviewed, _, readings = compare(BOARD, again, clause=clause)
+    assert reviewed.status is status
+    assert [reading.comparison for reading in readings] == comparisons
+
+
+def test_no_independent_seats_has_no_number_to_compare():
+    seats = {"independent_seats": (0, "no independent directors")}
+    clause = clause_of(BOARD, clause_type=ClauseType.board_composition, **seats)
+    reviewed, _, (reading,) = compare(BOARD, BOARD, clause=clause)
+    assert reviewed.status is Status.needs_review
+    assert reading.comparison is Comparison.not_compared
