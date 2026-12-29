@@ -1,0 +1,341 @@
+import pytest
+from pydantic import ValidationError
+
+from tarot.ontology.clauses import (
+    BENCHMARK,
+    AntiDilution,
+    AntiDilutionMethod,
+    BoardComposition,
+    ClauseType,
+)
+from tarot.schemas import Span
+from tarot.schemas.extraction import (
+    AntiDilutionAttributes,
+    BoardCompositionAttributes,
+    ClauseSpan,
+    Evidence,
+    ExtractedClause,
+    LiquidationPreferenceAttributes,
+    to_gold,
+)
+from tarot.schemas.status import AttributeConflict, Status
+from tarot.slice.rules import RULES_DIR, RuleError, RuleFile, rules_for, score_clause
+
+AD = ClauseType.anti_dilution
+BC = ClauseType.board_composition
+BROAD = AntiDilutionMethod.broad_based_weighted_average
+NARROW = AntiDilutionMethod.narrow_based_weighted_average
+RATCHET = AntiDilutionMethod.full_ratchet
+NONE = AntiDilutionMethod.none
+TEXT = "x" * 200
+
+
+def evidence(names):
+    return {
+        name: Evidence(quote=TEXT[i : i + 5], span=Span(start=i, end=i + 5))
+        for i, name in enumerate(names)
+    }
+
+
+def clause(clause_type, status=Status.ok, **values):
+    stated = {name: value for name, value in values.items() if value is not None}
+    return ExtractedClause(
+        document_id="d",
+        clause_id=f"d/{clause_type}/1",
+        clause_type=clause_type,
+        status=status,
+        spans=(ClauseSpan(start=0, end=len(TEXT), chunk_id="c1"),),
+        attributes=stated,
+        evidence=evidence(stated),
+    )
+
+
+def anti_dilution(method, pay_to_play, status=Status.ok):
+    return clause(AD, status, method=method, pay_to_play=pay_to_play)
+
+
+def board(investor, common, independent, status=Status.ok):
+    return clause(
+        BC, status, investor_seats=investor, common_seats=common, independent_seats=independent
+    )
+
+
+@pytest.mark.parametrize("clause_type", [AD, BC])
+def test_both_files_load_as_drafts_with_the_draft_comment(clause_type):
+    path = RULES_DIR / f"{clause_type.value}.yaml"
+    assert path.read_text().splitlines()[0] == (
+        "# Draft weights, to be calibrated in E8 (Week 12)."
+    )
+    rules = rules_for(clause_type)
+    assert rules.clause_type is clause_type
+    assert rules.version == "0.1-draft"
+
+
+@pytest.mark.parametrize("clause_type", [AD, BC])
+def test_benchmark_is_the_ontology_benchmark(clause_type):
+    expected = BENCHMARK[clause_type].model_dump(exclude={"clause_type"})
+    assert rules_for(clause_type).benchmark.model_dump() == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "pay_to_play", "score", "deviations", "worse"),
+    [
+        (BROAD, False, 20, (), False),
+        (RATCHET, False, 45, ("method",), True),
+        (RATCHET, True, 40, ("method", "pay_to_play"), True),
+        (NONE, True, 5, ("method", "pay_to_play"), False),
+        (BROAD, True, 15, ("pay_to_play",), False),
+        (NARROW, False, 35, ("method",), True),
+        (NARROW, True, 30, ("method", "pay_to_play"), True),
+        (NONE, False, 10, ("method",), False),
+    ],
+)
+def test_anti_dilution_scores(method, pay_to_play, score, deviations, worse):
+    result = score_clause(anti_dilution(method, pay_to_play), rules_for(AD))
+    assert result.score == score
+    assert result.deviations == deviations
+    assert result.worse_than_benchmark is worse
+    assert result.rules_version == "0.1-draft"
+    assert result.base_rule_ids == ("AD-BASE",)
+
+
+@pytest.mark.parametrize(
+    ("seats", "score", "deviations", "worse"),
+    [
+        ((2, 2, 1), 20, (), False),
+        ((3, 2, 1), 20, ("investor_seats",), False),
+        ((4, 2, 1), 45, ("investor_seats",), True),
+        ((2, 1, 0), 55, ("common_seats", "independent_seats"), True),
+        ((1, 2, 0), 20, ("investor_seats", "independent_seats"), True),
+        ((1, 2, 1), 10, ("investor_seats",), False),
+        ((1, 0, 0), 55, ("investor_seats", "common_seats", "independent_seats"), True),
+        ((0, 1, 0), 20, ("investor_seats", "common_seats", "independent_seats"), True),
+    ],
+)
+def test_board_scores(seats, score, deviations, worse):
+    result = score_clause(board(*seats), rules_for(BC))
+    assert result.score == score
+    assert result.deviations == deviations
+    assert result.worse_than_benchmark is worse
+    assert result.rules_version == "0.1-draft"
+
+
+def test_board_rules_that_fire_are_named():
+    assert score_clause(board(2, 1, 0), rules_for(BC)).fired == (
+        ("BC-BASE", 20),
+        ("BC-MAJORITY", 25),
+        ("BC-NO-INDEPENDENT", 10),
+    )
+    assert score_clause(board(1, 2, 0), rules_for(BC)).fired == (
+        ("BC-BASE", 20),
+        ("BC-NO-INDEPENDENT", 10),
+        ("BC-COMMON-MORE", -10),
+    )
+
+
+@pytest.mark.parametrize(
+    ("seats", "majority"),
+    [
+        ((3, 2, 1), False),
+        ((4, 2, 1), True),
+        ((2, 1, 0), True),
+        ((2, 2, 0), False),
+        ((1, 0, 0), True),
+        ((0, 1, 0), False),
+        ((None, 2, 1), None),
+        ((9, None, 1), None),
+        ((9, 2, None), None),
+        ((None, None, None), None),
+    ],
+)
+def test_investor_majority(seats, majority):
+    names = ("investor_seats", "common_seats", "independent_seats")
+    attributes = BoardCompositionAttributes.model_validate(dict(zip(names, seats, strict=True)))
+    assert attributes.investor_majority is majority
+
+
+@pytest.mark.parametrize(
+    ("extracted", "rules", "message"),
+    [
+        (anti_dilution(BROAD, None), AD, "cannot score a clause with null pay_to_play"),
+        (anti_dilution(None, False), AD, "cannot score a clause with null method"),
+        (board(None, 2, 1), BC, "cannot score a clause with null investor_seats"),
+        (board(2, None, 1), BC, "cannot score a clause with null common_seats"),
+        (board(2, 2, None), BC, "cannot score a clause with null independent_seats"),
+    ],
+)
+def test_a_null_value_is_not_scored_as_false_or_zero(extracted, rules, message):
+    with pytest.raises(RuleError, match=message):
+        score_clause(extracted, rules_for(rules))
+
+
+def conflicting(clause_type, name, one, other):
+    pairs = ((one, Span(start=0, end=5)), (other, Span(start=5, end=10)))
+    return ExtractedClause(
+        document_id="d",
+        clause_id=f"d/{clause_type}/1",
+        clause_type=clause_type,
+        status=Status.conflict_detected,
+        spans=(ClauseSpan(start=0, end=len(TEXT), chunk_id="c1"),),
+        conflicts=(AttributeConflict(attribute=name, pairs=pairs),),
+    )
+
+
+@pytest.mark.parametrize(
+    ("extracted", "status"),
+    [
+        (clause(AD, Status.missing_evidence), "missing_evidence"),
+        (conflicting(AD, "method", "full_ratchet", "broad_based_weighted_average"), "conflict"),
+        (anti_dilution(BROAD, False, Status.needs_review), "needs_review"),
+        (clause(BC, Status.missing_evidence), "missing_evidence"),
+        (conflicting(BC, "investor_seats", 2, 3), "conflict"),
+        (board(2, 2, 1, Status.needs_review), "needs_review"),
+    ],
+)
+def test_a_clause_that_is_not_ok_gets_no_score(extracted, status):
+    with pytest.raises(RuleError, match=f"cannot score a clause with status '{status}"):
+        score_clause(extracted, rules_for(extracted.clause_type))
+
+
+@pytest.mark.parametrize(
+    ("extracted", "rules"),
+    [
+        (anti_dilution(BROAD, False), BC),
+        (board(2, 2, 1), AD),
+        (board(2, 2, 1), ClauseType.liquidation_preference),
+    ],
+)
+def test_rules_of_another_clause_type_refuse_to_score(extracted, rules):
+    message = f"{rules} rules cannot score the {extracted.clause_type} clause"
+    with pytest.raises(RuleError, match=message):
+        score_clause(extracted, rules_for(rules))
+
+
+def rule_file(clause_type, *conditions, benchmark=None, extra=()):
+    rules = [{"id": "BASE", "when": "true", "points": 20}]
+    rules += [{"id": f"R{i}", "when": when, "points": 5} for i, when in enumerate(conditions)]
+    return {
+        "clause_type": clause_type,
+        "version": "0.1-draft",
+        "benchmark": benchmark if benchmark is not None else {},
+        "rules": rules + list(extra),
+    }
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (rule_file("board_composition", "investor_seats + 1 > 2"), "not allowed in a condition"),
+        (rule_file("board_composition", "investor_seats == 'two'"), "cannot compare"),
+        (rule_file("board_composition", "investor_majority > 1"), "cannot compare"),
+        (rule_file("board_composition", "multiple > 1"), "not allowed in a condition"),
+        (rule_file("anti_dilution", "method == 'half_ratchet'"), "cannot compare"),
+        (rule_file("anti_dilution", "method"), "is not true or false"),
+        (rule_file("anti_dilution", "investor_majority == true"), "not allowed in a condition"),
+        (
+            rule_file(
+                "anti_dilution",
+                extra=[{"id": "STEP", "when": "true", "points_per_step": 5, "step": 1, "over": 1}],
+            ),
+            "a stepped rule counts the multiple",
+        ),
+        (
+            rule_file("anti_dilution", benchmark={"method": "full_ratchet"}),
+            "benchmark method must be",
+        ),
+        (rule_file("board_composition", benchmark={"common_seats": 1}), "benchmark common_seats"),
+        (rule_file("board_composition", benchmark={"multiple": 1.0}), "Extra inputs"),
+        (rule_file("drag_along"), "Input should be"),
+    ],
+)
+def test_rule_file_rejects(data, message):
+    with pytest.raises(ValidationError, match=message):
+        RuleFile.model_validate(data)
+
+
+def test_rules_file_must_hold_its_own_clause_type(tmp_path, monkeypatch):
+    rules_for.cache_clear()
+    monkeypatch.setattr("tarot.slice.rules.RULES_DIR", tmp_path)
+    (tmp_path / "anti_dilution.yaml").write_text((RULES_DIR / "board_composition.yaml").read_text())
+    try:
+        with pytest.raises(RuleError, match="anti_dilution.yaml holds board_composition rules"):
+            rules_for(AD)
+    finally:
+        rules_for.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "extracted",
+    [anti_dilution(RATCHET, True), board(3, 1, 0), clause(AD, Status.missing_evidence)],
+)
+def test_clause_round_trips_through_json(extracted):
+    assert ExtractedClause.model_validate_json(extracted.model_dump_json()) == extracted
+
+
+def test_a_seat_conflict_keeps_whole_numbers_through_json():
+    extracted = conflicting(BC, "investor_seats", 2, 3)
+    again = ExtractedClause.model_validate_json(extracted.model_dump_json())
+    assert [value for value, _ in again.conflicts[0].pairs] == [2, 3]
+    assert all(type(value) is int for value, _ in again.conflicts[0].pairs)
+
+
+def test_an_empty_clause_gets_the_attributes_of_its_type():
+    assert type(clause(AD, Status.missing_evidence).attributes) is AntiDilutionAttributes
+    assert type(clause(BC, Status.missing_evidence).attributes) is BoardCompositionAttributes
+
+
+@pytest.mark.parametrize(
+    ("clause_type", "attributes", "message"),
+    [
+        (AD, {"multiple": 2.0}, "Extra inputs"),
+        (AD, LiquidationPreferenceAttributes(multiple=2.0), "needs AntiDilutionAttributes"),
+        (BC, AntiDilutionAttributes(method=BROAD), "needs BoardCompositionAttributes"),
+        (BC, {"investor_seats": 2.0}, "valid integer"),
+        (BC, {"investor_seats": True}, "valid integer"),
+        (BC, {"investor_seats": -1}, "greater than or equal to 0"),
+        (
+            BC,
+            {"investor_seats": 0, "common_seats": 0, "independent_seats": 0},
+            "at least one seat",
+        ),
+        (AD, {"pay_to_play": "yes"}, "valid boolean"),
+        (AD, {"method": "half_ratchet"}, "Input should be"),
+    ],
+)
+def test_attributes_that_do_not_fit_the_clause_type_are_rejected(clause_type, attributes, message):
+    with pytest.raises(ValidationError, match=message):
+        ExtractedClause(
+            document_id="d",
+            clause_id="d/1",
+            clause_type=clause_type,
+            status=Status.needs_review,
+            attributes=attributes,
+        )
+
+
+def test_conflict_values_must_fit_the_clause_type():
+    with pytest.raises(ValidationError, match="Input should be"):
+        conflicting(AD, "method", "full_ratchet", "half_ratchet")
+
+
+def test_liquidation_terms_of_another_type_are_refused():
+    with pytest.raises(ValueError, match="is anti_dilution, not liquidation_preference"):
+        anti_dilution(BROAD, False).liquidation_terms()
+
+
+@pytest.mark.parametrize(
+    ("extracted", "gold"),
+    [
+        (anti_dilution(RATCHET, True), AntiDilution(method=RATCHET, pay_to_play=True)),
+        (
+            board(3, 1, 0),
+            BoardComposition(investor_seats=3, common_seats=1, independent_seats=0),
+        ),
+        (anti_dilution(RATCHET, None), None),
+        (board(3, None, 0), None),
+        (anti_dilution(RATCHET, True, Status.needs_review), None),
+        (board(3, 1, 0, Status.needs_review), None),
+    ],
+)
+def test_to_gold(extracted, gold):
+    assert to_gold(extracted, sole_series=True) == gold

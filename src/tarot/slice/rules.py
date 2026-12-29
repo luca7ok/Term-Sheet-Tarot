@@ -3,19 +3,24 @@ import math
 import operator
 from collections.abc import Callable, Collection, Mapping
 from enum import StrEnum
+from functools import cache
 from pathlib import Path
 from types import NoneType
-from typing import Annotated, Literal, Self, get_args
+from typing import Annotated, Self, get_args
 
 import yaml
-from pydantic import Field, StrictInt, model_validator
+from pydantic import Field, StrictInt, ValidationInfo, field_validator, model_validator
 
-from tarot.ontology.clauses import ClauseType
+from tarot.ontology.clauses import BENCHMARK, ClauseType
 from tarot.schemas.base import TarotModel
 from tarot.schemas.extraction import (
+    ATTRIBUTES,
+    BoardCompositionAttributes,
+    ClauseAttributes,
     ExtractedClause,
-    LiquidationPreferenceAttributes,
+    ExtractedType,
     PositiveNumber,
+    attributes_of,
 )
 from tarot.schemas.scoring import NonEmpty, RuleResult
 from tarot.schemas.status import Status
@@ -34,18 +39,39 @@ _ORDERINGS: dict[type[ast.cmpop], Callable[[float, float], bool]] = {
     ast.GtE: operator.ge,
 }
 _FLOAT_ERROR_DECIMALS = 9
+RULES_DIR = Path(__file__).parents[3] / "rules"
 
 
 def _non_null_type(annotation: object) -> type:
     [stated] = [arg for arg in get_args(annotation) if arg is not NoneType]
     unannotated: type = getattr(stated, "__origin__", stated)
-    return unannotated
+    return float if unannotated is int else unannotated
 
 
-_ATTRIBUTE_TYPES = {
-    name: _non_null_type(field.annotation)
-    for name, field in LiquidationPreferenceAttributes.model_fields.items()
+_DERIVED_TYPES: dict[ClauseType, dict[str, type]] = {
+    ClauseType.board_composition: {"investor_majority": bool},
 }
+ATTRIBUTE_TYPES: dict[ClauseType, dict[str, type]] = {
+    clause_type: {
+        **{name: _non_null_type(field.annotation) for name, field in model.model_fields.items()},
+        **_DERIVED_TYPES.get(clause_type, {}),
+    }
+    for clause_type, model in ATTRIBUTES.items()
+}
+REQUIRED: dict[ClauseType, tuple[str, ...]] = {
+    clause_type: tuple(
+        name
+        for name, field in type(BENCHMARK[clause_type]).model_fields.items()
+        if field.is_required()
+    )
+    for clause_type in ATTRIBUTES
+}
+
+
+def derived_values(attributes: ClauseAttributes) -> dict[str, object]:
+    if isinstance(attributes, BoardCompositionAttributes):
+        return {"investor_majority": attributes.investor_majority}
+    return {}
 
 
 class RuleError(ValueError):
@@ -70,14 +96,29 @@ class SteppedRule(Rule):
 
 
 class RuleFile(TarotModel):
-    clause_type: Literal[ClauseType.liquidation_preference]
+    clause_type: ExtractedType
     version: NonEmpty
-    benchmark: LiquidationPreferenceAttributes
+    benchmark: ClauseAttributes
     rules: tuple[FlatRule | SteppedRule, ...]
+
+    @field_validator("benchmark", mode="before")
+    @classmethod
+    def _benchmark_of_the_clause_type(cls, value: object, info: ValidationInfo) -> object:
+        if "clause_type" not in info.data:
+            return value
+        return attributes_of(info.data["clause_type"], value)
 
     @property
     def base_rule_ids(self) -> tuple[str, ...]:
         return tuple(rule.id for rule in self.rules if rule.when == "true")
+
+    @model_validator(mode="after")
+    def _benchmark_is_the_ontology_benchmark(self) -> Self:
+        ontology = BENCHMARK[self.clause_type]
+        for name, value in self.benchmark.model_dump(exclude_none=True).items():
+            if getattr(ontology, name, value) != value:
+                raise ValueError(f"benchmark {name} must be {getattr(ontology, name)!r}")
+        return self
 
     @model_validator(mode="after")
     def _rules_are_usable(self) -> Self:
@@ -85,14 +126,26 @@ class RuleFile(TarotModel):
             raise ValueError("rule ids must not repeat")
         if not self.base_rule_ids:
             raise ValueError("one rule must have the condition 'true'")
+        stepped = any(isinstance(rule, SteppedRule) for rule in self.rules)
+        if stepped and self.clause_type is not ClauseType.liquidation_preference:
+            raise ValueError("a stepped rule counts the multiple, which only a preference has")
+        types = ATTRIBUTE_TYPES[self.clause_type]
         for rule in self.rules:
-            _parse_condition(rule, _ATTRIBUTE_TYPES)
-            _check_types(rule, _ATTRIBUTE_TYPES)
+            _parse_condition(rule, types)
+            _check_types(rule, types)
         return self
 
 
 def load_rules(path: Path) -> RuleFile:
     return RuleFile.model_validate(yaml.safe_load(path.read_bytes()))
+
+
+@cache
+def rules_for(clause_type: ClauseType) -> RuleFile:
+    rules = load_rules(RULES_DIR / f"{clause_type.value}.yaml")
+    if rules.clause_type is not clause_type:
+        raise RuleError(f"{clause_type.value}.yaml holds {rules.clause_type} rules")
+    return rules
 
 
 def _compile(node: ast.expr, names: Collection[str]) -> Condition:
@@ -204,16 +257,17 @@ def eval_condition(rule: Rule, attrs: Attributes) -> bool:
 
 
 def score_clause(clause: ExtractedClause, rules: RuleFile) -> RuleResult:
+    if clause.clause_type is not rules.clause_type:
+        raise RuleError(f"{rules.clause_type} rules cannot score the {clause.clause_type} clause")
     if clause.status is not Status.ok:
         raise RuleError(f"cannot score a clause with status {clause.status.value!r}")
-    multiple = clause.attributes.multiple
-    if multiple is None:
-        raise RuleError("cannot score a clause with null multiple")
-    if clause.attributes.participating is None:
-        raise RuleError("cannot score a clause with null participating")
     attrs = clause.attributes.model_dump()
+    for name in REQUIRED[clause.clause_type]:
+        if attrs[name] is None:
+            raise RuleError(f"cannot score a clause with null {name}")
+    attrs |= derived_values(clause.attributes)
     fired = tuple(
-        (rule.id, _points(rule, multiple)) for rule in rules.rules if eval_condition(rule, attrs)
+        (rule.id, _points(rule, clause)) for rule in rules.rules if eval_condition(rule, attrs)
     )
     benchmark = rules.benchmark.model_dump(exclude_none=True)
     return RuleResult(
@@ -228,9 +282,12 @@ def score_clause(clause: ExtractedClause, rules: RuleFile) -> RuleResult:
     )
 
 
-def _points(rule: FlatRule | SteppedRule, multiple: float) -> int:
+def _points(rule: FlatRule | SteppedRule, clause: ExtractedClause) -> int:
     if isinstance(rule, FlatRule):
         return rule.points
+    multiple = clause.liquidation_terms().multiple
+    if multiple is None:
+        raise RuleError("cannot score a clause with null multiple")
     # shortcut: steps always count the multiple, add an attribute key when another clause needs one
     steps = round((multiple - rule.over) / rule.step, _FLOAT_ERROR_DECIMALS)
     if math.isinf(steps):
