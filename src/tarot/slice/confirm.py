@@ -10,6 +10,9 @@ from tarot.slice.rules import REQUIRED
 
 Choice = tuple[str, AttributeValue | None]
 SERIES = "series"
+_PARTICIPATING = "participating"
+_CAP = "participation_cap_multiple"
+_DECIDED_TOGETHER = {_PARTICIPATING, _CAP}
 
 
 class ChoiceRejected(ValueError):
@@ -56,6 +59,8 @@ def settle(
         raise ChoiceRejected("the clause is already ok, there is nothing to confirm")
     doubtful = attributes_to_review(original)
     in_doubt = doubtful | {conflict.attribute for conflict in original.conflicts}
+    if in_doubt & _DECIDED_TOGETHER:
+        in_doubt |= _DECIDED_TOGETHER
     chosen: dict[str, Any] = {}
     for name, value in choices:
         checked = _checked_value(original, name, value)
@@ -66,6 +71,9 @@ def settle(
 
     values = original.attributes.model_dump(exclude_none=True)
     evidence = dict(original.evidence)
+    if chosen.get(_PARTICIPATING) is False and _CAP in values and _CAP not in chosen:
+        del values[_CAP], evidence[_CAP]
+        doubtful.add(_CAP)
     supplied, confirmed = set(), set()
     for name, value in chosen.items():
         values.pop(name, None)

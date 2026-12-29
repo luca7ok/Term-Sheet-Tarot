@@ -337,3 +337,71 @@ def test_a_doubt_about_one_section_survives_a_conflict_about_another_value():
         "one x and two x",
     )
     assert (done.status, done.user_confirmed) == (Status.ok, ("multiple", "original_issue_price"))
+
+
+CAPPED = (
+    "Section 4.1 Liquidation. Series A receives one times the original issue price, then "
+    "participates with the common up to three times the original issue price."
+)
+CAPPED_REPLY = {
+    "series": "Series A",
+    "multiple": quoted(1, "one times the original issue price"),
+    "participating": quoted(True, "participates with the common"),
+    "participation_cap_multiple": quoted(3, "up to three times the original issue price"),
+}
+NOT_CAPPED = "Section 4.2 Liquidation Preference. Series A does not participate."
+NOT_CAPPED_REPLY = {
+    "series": "Series A",
+    "participating": quoted(False, "does not participate"),
+}
+CAP = "participation_cap_multiple"
+
+
+@pytest.fixture
+def capped_or_not(tmp_path):
+    replies = {"Section 4.1": CAPPED_REPLY, "Section 4.2": NOT_CAPPED_REPLY}
+    return filing_with(tmp_path, replies, CAPPED, NOT_CAPPED)
+
+
+def test_either_side_of_a_participation_conflict_can_be_chosen(capped_or_not):
+    first = confirm(capped_or_not, "participating", False)
+    assert (first["status"], first["clause"]["to_review"]) == ("needs_review", [CAP])
+    assert first["clause"]["attributes"][CAP] is None
+
+    refused = refusal(capped_or_not.deps, "confirm_value", **HANDLES, attribute=CAP, value=3)
+    assert "not allowed when not participating" in refused
+    second = confirm(capped_or_not, CAP, None)
+    assert (second["status"], second["result"]["score"]) == ("ok", 20)
+    assert second["clause"]["evidence"]["participating"]["quote"] == "does not participate"
+
+
+def test_the_capped_side_of_a_participation_conflict_keeps_its_cap(capped_or_not):
+    confirm(capped_or_not, "participating", False)
+
+    result = confirm(capped_or_not, "participating", True)
+
+    assert (result["status"], result["result"]["score"]) == ("ok", 35)
+    assert result["clause"]["attributes"][CAP] == 3
+    assert result["clause"]["user_confirmed"] == ["participating"]
+
+
+def test_non_participation_can_be_chosen_when_only_the_cap_was_accepted(tmp_path):
+    reply = CAPPED_REPLY | {"participating": quoted(True, "not in the section")}
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, CAPPED)
+
+    assert confirm(filing, "participating", False)["clause"]["to_review"] == [CAP]
+    assert confirm(filing, CAP, None)["status"] == "ok"
+
+
+def test_participation_can_be_corrected_when_the_cap_is_in_doubt(tmp_path):
+    text = "Section 4.1 Liquidation. Series A receives one times and no more."
+    reply = {
+        "series": "Series A",
+        "multiple": quoted(1, "one times"),
+        "participating": quoted(False, "and no more"),
+        CAP: quoted(3, "not in the section"),
+    }
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, text)
+
+    assert confirm(filing, "participating", True)["clause"]["to_review"] == [CAP]
+    assert confirm(filing, CAP, 3)["result"]["score"] == 35
