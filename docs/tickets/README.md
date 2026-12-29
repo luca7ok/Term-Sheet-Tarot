@@ -82,7 +82,7 @@ People can start now on:
 | Ticket | Status | Blocked by |
 | --- | --- | --- |
 | [W2-01](W2-01-rules-anti-dilution-board.md) Extract and score anti-dilution and board composition | done | W1-01, W1-04, W1-12, W1-13 |
-| [W2-02](W2-02-rules-drag-protective.md) Extract and score drag-along and protective provisions | ready-for-agent | W2-01 |
+| [W2-02](W2-02-rules-drag-protective.md) Extract and score drag-along and protective provisions | done | W2-01 |
 | [W2-03](W2-03-mcp-scoring-tools.md) Expose `score_clause` and `simulate_payout` with run traces | done | W0-03, W1-01, W1-02, W1-08 |
 | [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses` | ready-for-agent | W2-02, W2-03 |
 | [W2-05](W2-05-draw-spread.md) Draw the three-card spread | ready-for-agent | W1-05, W2-02, W2-03, W2-07 |
