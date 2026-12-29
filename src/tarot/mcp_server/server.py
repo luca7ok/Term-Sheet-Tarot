@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -55,13 +56,18 @@ from tarot.retention import (
     QUARANTINE_FOLDER,
     DeletionRefused,
     DeletionResult,
-    OwnerKind,
     Places,
+    Upload,
+    UploadDeleted,
+    UploadKind,
+    append_trace,
+    confirm_stored,
     delete_company_data,
     delete_document,
     file_hash,
-    quarantine_prefix,
+    quarantine_stem,
     record_upload,
+    storing,
 )
 from tarot.retrieval.search import Hit, search
 from tarot.schemas import (
@@ -310,6 +316,14 @@ def _number(name: str, text: str) -> Decimal:
         raise ToolError(f"{name}: {text!r} is not a number") from error
 
 
+@contextmanager
+def _refusing_deleted_uploads() -> Iterator[None]:
+    try:
+        yield
+    except UploadDeleted as error:
+        raise ToolError(str(error)) from error
+
+
 def _trace(
     d: Deps,
     step: str,
@@ -322,20 +336,19 @@ def _trace(
     status: Status = Status.ok,
     clause_id: str | None = None,
 ) -> None:
-    traces.append(
-        TraceRecord(
-            run_id=run_id,
-            document_id=document_id,
-            clause_id=clause_id,
-            step=step,
-            status=status,
-            input=arguments,
-            output=result.model_dump(mode="json"),
-            created_at=datetime.now(UTC),
-            text_sha256=text_sha256,
-        ),
-        d.runs,
+    record = TraceRecord(
+        run_id=run_id,
+        document_id=document_id,
+        clause_id=clause_id,
+        step=step,
+        status=status,
+        input=arguments,
+        output=result.model_dump(mode="json"),
+        created_at=datetime.now(UTC),
+        text_sha256=text_sha256,
     )
+    with _refusing_deleted_uploads():
+        append_trace(d.store, record, d.runs)
 
 
 def _trace_clause(
@@ -360,19 +373,24 @@ def _uploaded_file(d: Deps, path: str, suffixes: Collection[str], named: str) ->
         raise ValueError(f"{path}: outside the upload directory {d.upload_dir}")
     if not p.is_file() or p.suffix.lower() not in suffixes:
         raise ToolError(f"{path}: not an existing {named} file")
-    quarantine = d.upload_dir / QUARANTINE_FOLDER
-    # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
-    if quarantine.exists() and any(parent.samefile(quarantine) for parent in p.parents):
-        raise ToolError(f"{p.name} is quarantined and cannot be ingested")
+    for name, reason in (
+        (QUARANTINE_FOLDER, "quarantined"),
+        (PAGE_IMAGE_FOLDER, "in the folder for page images"),
+    ):
+        folder = d.upload_dir / name
+        # samefile, because "QUARANTINE" is the same folder on a case-insensitive disk
+        if folder.exists() and any(parent.samefile(folder) for parent in p.parents):
+            raise ToolError(f"{p.name} is {reason} and cannot be ingested")
     return p
 
 
-def _record_upload(d: Deps, p: Path, kind: OwnerKind, owner_id: str) -> None:
-    name = str(p.relative_to(d.upload_dir.resolve()))
+def _record_upload(d: Deps, p: Path, kind: UploadKind, owner_id: str) -> Upload:
+    upload = Upload(kind, owner_id, str(p.relative_to(d.upload_dir.resolve())), file_hash(p))
     try:
-        record_upload(d.store, kind, owner_id, file_name=name, content_hash=file_hash(p))
+        record_upload(d.store, upload)
     except DeletionRefused as error:
         raise ToolError(f"{owner_id!r} cannot be uploaded: {error}") from error
+    return upload
 
 
 def _screen_upload(d: Deps, text: str) -> PolicyResult:
@@ -393,12 +411,13 @@ def _screen_upload(d: Deps, text: str) -> PolicyResult:
     return screened
 
 
-def _quarantine(d: Deps, p: Path, owner_id: str, content_hash: str) -> None:
-    if sha256_hex(p.read_bytes()) != content_hash:
-        raise ToolError(f"{p.name} changed while it was being screened: upload it again")
-    quarantine = d.upload_dir / QUARANTINE_FOLDER
-    quarantine.mkdir(exist_ok=True)
-    p.replace(quarantine / f"{quarantine_prefix(owner_id)}{content_hash[:12]}{p.suffix}")
+def _quarantine(d: Deps, p: Path, upload: Upload, content_hash: str) -> None:
+    with _refusing_deleted_uploads(), storing(d.store, upload, accepted=False):
+        if sha256_hex(p.read_bytes()) != content_hash:
+            raise ToolError(f"{p.name} changed while it was being screened: upload it again")
+        quarantine = d.upload_dir / QUARANTINE_FOLDER
+        quarantine.mkdir(exist_ok=True)
+        p.replace(quarantine / f"{quarantine_stem(upload.owner_id, content_hash)}{p.suffix}")
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
@@ -436,7 +455,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             # ToolError because the MCP SDK hides the text of any other exception from the client
             raise ToolError(f"{document_id!r} belongs to a document that is not an upload")
         records = _read_run(d, document_id, run_id, may_start=True) if run_id is not None else []
-        _record_upload(d, p, OwnerKind.document, document_id)
+        upload = _record_upload(d, p, UploadKind.document, document_id)
         try:
             parsed, cached = load_or_parse(
                 d.store, p, document_id, DocumentSource.UPLOAD, ocr=d.ocr
@@ -447,7 +466,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         content_hash = parsed.document.content_hash
         already_stored = d.store.has_content(document_id, content_hash)
         if screened.flagged:
-            _quarantine(d, p, document_id, content_hash)
+            _quarantine(d, p, upload, content_hash)
             quarantined = IngestResult(
                 document_id=document_id,
                 chunks=0,
@@ -474,13 +493,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(
                 f"run {run_id!r} read a different text of document {document_id!r}: start a new run"
             )
-        if not cached:
-            _save_page_images(d.upload_dir, parsed)
-            d.store.put(parsed)
+        with _refusing_deleted_uploads(), storing(d.store, upload, accepted=True):
+            if not cached:
+                _save_page_images(d.upload_dir, parsed)
+                d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
         embedded = index_chunks(
             d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
         )
+        with _refusing_deleted_uploads():
+            confirm_stored(Places(d.store, d.qdrant, d.upload_dir, d.runs), upload)
         result = IngestResult(
             document_id=document_id,
             chunks=len(chunks),
@@ -626,7 +648,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Delete an upload and everything made from it: the file, any quarantined copy, page
         images, stored text, index entries and run traces. This cannot be undone, so call it only
         when the user asks for it. With a company_id instead, delete the cap table and KPI sheet of
-        that company. If the status is "deletion not finished", call it again later."""
+        that company. If the status is "deletion not finished", call it again later. If it is
+        "nothing found", nothing was deleted: check the ID with the user."""
         d = deps()
         places = Places(d.store, d.qdrant, d.upload_dir, d.runs)
         try:
@@ -653,18 +676,18 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", company_id):
             raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
         p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
-        _record_upload(d, p, OwnerKind.company, company_id)
+        upload = _record_upload(d, p, UploadKind(kind), company_id)
         with p.open("rb") as file:
             content = file.read(MAX_FILE_BYTES + 1)
         try:
             grid = read_grid(content, p.suffix)
             screened = _screen_upload(d, grid_text(grid))
             if screened.flagged:
-                _quarantine(d, p, company_id, sha256_hex(content))
+                _quarantine(d, p, upload, sha256_hex(content))
                 return CompanyDataResult(company_id=company_id, kind=kind, status="quarantined")
             data = parse_company_data(grid, kind, company_id, mapping)
-            file_name = str(p.relative_to(d.upload_dir.resolve()))
-            put_company_data(d.store, data, file_name=file_name, content=content)
+            with _refusing_deleted_uploads(), storing(d.store, upload, accepted=True):
+                put_company_data(d.store, data, file_name=upload.file_name, content=content)
         except CompanyDataRejected as error:
             return CompanyDataResult(
                 company_id=company_id,
