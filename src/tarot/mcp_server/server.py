@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -16,6 +16,13 @@ from pydantic import Field, JsonValue, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
+from tarot.forecasting.market import (
+    SOURCES,
+    Forecaster,
+    MarketDataError,
+    forecast_market,
+    timestral_forecaster,
+)
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.ocr import OcrReader, read_page
@@ -39,6 +46,7 @@ from tarot.schemas import (
     sha256_hex,
 )
 from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
+from tarot.schemas.forecast import QuantileForecast
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.rules import RuleError, load_rules, score_clause
@@ -64,6 +72,8 @@ class Deps:
     runs: Path
     ocr: OcrReader | None = None
     second_ocr: OcrReader | None = None
+    load_forecaster: Callable[[], Forecaster] | None = None
+    market_data: Path = SOURCES
 
 
 def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
@@ -74,11 +84,18 @@ def _save_page_images(upload_dir: Path, parsed: ParsedDocument) -> None:
             (folder / page.image).write_bytes(parsed.page_images[page.number])
 
 
+def allows_cpu() -> bool:
+    setting = os.environ.get("TAROT_EMBED_ALLOW_CPU", "0")
+    if setting not in ("0", "1"):
+        raise ValueError(f"TAROT_EMBED_ALLOW_CPU must be 0 or 1, not {setting!r}")
+    return setting == "1"
+
+
 def default_deps() -> Deps:
     return Deps(
         Store(Path(os.environ.get("TAROT_DB", "data/tarot.db"))),
         QdrantClient(url=os.environ.get("QDRANT_URL", "http://localhost:6333")),
-        qwen_embedder(),
+        qwen_embedder(allow_cpu=allows_cpu()),
         qwen_token_counter(),
         ChunkingVariant(os.environ.get("TAROT_VARIANT", "c2")),
         Path(os.environ.get("TAROT_UPLOAD_DIR", "data/uploads")),
@@ -86,6 +103,8 @@ def default_deps() -> Deps:
         traces.RUNS,
         read_page,
         read_page_again,
+        cache(timestral_forecaster),
+        Path(os.environ.get("TAROT_MARKET_DATA", SOURCES)),
     )
 
 
@@ -130,6 +149,12 @@ class _ClauseResult(TarotModel):
 
 class ScoreResult(_ClauseResult):
     result: RuleResult | None = None
+
+
+class MarketForecastResult(TarotModel):
+    status: Status
+    reason: str | None = None
+    forecast: QuantileForecast | None = None
 
 
 class PayoutToolResult(_ClauseResult):
@@ -522,6 +547,58 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             result=payout,
         )
         _trace_clause(d, run, "simulate_payout", result, deal)
+        return result
+
+    @mcp.tool(name="forecast_market", annotations=ToolAnnotations(read_only_hint=True))
+    async def forecast_market_tool(
+        series_id: str, horizon: int, document_id: str | None = None, run_id: str | None = None
+    ) -> MarketForecastResult:
+        """Forecast a venture-market series, such as down_round_share, for the next quarters: 21
+        quantiles per quarter, beside a seasonal naive baseline. It describes the market, not this
+        company. With the document_id and run_id of an existing run, the call is traced."""
+        d = deps()
+        if (document_id is None) != (run_id is None):
+            raise ToolError("give document_id and run_id together, or neither")
+        run = None
+        if document_id is not None and run_id is not None:
+            run = _open_run(d, document_id, run_id)
+        if d.load_forecaster is None:
+            raise ToolError("no forecasting model is set up")
+        load = d.load_forecaster
+
+        def model(values: Sequence[float], quarters: int) -> list[list[float]]:
+            try:
+                return load()(values, quarters)
+            except (ImportError, OSError, RuntimeError) as error:
+                log.error("market forecast failed: %s", error)
+                raise ToolError("the forecasting model is not available") from error
+
+        try:
+            forecast = forecast_market(series_id, horizon, model, d.market_data)
+        except (FileNotFoundError, MarketDataError, ValueError) as error:
+            raise ToolError(str(error)) from error
+        found = forecast is not None
+        result = MarketForecastResult(
+            status=Status.ok if found else Status.missing_evidence,
+            reason=None if found else f"there is no market series {series_id!r}",
+            forecast=forecast,
+        )
+        if run is not None and document_id is not None and run_id is not None:
+            _trace(
+                d,
+                "forecast_market",
+                {
+                    "series_id": series_id,
+                    "horizon": horizon,
+                    "document_id": document_id,
+                    "run_id": run_id,
+                },
+                result,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=run.text_sha256,
+                status=result.status,
+            )
         return result
 
     return mcp

@@ -87,7 +87,7 @@ People can start now on:
 | [W2-04](W2-04-mcp-extract-classify.md) Expose `classify_instrument` and `extract_clauses` | ready-for-agent | W2-02, W2-03 |
 | [W2-05](W2-05-draw-spread.md) Draw the three-card spread | ready-for-agent | W1-05, W2-02, W2-03, W2-07 |
 | [W2-06](W2-06-load-company-data.md) Load a cap table or KPI sheet with exact errors | ready-for-agent | W0-02, W1-08 |
-| [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral | ready-for-agent | W0-01, W2-03 |
+| [W2-07](W2-07-forecast-market.md) Forecast a market series with Timestral | done | W0-01, W2-03 |
 | [W2-08](W2-08-forecast-runway.md) Forecast company runway from KPIs | ready-for-agent | W2-06, W2-07 |
 | [W2-09](W2-09-payout-cap-table.md) Simulate payouts with a cap table | ready-for-agent | W1-02, W2-03, W2-06, W2-20 |
 | [W2-10](W2-10-hybrid-rerank.md) Add hybrid search and reranking, and run E2 | ready-for-agent | W1-11 |
@@ -99,7 +99,7 @@ People can start now on:
 | [W2-16](W2-16-notebook-lora-a.md) Write the LoRA A training notebook | ready-for-agent | W2-32 |
 | [W2-17](W2-17-composer-training-export.md) Export narration prompts for LoRA B | ready-for-agent | W2-12, W2-15 |
 | [W2-18](W2-18-notebook-lora-b.md) Write the LoRA B training notebook | ready-for-agent | W2-16, W2-17 |
-| [W2-19](W2-19-serving.md) Serve the models on the inference machines | ready-for-agent | W1-03, W1-09 |
+| [W2-19](W2-19-serving.md) Serve the models on the inference machines | done | W1-03, W1-09 |
 | [W2-20](W2-20-confirm-value.md) Let the user confirm or correct a value | ready-for-agent | W1-12, W1-13, W2-03 |
 | [W2-21](W2-21-deal-numbers.md) Extract deal numbers and list what is missing | ready-for-agent | W1-12, W2-03 |
 | [W2-22](W2-22-delete-document.md) Delete a user's document and everything made from it | ready-for-agent | W1-15, W2-03 |
