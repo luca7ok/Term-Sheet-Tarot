@@ -21,7 +21,9 @@ class MarketPoint(TarotModel):
 class QuarterForecast(TarotModel):
     quarter: Quarter
     quantiles: tuple[Value, ...] = Field(description="One value per level, from low to high")
-    seasonal_naive: Value = Field(description="Baseline: the value of the same quarter a year ago")
+    seasonal_naive: Value = Field(
+        description="Baseline: the latest known value for the same quarter of the year"
+    )
 
     @model_validator(mode="after")
     def _quantiles_never_decrease(self) -> Self:
