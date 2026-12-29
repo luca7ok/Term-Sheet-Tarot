@@ -10,6 +10,7 @@ from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps, default_deps
 from tarot.schemas import RunId, Status
 from tarot.slice.cards import card_name
+from tarot.slice.explain import origin
 from tarot.slice.run import ClauseReading, Deal, run_slice
 
 _RUN_ID: TypeAdapter[str] = TypeAdapter(RunId)
@@ -52,7 +53,11 @@ def _lines(reading: ClauseReading) -> list[str]:
         lines.append(f"{conflict.attribute}: {sides}. Which value governs?")
     if sheet is not None:
         terms = clause.attributes.model_dump(mode="json", exclude_none=True)
-        lines.append("Terms: " + ", ".join(f"{name}={value}" for name, value in terms.items()))
+        shown = (
+            f"{name}={value}" + (f" ({source})" if (source := origin(clause, name)) else "")
+            for name, value in terms.items()
+        )
+        lines.append("Terms: " + ", ".join(shown))
         lines.append(f"Score: {sheet.rule_result.score} | Card: {card_name(sheet.card)}")
         if sheet.payout is not None:
             benchmark = sheet.payout.benchmark_payouts

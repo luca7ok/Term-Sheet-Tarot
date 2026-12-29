@@ -91,6 +91,7 @@ def test_tools_listed(tmp_path):
             "query_graph",
             "score_clause",
             "simulate_payout",
+            "confirm_value",
         }
 
     session(tmp_path, body)

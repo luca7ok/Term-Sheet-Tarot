@@ -1,0 +1,339 @@
+import json
+from decimal import Decimal
+
+import pytest
+from pydantic import ValidationError
+from test_mcp_server import call, refusal, trace_bytes
+from test_slice import FilingWithFakeModel, quoted
+
+from tarot import traces
+from tarot.ontology.clauses import ClauseType
+from tarot.schemas import Span, Status
+from tarot.schemas.extraction import ClauseSpan, ExtractedClause, held_for_review
+from tarot.schemas.status import AttributeConflict
+from tarot.slice.__main__ import _lines
+from tarot.slice.confirm import ChoiceRejected, settle
+from tarot.slice.explain import build_fact_sheet, render_template
+from tarot.slice.locate import _merge
+from tarot.slice.rules import rules_for, score_clause
+from tarot.slice.run import ClauseReading
+from tarot.slice.verify import verify_paragraph
+
+LP1 = "d/liquidation_preference/1"
+ONE = (
+    "Section 4.1 Liquidation. Series A Preferred Stock receives one times the original issue "
+    "price and does not participate."
+)
+HALF = (
+    "Section 4.2 Liquidation Preference. Series A Preferred Stock receives 1.5 times the original "
+    "issue price and does not participate."
+)
+CONFLICT_REPLIES = {
+    "Section 4.1": {
+        "series": "Series A",
+        "multiple": quoted(1, "one times the original issue price"),
+        "participating": quoted(False, "does not participate"),
+    },
+    "Section 4.2": {
+        "series": "Series A",
+        "multiple": quoted(1.5, "1.5 times the original issue price"),
+        "participating": quoted(False, "does not participate"),
+    },
+}
+HANDLES = {"document_id": "d", "run_id": "r1", "clause_id": LP1}
+
+
+def filing_with(tmp_path, replies, *sections):
+    filing = FilingWithFakeModel(tmp_path, replies, *sections)
+    filing.run()
+    return filing
+
+
+@pytest.fixture
+def conflict(tmp_path):
+    return filing_with(tmp_path, CONFLICT_REPLIES, ONE, HALF)
+
+
+def confirm(filing, attribute, value):
+    result = call(filing.deps, "confirm_value", **HANDLES, attribute=attribute, value=value)
+    assert not result.is_error, result.content
+    return result.structured_content
+
+
+def test_a_value_from_the_document_keeps_its_quote_and_is_scored(conflict):
+    before = trace_bytes(conflict)
+
+    result = confirm(conflict, "multiple", 1.5)
+
+    assert result["status"] == "ok"
+    assert result["result"]["score"] == 35
+    clause = result["clause"]
+    assert clause["evidence"]["multiple"]["quote"] == "1.5 times the original issue price"
+    assert clause["user_confirmed"] == ["multiple"]
+    assert "user_supplied" not in clause
+    after = trace_bytes(conflict)
+    assert after.startswith(before) and after.count(b"\n") == before.count(b"\n") + 1
+    record = traces.read("r1", conflict.runs)[-1]
+    assert (record.step, record.clause_id) == ("confirm_value", LP1)
+    assert record.input == HANDLES | {"attribute": "multiple", "value": 1.5}
+
+
+def test_a_typed_value_is_scored_without_a_quote(conflict):
+    result = confirm(conflict, "multiple", 2)
+
+    assert result["status"] == "ok"
+    assert result["result"]["score"] == 50
+    assert result["clause"]["user_supplied"] == ["multiple"]
+    assert "multiple" not in result["clause"]["evidence"]
+
+
+def test_other_tools_use_the_confirmed_clause(conflict):
+    assert call(conflict.deps, "score_clause", **HANDLES).structured_content["result"] is None
+    confirm(conflict, "multiple", 1.5)
+
+    scored = call(conflict.deps, "score_clause", **HANDLES).structured_content
+    assert (scored["status"], scored["reason"], scored["result"]["score"]) == ("ok", None, 35)
+    deal = {"exit_value": "10000000", "invested": "2000000", "ownership": "0.2"}
+    paid = call(conflict.deps, "simulate_payout", **HANDLES, **deal).structured_content
+    assert Decimal(paid["result"]["payouts"]["Series A"]) == 3_000_000
+    run = {"document_id": "d", "run_id": "r1"}
+    graph = call(conflict.deps, "query_graph", **run).structured_content
+    assert graph["not_checked"] == [LP1]
+    confirm(conflict, "seniority", "senior_to_common")
+    graph = call(conflict.deps, "query_graph", **run).structured_content
+    assert graph["not_checked"] == []
+
+
+def test_the_last_choice_counts_and_both_are_traced(conflict):
+    assert confirm(conflict, "multiple", 1.5)["result"]["score"] == 35
+    result = confirm(conflict, "multiple", 1)
+
+    assert result["result"]["score"] == 20
+    assert result["clause"]["evidence"]["multiple"]["quote"].startswith("one times")
+    choices = [r for r in traces.read("r1", conflict.runs) if r.step == "confirm_value"]
+    assert [r.input["value"] for r in choices] == [1.5, 1]
+
+
+def test_a_new_extraction_forgets_older_choices(conflict):
+    confirm(conflict, "multiple", 1.5)
+    conflict.run()
+    result = call(conflict.deps, "score_clause", **HANDLES).structured_content
+    assert result["status"] == "conflict_detected"
+
+
+def test_one_of_two_conflicts_confirmed_is_still_a_conflict(tmp_path):
+    replies = json.loads(json.dumps(CONFLICT_REPLIES))
+    replies["Section 4.2"]["participating"] = quoted(True, "participates with the common")
+    half = HALF.replace("does not participate", "participates with the common")
+    filing = filing_with(tmp_path, replies, ONE, half)
+
+    first = confirm(filing, "multiple", 1.5)
+    assert (first["status"], first["result"]) == ("conflict_detected", None)
+    assert [c["attribute"] for c in first["clause"]["conflicts"]] == ["participating"]
+    second = confirm(filing, "participating", True)
+    assert (second["status"], second["result"]["score"]) == ("ok", 55)
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        ({"attribute": "colour"}, "has no such attribute"),
+        ({"value": "two"}, "multiple: "),
+        ({"value": True}, "multiple: "),
+        ({"value": -1}, "multiple: "),
+        ({"value": None}, "cannot be left out"),
+        ({"value": ["a"]}, "multiple: "),
+        ({"attribute": "participating", "value": True}, "participating is not in doubt"),
+        ({"attribute": "participation_cap_multiple", "value": 3}, "cap"),
+        ({"run_id": "r2"}, "unknown run_id 'r2'"),
+        ({"clause_id": "x"}, "unknown clause_id 'x'"),
+    ],
+)
+def test_a_refused_choice_logs_nothing(conflict, changed, message):
+    before = trace_bytes(conflict)
+    arguments = HANDLES | {"attribute": "multiple", "value": 1.5} | changed
+
+    assert message in refusal(conflict.deps, "confirm_value", **arguments)
+    assert trace_bytes(conflict) == before
+
+
+def test_a_clause_that_was_never_in_doubt_cannot_be_changed(tmp_path):
+    filing = filing_with(tmp_path, CONFLICT_REPLIES, ONE)
+    before = trace_bytes(filing)
+    text = refusal(filing.deps, "confirm_value", **HANDLES, attribute="multiple", value=2)
+    assert "already ok" in text
+    assert trace_bytes(filing) == before
+
+
+def test_a_missing_clause_can_be_filled_in_step_by_step(tmp_path):
+    filing = filing_with(tmp_path, {}, ONE)
+
+    first = confirm(filing, "multiple", 2)
+    assert (first["status"], first["result"]) == ("missing_evidence", None)
+    second = confirm(filing, "participating", False)
+    assert (second["status"], second["result"]["score"]) == ("ok", 50)
+    assert second["clause"]["user_supplied"] == ["multiple", "participating"]
+    assert second["clause"]["evidence"] == {}
+
+
+def test_a_rejected_cap_must_be_settled_before_the_clause_is_scored(tmp_path):
+    block = (
+        "Section 4.1 Liquidation. Series A receives one times the original issue price, then "
+        "participates with the common up to three times the original issue price."
+    )
+    reply = {
+        "series": "Series A",
+        "multiple": quoted(2, "one times the original issue price"),
+        "participating": quoted(True, "participates with the common"),
+        "participation_cap_multiple": quoted(4, "up to three times the original issue price"),
+    }
+    filing = filing_with(tmp_path, {"Section 4.1": reply}, block)
+
+    first = confirm(filing, "multiple", 1)
+    assert (first["status"], first["result"]) == ("needs_review", None)
+    assert first["clause"]["to_review"] == ["participation_cap_multiple"]
+    capped = confirm(filing, "participation_cap_multiple", 3)
+    assert capped["status"] == "ok"
+    uncapped = confirm(filing, "participation_cap_multiple", None)
+    assert uncapped["status"] == "ok"
+    assert "participation_cap_multiple" not in uncapped["clause"]["user_supplied"]
+
+
+def test_a_corrupt_choice_in_the_trace_is_refused(conflict):
+    confirm(conflict, "multiple", 1.5)
+    path = conflict.runs / "r1" / "trace.jsonl"
+    *lines, last = path.read_text().splitlines()
+    record = json.loads(last)
+    del record["input"]["attribute"]
+    path.write_text("\n".join([*lines, json.dumps(record)]) + "\n")
+    assert "are not valid" in refusal(conflict.deps, "score_clause", **HANDLES)
+
+
+def test_a_board_seat_conflict_is_settled_and_scored():
+    text = "two directors. three directors."
+    pairs = ((2, Span(start=0, end=13)), (3, Span(start=15, end=30)))
+    board = ExtractedClause(
+        document_id="d",
+        clause_id="d/b/1",
+        clause_type=ClauseType.board_composition,
+        status=Status.conflict_detected,
+        spans=(ClauseSpan(start=0, end=len(text), chunk_id="c"),),
+        conflicts=(AttributeConflict(attribute="investor_seats", pairs=pairs),),
+    )
+    first = settle(board, [("investor_seats", 3)], text)
+    assert first.status is Status.needs_review
+    assert first.to_review == ("common_seats", "independent_seats")
+    assert first.evidence["investor_seats"].quote == "three directors"
+    done = settle(
+        board, [("investor_seats", 3), ("common_seats", 1), ("independent_seats", 0)], text
+    )
+    assert done.status is Status.ok
+    assert score_clause(done, rules_for(done.clause_type)).score == 55
+
+
+def held(**fields):
+    evidence = {"multiple": {"quote": "one x", "span": {"start": 0, "end": 5}}}
+    spans = [{"start": 0, "end": 9, "chunk_id": "c"}]
+    data = {"document_id": "d", "clause_id": "c", "status": "needs_review", "spans": spans}
+    data |= {"attributes": {"multiple": 1.0}, "evidence": evidence}
+    return ExtractedClause.model_validate(data | fields)
+
+
+def test_a_record_that_does_not_name_its_doubts_needs_every_attribute():
+    settled = settle(held(), [("multiple", 1), ("participating", False)], "one x and")
+    assert settled.status is Status.needs_review
+    assert settled.to_review == (
+        "dividends_included",
+        "original_issue_price",
+        "participation_cap_multiple",
+        "seniority",
+    )
+
+
+def test_the_series_can_be_named_and_must_be_text():
+    clause = held(to_review=["series"])
+    choices = [("participating", False), ("series", "Series B")]
+    settled = settle(clause, choices, "one x and")
+    assert (settled.status, settled.series) == (Status.ok, "Series B")
+    assert settled.user_supplied == ("participating", "series")
+    with pytest.raises(ChoiceRejected, match="must be a name"):
+        settle(clause, [("series", 3)], "one x and")
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"user_supplied": ["multiple"]}, "have no quote"),
+        ({"user_supplied": ["participating"]}, "disagree on"),
+        ({"user_confirmed": ["participating"]}, "keeps its quote"),
+        ({"to_review": ["colour"]}, "unknown attributes to review"),
+        ({"to_review": ["multiple"], "status": "ok"}, "allows no attributes to review"),
+    ],
+)
+def test_a_clause_must_agree_with_its_own_origins(fields, message):
+    with pytest.raises(ValidationError, match=message):
+        held(**fields)
+
+
+def test_the_reading_and_the_table_say_what_came_from_the_user():
+    text = "one x and"
+    clause = settle(held(to_review=["multiple"]), [("multiple", 1), ("participating", False)], text)
+    sheet = build_fact_sheet(clause, score_clause(clause, rules_for(clause.clause_type)))
+    paragraph = render_template(sheet)
+    words = " ".join(claim.text for claim in paragraph.claims)
+
+    assert "is 1x the original issue price, confirmed by you." in words
+    assert "is non-participating, supplied by you." in words
+    assert verify_paragraph(paragraph, sheet, text, lambda _: None).passed
+    reading = ClauseReading(clause=clause, status=clause.status, sheet=sheet)
+    assert "Terms: multiple=1.0 (confirmed by you), participating=False (supplied by you)" in (
+        _lines(reading)
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        (", supplied by you", "", "does not say 'supplied by you'"),
+        (", confirmed by you", "", "does not say 'confirmed by you'"),
+        (", confirmed by you", ", supplied by you", "wrongly says 'supplied by you'"),
+    ],
+)
+def test_the_critic_checks_who_supplied_a_value(old, new, message):
+    text = "one x and"
+    clause = settle(held(to_review=["multiple"]), [("multiple", 1), ("participating", False)], text)
+    sheet = build_fact_sheet(clause, score_clause(clause, rules_for(clause.clause_type)))
+    paragraph = render_template(sheet)
+    claims = tuple(
+        claim.model_copy(update={"text": claim.text.replace(old, new)})
+        for claim in paragraph.claims
+    )
+    report = verify_paragraph(
+        paragraph.model_copy(update={"claims": claims}), sheet, text, lambda _: None
+    )
+    assert not report.passed
+    assert message in report.failures[0].message
+
+
+def test_a_doubt_about_one_section_survives_a_conflict_about_another_value():
+    first = held(status="ok")
+    second = held(
+        status="ok",
+        attributes={"multiple": 2.0},
+        evidence={"multiple": {"quote": "two x", "span": {"start": 9, "end": 14}}},
+    )
+    price = {"original_issue_price": {"quote": "$5", "span": {"start": 20, "end": 22}}}
+    third = held(status="ok", attributes={"original_issue_price": 5.0}, evidence=price)
+    merged = _merge([first, second, held_for_review(third, ["original_issue_price"])], "c")
+    assert merged.status is Status.conflict_detected
+    assert merged.to_review == ("original_issue_price",)
+
+    settled = settle(merged, [("multiple", 1), ("participating", False)], "one x and two x")
+    assert settled.status is Status.needs_review
+    assert settled.to_review == ("original_issue_price",)
+    done = settle(
+        merged,
+        [("multiple", 1), ("participating", False), ("original_issue_price", 5)],
+        "one x and two x",
+    )
+    assert (done.status, done.user_confirmed) == (Status.ok, ("multiple", "original_issue_price"))

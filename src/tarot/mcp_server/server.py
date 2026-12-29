@@ -12,7 +12,7 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
@@ -41,14 +41,13 @@ from tarot.schemas import (
 from tarot.schemas.extraction import ExtractedClause, StatedSeniority, to_gold
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.simulation.payout import simulate_payout
-from tarot.slice.rules import RuleError, load_rules, score_clause
+from tarot.slice.confirm import Choice, ChoiceRejected, settle
+from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
 
+_CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 SUFFIXES = {".htm", ".html", ".txt", ".pdf", ".docx"}
-# shortcut: slice/run.py loads the same file, load it once in slice/rules.py when W2-01 adds more
-_RULES = load_rules(Path(__file__).parents[3] / "rules" / "liquidation_preference.yaml")
-
 _OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
 
 
@@ -132,6 +131,10 @@ class ScoreResult(_ClauseResult):
     result: RuleResult | None = None
 
 
+class ConfirmResult(ScoreResult):
+    clause: ExtractedClause
+
+
 class PayoutToolResult(_ClauseResult):
     result: PayoutResult | None = None
 
@@ -140,6 +143,7 @@ class PayoutToolResult(_ClauseResult):
 class _Run:
     records: list[TraceRecord]
     text_sha256: str
+    text: str
 
 
 def _read_run(
@@ -170,11 +174,15 @@ def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
         )
     parsed = d.store.get(document_id)
     text_sha256 = sha256_hex(parsed.text) if parsed else None
-    if text_sha256 is None or any(r.text_sha256 not in (None, text_sha256) for r in records):
+    if (
+        parsed is None
+        or text_sha256 is None
+        or any(r.text_sha256 not in (None, text_sha256) for r in records)
+    ):
         raise ToolError(
             f"document {document_id!r} has changed since run {run_id!r} started: start a new run"
         )
-    return _Run(records, text_sha256)
+    return _Run(records, text_sha256, parsed.text)
 
 
 def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
@@ -192,7 +200,7 @@ def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
     return newest
 
 
-def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
+def _extracted_clause(run: _Run, clause_id: str) -> ExtractedClause:
     record = _newest_extraction(run).get(clause_id)
     if record is None:
         raise ToolError(f"unknown clause_id {clause_id!r} in run {run.records[0].run_id!r}")
@@ -202,6 +210,37 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
         raise ToolError(
             f"clause {clause_id!r} in run {record.run_id!r} is not a valid liquidation preference"
         ) from error
+
+
+def _choices(run: _Run, clause_id: str) -> list[Choice]:
+    extraction = _newest_extraction(run)[clause_id]
+    after = run.records[run.records.index(extraction) + 1 :]
+    try:
+        return [
+            _CHOICE.validate_python((record.input["attribute"], record.input["value"]))
+            for record in after
+            if record.step == "confirm_value" and record.clause_id == clause_id
+        ]
+    except (KeyError, ValidationError) as error:
+        run_id = extraction.run_id
+        raise ToolError(f"the choices for {clause_id!r} in run {run_id!r} are not valid") from error
+
+
+def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
+    clause = _extracted_clause(run, clause_id)
+    choices = _choices(run, clause_id)
+    return settle(clause, choices, run.text) if choices else clause
+
+
+def _score(
+    clause: ExtractedClause, held: str | None
+) -> tuple[Status, str | None, RuleResult | None]:
+    if clause.status is not Status.ok:
+        return clause.status, held, None
+    try:
+        return clause.status, None, score_clause(clause, rules_for(clause.clause_type))
+    except RuleError as error:
+        return Status.needs_review, str(error), None
 
 
 def _held_reason(run: _Run, clause_id: str) -> str | None:
@@ -218,10 +257,10 @@ def _is_sole_series(run: _Run) -> bool:
 
 
 def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause | None:
-    if record.status is not Status.ok:
-        return None
     if _is_preference(record):
         return to_gold(_stored_clause(run, clause_id), _is_sole_series(run))
+    if record.status is not Status.ok:
+        return None
     # shortcut: other clause types are read as ontology types until W2-01 and W2-02 extract them
     try:
         return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
@@ -469,12 +508,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = clause.status, _held_reason(run, clause_id), None
-        if status is Status.ok:
-            try:
-                scored = score_clause(clause, _RULES)
-            except RuleError as error:
-                status, reason = Status.needs_review, str(error)
+        status, reason, scored = _score(clause, _held_reason(run, clause_id))
         result = ScoreResult(
             document_id=document_id,
             run_id=run_id,
@@ -484,6 +518,62 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             result=scored,
         )
         _trace_clause(d, run, "score_clause", result)
+        return result
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=False, idempotent_hint=False
+        )
+    )
+    async def confirm_value(
+        document_id: str,
+        run_id: str,
+        clause_id: str,
+        attribute: str,
+        value: bool | int | float | str | list[str] | None,
+    ) -> ConfirmResult:
+        """Record the value that the user chose or typed for an attribute in doubt, and score the
+        clause again once nothing is in doubt. Send only what the user said, never a guess. A value
+        from the document keeps its quote, any other value is marked as supplied by the user. Null
+        means that the document does not state the attribute. The last choice counts."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        extracted = _extracted_clause(run, clause_id)
+        arguments: dict[str, JsonValue] = {
+            "document_id": document_id,
+            "run_id": run_id,
+            "clause_id": clause_id,
+            "attribute": attribute,
+            "value": [*value] if isinstance(value, list) else value,
+        }
+        try:
+            choice = _CHOICE.validate_python((attribute, value))
+            clause = settle(extracted, [*_choices(run, clause_id), choice], run.text)
+        except ValidationError as error:
+            raise ToolError(f"{attribute}: the value is not valid") from error
+        except ChoiceRejected as error:
+            raise ToolError(str(error)) from error
+        status, reason, scored = _score(clause, _held_reason(run, clause_id))
+        result = ConfirmResult(
+            document_id=document_id,
+            run_id=run_id,
+            clause_id=clause_id,
+            status=status,
+            reason=reason,
+            result=scored,
+            clause=clause,
+        )
+        _trace(
+            d,
+            "confirm_value",
+            arguments,
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=run.text_sha256,
+            status=status,
+            clause_id=clause_id,
+        )
         return result
 
     @mcp.tool(name="simulate_payout", annotations=ToolAnnotations(read_only_hint=True))
@@ -502,7 +592,9 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         amounts = {name: _number(name, text) for name, text in deal.items()}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, payout = clause.status, _held_reason(run, clause_id), None
+        status, reason, payout = clause.status, None, None
+        if status is not Status.ok:
+            reason = _held_reason(run, clause_id)
         if status is Status.ok and _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         elif status is Status.ok:

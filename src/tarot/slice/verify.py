@@ -22,7 +22,12 @@ from tarot.schemas.reading import (
     VerifierReport,
 )
 from tarot.simulation.payout import COMMON
-from tarot.slice.explain import PLAIN_SERIES, render_template
+from tarot.slice.explain import (
+    CONFIRMED_BY_YOU,
+    PLAIN_SERIES,
+    SUPPLIED_BY_YOU,
+    render_template,
+)
 
 PolicyCheck = Callable[[str], str | None]
 """Takes the paragraph text. Returns None if it is clean, or a message naming the violation."""
@@ -670,8 +675,16 @@ def _number_errors(claim: Claim, sheet: FactSheet) -> Iterator[str]:
 def _citation_error(claim: Claim, sheet: FactSheet) -> str | None:
     match claim.source:
         case AttributeSource(name=name):
-            if name not in sheet.clause.evidence:
+            clause = sheet.clause
+            if name not in clause.evidence and name not in clause.user_supplied:
                 return f"attribute {name!r} is not stated in the document"
+            for words, names in (
+                (SUPPLIED_BY_YOU, clause.user_supplied),
+                (CONFIRMED_BY_YOU, clause.user_confirmed),
+            ):
+                if (name in names) != (words in claim.text):
+                    needed = "does not say" if name in names else "wrongly says"
+                    return f"the claim on {name!r} {needed} {words!r}"
         case RuleSource(rule_id=rule_id):
             if rule_id not in dict(sheet.rule_result.fired):
                 return f"rule {rule_id!r} did not fire"
