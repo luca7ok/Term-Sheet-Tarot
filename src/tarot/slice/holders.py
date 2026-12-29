@@ -1,6 +1,8 @@
 import re
+from collections.abc import Iterator
 from fractions import Fraction
-from typing import Any
+from itertools import pairwise
+from typing import Any, NamedTuple
 
 from tarot.ontology.clauses import DragHolder, VetoMatter, VotingThreshold
 
@@ -181,29 +183,93 @@ _VOTE_GOES_ON = re.compile(
     re.IGNORECASE,
 )
 
-_SHARE = (
-    r"(?:majority|supermajority|%|percent|two[- ]thirds|thirds|requisite|required|holders|vote"
-    r"|consent|approval|approved by|approve)"
+_NOT_COUNTED = re.compile(
+    r"\((?:(?:the|each|collectively|together),?\s+)*\"[^()]*\)"
+    r"|\b(?:whether or not|with or without|(?:regardless|irrespective) of whether|even if)\b"
+    r"[^.,;)]*"
+    r"|\bbut not\b[^.,;)]*",
+    re.IGNORECASE,
 )
-_TRIGGERS: dict[DragHolder, re.Pattern[str]] = {
-    DragHolder.board: re.compile(r"\bboard\b", re.IGNORECASE),
-    DragHolder.preferred_majority: re.compile(
-        rf"{_SHARE}[^.;]{{0,120}}?\b(?:preferred|series [a-z])\b", re.IGNORECASE
-    ),
-    DragHolder.common_majority: re.compile(
-        rf"{_SHARE}[^.;]{{0,120}}?\bcommon\b(?! stock (?:basis|issu))", re.IGNORECASE
-    ),
-}
-_TRIGGERS_THE_DRAG = re.compile(
-    r"\b(?:approv\w+|consent\w*|elect\w*|vote[sd]?|propos\w+|request\w*|decid\w+|requir\w+"
-    r"|agree\w*|accept\w*|majority)\b",
+_VOTING_SHARE = (
+    r"(?:\b(?:super-?\s?)?majority\b|\b(?:requisite|required)\b"
+    r"|(?<![\d.])(?:[5-9]\d|100)(?:\.\d+)?(?:\s*-?\s*\d/\d)?\s*(?:%|per\s?cent\b)"
+    r"|\b(?:fifty|sixty|seventy|eighty|ninety|hundred)\b[^,;.]{0,25}?\bper\s?cent\b"
+    r"|\b(?:one[- ]half|two[- ]thirds|three[- ](?:fourths|quarters|fifths)|four[- ]fifths)\b)"
+)
+_NEXT_CLASS = r"(?:of\s+)?(?:the\s+)?(?:series|preferred|common)"
+_OF_THE_SAME_SHARE = (
+    r"(?:(?!\b(?:board|each|every|any|shall|will|approv\w+)\b|\ball\s+(?:\w+\s+)?holders\b|;"
+    r"|,\s*(?:the\s+holders\s+of\s+)?(?:at\s+least\s+)?\d"
+    rf"|\b(?:and|or)\b(?!\s+(?:outstanding|issued|issuable|{_NEXT_CLASS})\b))[^.]){{0,200}}?"
+    r"\b(?:preferred|common|series\s+[\w-]+)$"
+)
+_HAS_VOTING_SHARE = re.compile(_VOTING_SHARE + _OF_THE_SAME_SHARE, re.IGNORECASE)
+_COMMON = (
+    r"(?<!converted to )(?<!converted into )\bcommon\b"
+    r"(?!\s+stock\s+(?:basis|(?:then\s+)?(?:issued\s+(?:or|and)\s+)?issuable)\b)"
+)
+_TRIGGER = re.compile(
+    rf"(?P<board>\bboard\b)|(?P<preferred_majority>{_PREFERRED})|(?P<common_majority>{_COMMON})",
+    re.IGNORECASE,
+)
+_OTHER_APPROVERS = re.compile(
+    r"(?<!held by )(?<!held by the )"
+    r"\b(?:investors?|sponsors?|founders?|lenders?|key holders?|(?:stock|share)holders?"
+    r"|(?:requisite|required|majority)\s+holders?)\b"
+    r"(?!\s+(?:holding|owning|representing|of\s+(?!the\s+(?:company|corporation))))",
+    re.IGNORECASE,
+)
+_A_SALE = (
+    r"\b(?:sales?|sell|merge|mergers?|consolidation|transactions?|transfers?|acquisition|offer"
+    r"|proposal|reorganization|disposition|liquidation event|change (?:of|in) control|drag)\b"
+)
+_LINKS_TO_A_SALE = re.compile(_A_SALE, re.IGNORECASE)
+_CONDITION_STARTS = re.compile(
+    r"\b(?:if|when|whenever|once|unless|until|upon(?!\s+(?:the\s+)?conversion)|provided|but"
+    r"|in the event)\b",
+    re.IGNORECASE,
+)
+_DRAGGED = re.compile(
+    r"\b(?:each|every|all|any|the (?=other|remaining))\s*"
+    r"(?:(?:of the|other|such|remaining|existing|preferred|common|minority|selling)\s+)*"
+    r"(?:stock|share|security)?(?:holders?|party|parties|investors?|founders?)\b",
+    re.IGNORECASE,
+)
+_APPROVES = re.compile(
+    r"\b(?:approves?|consents?(?=\s+to\b)|elects?|votes?|proposes?|requests?|requires?|decides?"
+    r"|agrees?|accepts?|determines?|desires?|wish(?:es)?"
+    r"|(?:have|has|had)\s+(?:\w+\s+)?(?:approved|consented|elected|voted|proposed|requested"
+    r"|decided|agreed|accepted|determined))\b",
+    re.IGNORECASE,
+)
+_APPROVED_BY = re.compile(
+    r"\b(?:approv(?:al|ed)|consent(?:ed\s+to)?|request(?:ed)?|elect(?:ion|ed)|votes?|required"
+    r"|propos(?:al|ed)|direct(?:ion|ed)|authori[sz](?:ation|ed)|accepted|demand|instruct(?:ions?|ed))"
+    r"(?:\s+in\s+writing)?\s+(?:of|by|from)\b",
+    re.IGNORECASE,
+)
+_APPROVERS_END = re.compile(
+    rf"\b(?:shall|will|may|must|then|is|are|has|have)\b|;(?!\s*(?:and|or)\b)|{_DRAGGED.pattern}"
+    rf"|{_APPROVES.pattern}",
     re.IGNORECASE,
 )
 _NOT_A_TRIGGER = re.compile(
     r"\b(?:without|regardless of|other than|not require|no|need not|instead of|except)\b",
     re.IGNORECASE,
 )
-_NEAR = 150
+_NOT_APPROVED = re.compile(
+    r"\b(?:not|never)\s+(?:\w+\s+){0,2}?(?:approv|consent|vote|elect|propos|request|accept)",
+    re.IGNORECASE,
+)
+_OR_INSIDE_A_PHRASE = re.compile(
+    r"\bor\s+(?:(?:by|a|an|any|other|another|similar|written|asset|stock|share)\s+)*"
+    rf"(?:consent|proxy|otherwise|more|committee|issuable)\b"
+    rf"|\bor\s+(?:(?:a|an|any|other|another|similar|asset|stock|share)\s+)*{_A_SALE}"
+    r"|\band\s+outstanding\b",
+    re.IGNORECASE,
+)
+_ALSO = re.compile(r"\b(?:also|in addition|additionally|as well|both)\b", re.IGNORECASE)
+_NEAR = 80
 
 _FOUNDER = r"\b(?:founders?|key holders?)\b"
 _CARVED_OUT = (
@@ -261,8 +327,61 @@ def threshold_named(text: str) -> set[VotingThreshold]:
     return found
 
 
-def holders_named(text: str) -> set[DragHolder]:
-    return {holder for holder, words in _TRIGGERS.items() if words.search(text)}
+class _Mention(NamedTuple):
+    holder: DragHolder
+    start: int
+    stop: int
+    part: tuple[int, int]
+    approves_a_sale: bool
+
+
+def _approving_parts(text: str, first: int, last: int) -> Iterator[tuple[int, int, bool]]:
+    for verb in _APPROVES.finditer(text, first, last):
+        starts = [match.end() for match in _CONDITION_STARTS.finditer(text, first, verb.start())]
+        start = max(starts, default=first)
+        if not _DRAGGED.search(text, start, verb.start()):
+            linked = _LINKS_TO_A_SALE.search(text, verb.end(), min(last, verb.end() + _NEAR))
+            yield start, verb.start(), linked is not None
+    for verb in _APPROVED_BY.finditer(text, first, last):
+        end = _APPROVERS_END.search(text, verb.end(), last)
+        stop = end.start() if end else last
+        linked = _LINKS_TO_A_SALE.search(
+            text, max(first, verb.start() - _NEAR), min(last, stop + _NEAR)
+        )
+        yield verb.end(), stop, linked is not None
+
+
+def _trigger_mentions(block: str) -> list[_Mention]:
+    mentions = []
+    edges = [0, *(end.end() for end in _SENTENCE_END.finditer(block)), len(block)]
+    for first, last in pairwise(edges):
+        for start, stop, linked in _approving_parts(block, first, last):
+            for match in _TRIGGER.finditer(block, start, stop):
+                holder = DragHolder(str(match.lastgroup))
+                if holder is DragHolder.board or _HAS_VOTING_SHARE.search(
+                    block[start : match.end()]
+                ):
+                    mentions.append(_Mention(holder, *match.span(), (start, stop), linked))
+    return mentions
+
+
+def _names_an_unclear_approver(block: str, part: tuple[int, int], known: set[int]) -> bool:
+    classes = {match.start() for match in _TRIGGER.finditer(block, *part)}
+    return bool(classes - known) or _OTHER_APPROVERS.search(block, *part) is not None
+
+
+def _one_group_is_enough(block: str, mentions: list[_Mention]) -> bool:
+    first_named: dict[DragHolder, _Mention] = {}
+    for mention in sorted(mentions, key=lambda mention: mention.start):
+        first_named.setdefault(mention.holder, mention)
+    for one, other in pairwise(first_named.values()):
+        gap = block[one.stop : other.start]
+        joined = re.findall(r"\b(?:and/or|and|or)\b", _OR_INSIDE_A_PHRASE.sub(" ", gap), re.I)
+        if joined and joined[-1].lower() != "and":
+            return True
+        if _SENTENCE_END.search(gap) and not _ALSO.search(block, one.stop, other.part[1] + _NEAR):
+            return True
+    return False
 
 
 def _consenting_groups(text: str) -> set[str]:
@@ -329,14 +448,28 @@ def _unsupported_threshold(
 
 
 def _unsupported_holders(value: Any, quote: str, before: str, after: str) -> str | None:
-    if not _TRIGGERS_THE_DRAG.search(before[-_NEAR:] + quote + after[:_NEAR]):
+    block, start, stop = before + quote + after, len(before), len(before + quote)
+    for pattern in (_EXCEPTION_IN_BRACKETS, _NOT_COUNTED):
+        block = pattern.sub(lambda match: " " * len(match[0]), block)
+    mentions = _trigger_mentions(block)
+    quoted = [m for m in mentions if m.start < stop and m.stop > start]
+    if not quoted:
         return "the quote does not say whose approval triggers the sale"
-    if _NOT_A_TRIGGER.search(before[-40:] + quote):
+    if _NOT_A_TRIGGER.search(block, max(0, start - 40), stop) or _NOT_APPROVED.search(
+        block, max(0, start - 40), stop + 40
+    ):
         return "the sentence limits or denies this approval"
-    if holders_named(quote) != set(value):
+    if {mention.holder for mention in quoted} != set(value):
         return "the quote does not name exactly these holders"
-    if holders_named(before[-_NEAR:] + quote + after[:_NEAR]) != set(value):
-        return "the sentence names another group whose approval counts"
+    parts = {mention.part for mention in quoted}
+    counted = {m.holder for m in mentions if m.approves_a_sale or m.part in parts}
+    known = {mention.start for mention in mentions}
+    if counted != set(value) or any(_names_an_unclear_approver(block, p, known) for p in parts):
+        return "the text names another group whose approval counts"
+    if any(_UPPER_LIMIT.search(block, *part) for part in parts):
+        return "the text gives an upper limit, not a majority"
+    if _one_group_is_enough(block, quoted):
+        return "the approval of one of these groups is enough"
     return None
 
 
@@ -357,6 +490,8 @@ def _rest_of_sentence(quote: str, before: str, after: str) -> tuple[str, str]:
 
 
 def unsupported_choice(name: str, value: Any, quote: str, before: str, after: str) -> str | None:
+    if name == "trigger_holders":
+        return _unsupported_holders(value, quote, before, after)
     before, after = _rest_of_sentence(quote, before, after)
     sentence = before + quote + after
     match name:
@@ -364,8 +499,6 @@ def unsupported_choice(name: str, value: Any, quote: str, before: str, after: st
             return _unsupported_matters(value, quote, sentence)
         case "voting_threshold":
             return _unsupported_threshold(value, quote, before, after, sentence)
-        case "trigger_holders":
-            return _unsupported_holders(value, quote, before, after)
         case "founder_carve_outs":
             return _unsupported_carve_out(value, quote)
     return None

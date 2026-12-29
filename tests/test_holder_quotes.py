@@ -1,7 +1,7 @@
 import pytest
 from test_rules_control import extract, quoted
 
-from tarot.ontology.clauses import ClauseType, VetoMatter
+from tarot.ontology.clauses import ClauseType, DragHolder, VetoMatter
 from tarot.schemas.status import Status
 from tarot.slice.rules import rules_for, score_clause
 
@@ -309,3 +309,199 @@ def test_common_wordings_of_a_threshold_are_accepted(value, quote, block):
 )
 def test_the_vote_of_another_group_is_not_the_threshold(quote, block):
     assert threshold_status("majority", quote, block.format(quote)) is Status.needs_review
+
+
+ALL_HOLDERS = list(DragHolder)
+PREFERRED, COMMON = "preferred_majority", "common_majority"
+OF_PREFERRED = "the holders of a majority of the Preferred Stock"
+OF_COMMON = "the holders of a majority of the Common Stock"
+NO_CARVE_OUT = " The Founders are also bound by this Section."
+
+
+def trigger_status(holders, quote, block):
+    return read(DA, block, trigger_holders=(holders, quote)).status
+
+
+def drag_score(holders, quote, block):
+    stated = {
+        "trigger_holders": (holders, quote),
+        "founder_carve_outs": (False, "The Founders are also bound"),
+    }
+    return score(DA, block + NO_CARVE_OUT, **stated)
+
+
+@pytest.mark.parametrize(
+    ("holders", "quote", "block", "points"),
+    [
+        (
+            ["board"],
+            "If the Board approves",
+            "{} a sale of the Company, each holder of Preferred Stock and Common Stock shall sell "
+            "its shares.",
+            40,
+        ),
+        (
+            ["board"],
+            "If the Board approves a sale of the Company, each holder of Preferred Stock and "
+            "Common Stock shall sell its shares",
+            "{}.",
+            40,
+        ),
+        (
+            [PREFERRED],
+            f"If {OF_PREFERRED} approve a sale of the Company",
+            "{}, each holder of Common Stock shall sell its shares.",
+            50,
+        ),
+        (
+            [PREFERRED],
+            f"If {OF_PREFERRED} approve a sale of the Company",
+            "{}, whether or not the Board approves it, each holder shall sell its shares.",
+            50,
+        ),
+        (
+            [PREFERRED],
+            f"If {OF_PREFERRED} (but not the Board) approve a sale of the Company",
+            "{}, each holder shall sell its shares.",
+            50,
+        ),
+        (
+            ALL_HOLDERS,
+            f"if the Board and {OF_PREFERRED} and of the Common Stock approve a Sale of the "
+            "Company",
+            "In addition, {}, then each Stockholder agrees to vote its shares for it.",
+            20,
+        ),
+        (
+            ALL_HOLDERS,
+            f"(i) the Board; (ii) {OF_PREFERRED}; and (iii) {OF_COMMON} approve a merger or sale",
+            "In the event that {} of the Company in writing, specifying that this Section 3 shall "
+            "apply, then each Stockholder shall, if the sale requires stockholder approval, vote "
+            "all shares in favor of it and take all actions reasonably requested by the Board.",
+            20,
+        ),
+        (
+            ALL_HOLDERS,
+            "the Board of Directors, the holders of at least a majority of the outstanding shares "
+            f"of Preferred Stock, voting as a separate class, and {OF_COMMON} approve",
+            "In the event that {} a Sale of the Company, then each Stockholder hereby agrees: (a) "
+            "to vote all Shares in favor of such Sale; (b) if it is a Stock Sale, to sell the same "
+            "proportion of shares of Common Stock and Preferred Stock as is being sold; and (c) to "
+            "refrain from exercising any dissenters' rights.",
+            20,
+        ),
+        (
+            ["board", PREFERRED],
+            f"approved by the Board and by the vote or written consent of {OF_PREFERRED}",
+            "Each Stockholder shall vote for any Sale of the Company {}.",
+            40,
+        ),
+        (
+            [PREFERRED],
+            "the holders of at least 60% of the Common Stock issued or issuable upon conversion of "
+            "the Preferred Stock",
+            "If {} approve a sale of the Company, each other holder shall sell its shares.",
+            50,
+        ),
+        (
+            ["board", PREFERRED],
+            f"the Board, by vote or written consent, and {OF_PREFERRED}",
+            "If {} approve a merger or sale of the Company, each holder shall sell its shares.",
+            40,
+        ),
+        (
+            ALL_HOLDERS,
+            "the Board and the holders of at least 85% of the outstanding shares of Common Stock "
+            "and Preferred Stock",
+            "If {}, voting together as a single class, approve a Sale of the Company, then each "
+            "Holder agrees to sell.",
+            20,
+        ),
+    ],
+)
+def test_the_groups_that_approve_the_sale_are_accepted(holders, quote, block, points):
+    assert drag_score(holders, quote, block.format(quote)) == points
+
+
+@pytest.mark.parametrize(
+    ("holders", "quote", "block"),
+    [
+        (
+            ALL_HOLDERS,
+            "If the Board approves a sale of the Company, each holder of Preferred Stock and "
+            "Common Stock shall sell its shares",
+            "{}.",
+        ),
+        (
+            [PREFERRED, COMMON],
+            f"If {OF_PREFERRED} approve a sale of the Company, each holder of Common Stock",
+            "{} shall sell its shares.",
+        ),
+        (
+            ["board", PREFERRED],
+            f"If {OF_PREFERRED} approve a sale of the Company, whether or not the Board approves",
+            "{} it, each holder shall sell its shares.",
+        ),
+        (
+            ["board", PREFERRED],
+            f"If {OF_PREFERRED} (but not the Board) approve",
+            "{} a sale of the Company, each holder shall sell its shares.",
+        ),
+        (
+            [PREFERRED],
+            "the holders of 10% of the Preferred Stock",
+            "If {} approve a sale, it binds.",
+        ),
+        ([PREFERRED], "less than a majority of the Preferred", "If {} approve a sale, it binds."),
+        ([PREFERRED], "any holder of Preferred Stock", "If {} approves a sale, all shall sell."),
+        (
+            ["board"],
+            "the Board",
+            "If {} and the holders of 10% of the Preferred Stock approve a sale, all shall sell.",
+        ),
+        (
+            ["board"],
+            "the Board",
+            "If {} and the Requisite Holders approve a sale, all holders shall sell.",
+        ),
+        (
+            [PREFERRED],
+            f"If {OF_PREFERRED} approve",
+            "{} a sale of the Company, each holder shall sell its shares. The Board and "
+            f"{OF_COMMON} must also approve the sale.",
+        ),
+        (
+            [PREFERRED],
+            OF_PREFERRED,
+            "If {}, who hold their shares under the agreement that they signed with the Company at "
+            "the first closing and who are listed in the first schedule to this agreement as it "
+            f"may be amended from time to time, and {OF_COMMON} approve a sale, each holder shall "
+            "sell its shares.",
+        ),
+        (["board"], "the Board", "If {} does not approve a sale of the Company, no one may sell."),
+    ],
+)
+def test_groups_that_do_not_make_the_whole_approval_need_review(holders, quote, block):
+    assert trigger_status(holders, quote, block.format(quote)) is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    ("holders", "quote"),
+    [
+        (ALL_HOLDERS, f"the Board or {OF_PREFERRED} or {OF_COMMON}"),
+        (ALL_HOLDERS, f"the Board, {OF_PREFERRED} or {OF_COMMON}"),
+        (["board", PREFERRED], f"either the Board or {OF_PREFERRED}"),
+        (["board", PREFERRED], f"the Board and/or {OF_PREFERRED}"),
+        (["board", PREFERRED], f"the Board (or, after 2026, {OF_PREFERRED})"),
+        (["board", PREFERRED], f"the Board approves a sale or {OF_PREFERRED}"),
+        ([PREFERRED, COMMON], "the holders of a majority of the Preferred Stock or Common Stock"),
+    ],
+)
+def test_groups_of_which_one_is_enough_need_review(holders, quote):
+    block = f"If {quote} approve a sale of the Company, each holder shall sell its shares."
+    assert trigger_status(holders, quote, block) is Status.needs_review
+
+
+def test_groups_that_may_each_force_a_sale_in_its_own_sentence_need_review():
+    quote = f"The Board may approve a sale. {OF_PREFERRED.capitalize()} may approve a sale"
+    assert trigger_status(["board", PREFERRED], quote, f"{quote}.") is Status.needs_review
