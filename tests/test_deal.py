@@ -1096,3 +1096,166 @@ def test_a_short_name_does_not_hide_two_legal_forms():
     deal, _, _ = read(text, {"company_name": entries})
     assert deal.terms["company_name"].status is Status.conflict_detected
     assert {c.value for c in deal.terms["company_name"].candidates} == set(names)
+
+
+@pytest.mark.parametrize(
+    ("line", "entry"),
+    [
+        (
+            "Post-Money Valuation: approximately $40,000,000",
+            quoted("40000000", "Post-Money Valuation: approximately $40,000,000"),
+        ),
+        (
+            "Post-Money Valuation: $12,000,000\nPost-Money Valuation: $14,000,000",
+            [
+                quoted("12000000", "Post-Money Valuation: $12,000,000"),
+                quoted("14000000", "Post-Money Valuation: $14,000,000"),
+            ],
+        ),
+    ],
+)
+def test_ownership_waits_for_a_post_money_that_is_in_doubt(tmp_path, line, entry):
+    text, reply = without(FULL, REPLY, "post_money")
+    filing = payout_filing(tmp_path, text + line + "\n", reply | {"post_money": entry})
+    deal = call(filing.deps, "extract_deal_terms", **RUN).structured_content["deal"]
+    assert deal["ownership"] is None
+    assert deal["ownership_reason"] == "the post-money valuation is not settled"
+    skipped = call(filing.deps, "simulate_payout", **CLAUSE).structured_content
+    assert (skipped["status"], skipped["reason"], skipped["result"]) == (
+        "missing_evidence",
+        "payout skipped: the post-money valuation is not settled",
+        None,
+    )
+    typed = call(filing.deps, "supply_deal_term", **RUN, name="post_money", value="$10,000,000")
+    assert typed.structured_content["deal"]["ownership"] == "0.2"
+    assert call(filing.deps, "simulate_payout", **CLAUSE).structured_content["status"] == "ok"
+
+
+def payout_filing(tmp_path, deal_text, reply):
+    sections = (ONE_X, "Section 9 Deal. Terms.\n" + deal_text)
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, *sections)
+    filing.run()
+    filing.deps.llm, _ = model(reply)
+    return filing
+
+
+def test_a_post_money_that_the_two_readers_read_differently_gives_no_ownership():
+    page = Page(
+        number=1,
+        engine=PageEngine.paddleocr_vl,
+        span=Span(start=0, end=len(FULL)),
+        image="a" * 64 + "-page-1.png",
+    )
+    again = PageReading(text=FULL.replace("$10,000,000", "$40,000,000"))
+    deal, _, _ = read(FULL, REPLY, pages=(page,), read_again=lambda image: again)
+    assert deal.missing == ("post_money",)
+    assert deal.ownership is None
+
+
+PLAIN = "Investment Amount: $2,000,000\nValuation: $8,000,000\n"
+PLAIN_REPLY = {"invested": REPLY["invested"]}
+
+
+def choose(deal, *choices):
+    named = [(DealTermName(name), value) for name, value in choices]
+    return supply(deal, [(name, typed_value(deal, name, value, None)) for name, value in named])
+
+
+def test_the_user_can_change_which_valuation_a_plain_one_is():
+    deal, _, _ = read(PLAIN, PLAIN_REPLY)
+    pre = choose(deal, ("pre_money", "8000000"))
+    assert pre.terms["post_money"].status is Status.missing_evidence
+    assert "post_money" not in pre.missing
+    post = choose(deal, ("pre_money", "8000000"), ("post_money", "8000000"))
+    assert post.terms["pre_money"].status is Status.missing_evidence
+    assert post.conflict is None
+    assert post.ownership == Decimal("0.25")
+
+
+def test_another_value_for_pre_money_does_not_settle_the_plain_valuation():
+    deal, _, _ = read(PLAIN, PLAIN_REPLY)
+    other = choose(deal, ("pre_money", "7000000"))
+    assert other.terms["post_money"].status is Status.needs_review
+    assert other.ownership is None
+
+
+def test_a_value_that_the_user_chose_is_marked_as_confirmed():
+    deal, _, _ = read(PLAIN, PLAIN_REPLY)
+    named = choose(deal, ("pre_money", "8000000")).terms["pre_money"]
+    assert (named.user_confirmed, named.user_supplied) == (True, False)
+    typed = choose(deal, ("pre_money", "7000000")).terms["pre_money"]
+    assert (typed.user_confirmed, typed.user_supplied) == (False, True)
+    assert not any(term.user_confirmed for term in deal.terms.values())
+
+
+def test_a_confirmed_term_needs_a_quote_from_the_document():
+    typed = {"value": "5", "currency": "USD"}
+    with pytest.raises(ValidationError, match="confirmed"):
+        DealTerm(status="ok", stated=typed, user_supplied=True, user_confirmed=True)
+    with pytest.raises(ValidationError, match="confirmed"):
+        DealTerm(status="needs_review", user_confirmed=True)
+
+
+def test_amounts_in_two_currencies_can_be_repaired_by_the_user():
+    text, reply = without(FULL, REPLY, "post_money")
+    text = text.replace("Amount: $", "Amount: \u20ac")
+    reply["invested"] = quoted("2000000", "Investment Amount: \u20ac2,000,000")
+    deal, _, _ = read(text, reply)
+    assert (deal.status, deal.missing) == (Status.needs_review, ("invested", "pre_money"))
+    fixed = choose(deal, ("invested", "$2,000,000"))
+    assert (fixed.status, fixed.missing, fixed.ownership) == (Status.ok, (), Decimal("0.2"))
+
+
+def test_a_term_that_a_typed_value_contradicts_can_be_corrected():
+    text, reply = without(FULL, REPLY, "post_money")
+    deal, _, _ = read(text.replace("Shares sold", "Sold"), reply)
+    assert "invested" not in deal.missing
+    first = ("post_money", "11000000")
+    in_conflict = choose(deal, first)
+    assert in_conflict.missing[:3] == ("invested", "pre_money", "post_money")
+    fixed = choose(deal, first, ("invested", "3000000"))
+    assert (fixed.conflict, fixed.terms["invested"].user_supplied) == (None, True)
+    assert choose(deal, first, ("invested", "3000000"), ("invested", "3000000")) == fixed
+    with pytest.raises(DealRejected, match="not in doubt"):
+        choose(deal, ("invested", "3000000"))
+
+
+@pytest.mark.parametrize(
+    ("post", "is_conflict"),
+    [("$10 million ($10,000,000)", True), ("$10,000,000", True), ("$10 million", False)],
+)
+def test_the_most_exact_way_an_amount_is_written_sets_the_rounding(post, is_conflict):
+    text = f"Pre-Money: $8,000,000\nInvestment: $2,400,000\nPost-Money: {post}\n"
+    reply = {
+        "pre_money": quoted("8000000", "Pre-Money: $8,000,000"),
+        "invested": quoted("2400000", "Investment: $2,400,000"),
+        "post_money": quoted("10000000", f"Post-Money: {post}"),
+    }
+    deal, _, _ = read(text, reply)
+    assert (deal.conflict is not None) is is_conflict
+
+
+@pytest.mark.parametrize(
+    ("typed", "stored_value", "is_confirmed"),
+    [
+        ("Acme Robotics, Inc.", "Acme Robotics, Inc.", False),
+        ("Acme Robotics", "Acme Robotics, LLC", True),
+        ("ACME ROBOTICS L.L.C.", "Acme Robotics, LLC", True),
+        ("Beta, LLC", "Beta, LLC", False),
+    ],
+)
+def test_a_typed_company_name_is_not_replaced_by_another_company(typed, stored_value, is_confirmed):
+    names = ["Acme Robotics, LLC", "Other Name, LLC"]
+    text = "".join(f"Company: {name}\n" for name in names)
+    deal, _, _ = read(text, {"company_name": [quoted(n, f"Company: {n}") for n in names]})
+    term = choose(deal, ("company_name", typed)).terms["company_name"]
+    assert term.stated.value == stored_value
+    assert (term.user_confirmed, term.user_supplied) == (is_confirmed, not is_confirmed)
+
+
+def test_a_typed_short_name_that_fits_two_companies_stays_as_typed():
+    names = ["Acme Robotics, LLC", "Acme Robotics, Inc."]
+    text = "".join(f"Company: {name}\n" for name in names)
+    deal, _, _ = read(text, {"company_name": [quoted(n, f"Company: {n}") for n in names]})
+    term = choose(deal, ("company_name", "Acme Robotics")).terms["company_name"]
+    assert (term.stated.value, term.user_supplied) == ("Acme Robotics", True)

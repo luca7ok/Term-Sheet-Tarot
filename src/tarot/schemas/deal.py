@@ -47,7 +47,10 @@ class DealTerm(TarotModel):
     candidates: tuple[StatedValue, ...] = Field(
         default=(), description="Every value found, when the document does not settle on one"
     )
-    user_supplied: StrictBool = False
+    user_supplied: StrictBool = Field(default=False, description="The user typed this value")
+    user_confirmed: StrictBool = Field(
+        default=False, description="The user chose this value from those in the document"
+    )
     reason: str | None = None
 
     @model_validator(mode="after")
@@ -56,6 +59,8 @@ class DealTerm(TarotModel):
             raise ValueError("a term has a value if and only if it is ok")
         if self.stated and (self.stated.evidence is None) != self.user_supplied:
             raise ValueError("a value has a quote unless the user supplied it")
+        if self.user_confirmed and (self.stated is None or self.user_supplied):
+            raise ValueError("a confirmed value has a quote from the document")
         if any(candidate.evidence is None for candidate in self.candidates):
             raise ValueError("a candidate comes from the document, so it has a quote")
         if self.status is Status.conflict_detected and len(self.candidates) < 2:

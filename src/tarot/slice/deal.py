@@ -66,6 +66,8 @@ _ONE_CLOSING = (
     r"(?:closing|tranche|instal\w+)\b"
 )
 _VALUATIONS = (DealTermName.pre_money, DealTermName.post_money)
+_SUM = {*_VALUATIONS, DealTermName.invested}
+_WORST_FIRST = (Status.conflict_detected, Status.needs_review, Status.missing_evidence)
 _LABELS: dict[DealTermName, tuple[str, str]] = {
     DealTermName.invested: (
         r"\b(?:invest\w*|purchase|aggregate|amount|proceeds|rais\w+|financing|offering"
@@ -710,7 +712,7 @@ def _unit(stated: StatedValue) -> Fraction:
     if stated.evidence is None:
         return Fraction(1)
     units = [a.unit for a in amounts(_normalize(stated.evidence.quote)) if a.currencies]
-    return max(units, default=Fraction(1))
+    return min(units, default=Fraction(1))
 
 
 def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
@@ -729,6 +731,7 @@ def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
     valuations = [stated for stated in (pre, invested, post) if stated]
     if len({stated.currency for stated in valuations}) > 1:
         reason = "the invested amount and the valuation are in different currencies"
+        missing |= {name for name in _SUM if terms[name].stated}
     elif pre and invested and post:
         computed = Fraction(pre.value) + Fraction(invested.value)
         if abs(computed - Fraction(post.value)) > max(map(_unit, valuations)) / 2:
@@ -741,10 +744,12 @@ def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
                 computed_post_money=computed_post_money,
             )
             reason = "pre-money plus invested is not the stated post-money"
-            missing |= {DealTermName.pre_money, DealTermName.invested, DealTermName.post_money}
+            missing |= _SUM
     if reason is None:
         if invested is None:
             reason = "the invested amount is not stated"
+        elif terms[DealTermName.post_money].status not in (Status.ok, Status.missing_evidence):
+            reason = "the post-money valuation is not settled"
         elif post is None and pre is None:
             reason = "the valuation is not stated"
         else:
@@ -758,23 +763,13 @@ def _finish(document_id: str, terms: dict[DealTermName, DealTerm]) -> DealTerms:
             else:
                 with localcontext(Context(prec=28)):
                     ownership = Decimal(share.numerator) / Decimal(share.denominator)
-    statuses = {terms[name].status for name in missing} - {Status.ok}
-    status = next(
-        (
-            status
-            for status in (
-                Status.conflict_detected,
-                Status.needs_review,
-                Status.missing_evidence,
-            )
-            if status in statuses
-        ),
-        Status.ok,
-    )
+    statuses = {terms[name].status for name in missing}
     if conflict:
         status = Status.conflict_detected
-    elif status is Status.ok and missing:
+    elif Status.ok in statuses and Status.conflict_detected not in statuses:
         status = Status.needs_review
+    else:
+        status = next((status for status in _WORST_FIRST if status in statuses), Status.ok)
     return DealTerms(
         document_id=document_id,
         status=status,
@@ -811,15 +806,32 @@ def typed_value(
     return _checked_amount(name, amount, known)
 
 
+def _chosen(name: DealTermName, original: DealTerm, typed: StatedValue) -> StatedValue | None:
+    offered = (*original.candidates, *([original.stated] if original.stated else []))
+    written = _normalize(typed.value).casefold()
+    exact = [c for c in offered if c == typed or _normalize(c.value).casefold() == written]
+    fitting = [c for c in exact or offered if _is_same(name, c, typed)]
+    return fitting[0] if len(_distinct(name, fitting)) == 1 else None
+
+
 def supply(deal: DealTerms, choices: Iterable[Choice]) -> DealTerms:
     terms = dict(deal.terms)
+    current = deal
     for name, typed in choices:
         original = deal.terms[name]
-        if original.status is Status.ok and name not in deal.missing:
+        may_change = {*deal.missing, *current.missing}
+        if terms[name] == original and original.status is Status.ok and name not in may_change:
             raise DealRejected(f"{name} is stated in the document and is not in doubt")
-        offered = (*original.candidates, *([original.stated] if original.stated else []))
-        quoted = next((c for c in offered if _key(name, c) == _key(name, typed)), None)
+        chosen = _chosen(name, original, typed)
         terms[name] = DealTerm(
-            status=Status.ok, stated=quoted or typed, user_supplied=quoted is None
+            status=Status.ok,
+            stated=chosen or typed,
+            user_supplied=chosen is None,
+            user_confirmed=chosen is not None,
         )
-    return _finish(deal.document_id, terms)
+        for other in {*_VALUATIONS} - {name}:
+            same_quote = deal.terms[other].candidates == (chosen,)
+            if name in _VALUATIONS and same_quote and terms[other].stated in (None, chosen):
+                terms[other] = DealTerm(status=Status.missing_evidence)
+        current = _finish(deal.document_id, terms)
+    return current
