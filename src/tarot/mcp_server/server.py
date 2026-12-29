@@ -19,9 +19,7 @@ from qdrant_client import QdrantClient
 from tarot import traces
 from tarot.ingest.chunk import chunk, qwen_token_counter
 from tarot.ingest.company import (
-    SUFFIXES as SHEET_SUFFIXES,
-)
-from tarot.ingest.company import (
+    MAX_FILE_BYTES,
     CompanyDataKind,
     CompanyDataRejected,
     MappingRejected,
@@ -29,6 +27,9 @@ from tarot.ingest.company import (
     parse_company_data,
     put_company_data,
     read_grid,
+)
+from tarot.ingest.company import (
+    SUFFIXES as SHEET_SUFFIXES,
 )
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
 from tarot.ingest.ocr import OcrReader, read_page
@@ -584,7 +585,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", company_id):
             raise ToolError("company_id must be 1 to 64 letters, digits, dots, dashes or _")
         p = _uploaded_file(d, path, SHEET_SUFFIXES, ".csv/.xlsx")
-        content = p.read_bytes()
+        with p.open("rb") as file:
+            content = file.read(MAX_FILE_BYTES + 1)
         try:
             grid = read_grid(content, p.suffix)
             screened = _screen_upload(d, grid_text(grid))

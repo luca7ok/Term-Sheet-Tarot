@@ -575,3 +575,14 @@ def test_nothing_is_stored_when_the_policy_service_is_down(tmp_path):
     ask = {"path": path, "company_id": "acme", "kind": "kpi"}
     assert "Policy service unavailable" in refusal(deps, "load_company_data", **ask)
     assert get_kpi_series(deps.store, "acme") is None
+
+
+def test_a_huge_file_is_refused_without_reading_all_of_it(tmp_path):
+    deps = make_deps(tmp_path)
+    path = upload(deps, "k.csv", b"month")
+    with open(path, "r+b") as file:
+        file.truncate(200_000_000)
+    results = []
+    assert peak_megabytes(lambda: results.append(load(deps, path))) < 50
+    assert results[0]["status"] == "rejected"
+    assert [(e["row"], e["column"]) for e in results[0]["errors"]] == [(1, "file")]
