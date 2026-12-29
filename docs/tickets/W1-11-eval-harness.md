@@ -1,6 +1,6 @@
 # W1-11: Build the evaluation harness and rerun E1 through it
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** `python -m eval.run` compares a baseline and a proposed config on the same cases and writes the §8.3 result file. E1 (C0 against C2) is the first experiment on it.
 

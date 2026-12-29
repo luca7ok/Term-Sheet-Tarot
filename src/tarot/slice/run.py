@@ -9,11 +9,15 @@ from pydantic import ValidationError
 
 from tarot import traces
 from tarot.ingest.chunk import chunk
+from tarot.ingest.ocr import review_ocr_numbers
+from tarot.ingest.parse import PAGE_IMAGE_FOLDER
+from tarot.ingest.second_reader import compare_ocr_numbers, stored_page_reader
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import Deps
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.schemas import Span, Status, TarotModel, TraceRecord, sha256_hex
-from tarot.schemas.extraction import ExtractedClause, StatedSeniority
+from tarot.schemas.extraction import ClauseSpan, ExtractedClause, StatedSeniority
+from tarot.schemas.ocr import OcrReading
 from tarot.schemas.reading import CheckFailure, FactSheet, Paragraph
 from tarot.simulation.payout import simulate_payout
 from tarot.slice.explain import build_fact_sheet, render_template
@@ -116,6 +120,26 @@ def run_slice(
     if parsed is None:
         raise ValueError(f"unknown document_id {document_id!r}: ingest it with this parser first")
     text_sha256 = sha256_hex(parsed.text)
+    pages = parsed.document.pages
+    read_again = (
+        stored_page_reader(deps.upload_dir / PAGE_IMAGE_FOLDER, deps.second_ocr)
+        if deps.second_ocr is not None
+        else None
+    )
+
+    ocr_notes_of: dict[ClauseSpan, tuple[str, ...]] = {}
+    ocr_readings_of: dict[ClauseSpan, tuple[OcrReading, ...]] = {}
+
+    def check_ocr_numbers(clause: ExtractedClause) -> ExtractedClause:
+        readings: tuple[OcrReading, ...] = ()
+        if read_again is None:
+            clause, notes = review_ocr_numbers(clause, pages)
+        else:
+            clause, notes, readings = compare_ocr_numbers(clause, parsed.text, pages, read_again)
+        for span in clause.spans:
+            ocr_notes_of[span], ocr_readings_of[span] = notes, readings
+        return clause
+
     clauses = extract_document(
         parsed.text,
         chunk(parsed, deps.variant, deps.count_tokens),
@@ -124,12 +148,18 @@ def run_slice(
         qdrant=deps.qdrant,
         embed=deps.embed,
         variant=deps.variant,
+        check=check_ocr_numbers,
     )
 
     has_unnamed_terms = len(clauses) > 1 and any(c.series is None for c in clauses)
     shared_notes: tuple[str, ...] = (_UNNAMED_TERMS,) if has_unnamed_terms else ()
 
     def read_clause(clause: ExtractedClause) -> ClauseReading:
+        ocr_notes = tuple(
+            dict.fromkeys(n for span in clause.spans for n in ocr_notes_of.get(span, ()))
+        )
+        ocr_readings = [r for span in clause.spans for r in ocr_readings_of.get(span, ())]
+
         def record(
             step: str, input: dict[str, Any], output: dict[str, Any], status: Status = Status.ok
         ) -> None:
@@ -149,12 +179,21 @@ def run_slice(
             )
 
         stated = clause.model_dump(mode="json")
-        source = {
+        source: dict[str, Any] = {
             "content_hash": parsed.document.content_hash,
             "variant": deps.variant.value,
             "clauses": len(clauses),
         }
+        if ocr_notes:
+            source["notes"] = list(ocr_notes)
         record("extract", source, stated, clause.status)
+        if ocr_readings:
+            record(
+                "ocr_check",
+                {"content_hash": parsed.document.content_hash},
+                {"readings": [reading.model_dump(mode="json") for reading in ocr_readings]},
+                Status.needs_review if ocr_notes else Status.ok,
+            )
         if clause.status is not Status.ok:
             quotes = tuple(
                 (span, parsed.text[span.start : span.end])
@@ -162,7 +201,10 @@ def run_slice(
                 for _, span in conflict.pairs
             )
             return ClauseReading(
-                clause=clause, status=clause.status, conflict_quotes=quotes, notes=shared_notes
+                clause=clause,
+                status=clause.status,
+                conflict_quotes=quotes,
+                notes=(*shared_notes, *ocr_notes),
             )
 
         def needs_review(
@@ -226,4 +268,4 @@ def run_slice(
             clause=clause, status=clause.status, sheet=sheet, paragraph=paragraph, notes=notes
         )
 
-    return tuple(read_clause(clause) for clause in clauses)
+    return tuple(map(read_clause, clauses))
