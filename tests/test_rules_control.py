@@ -3,6 +3,8 @@ import json
 import httpx
 import pytest
 from pydantic import ValidationError
+from test_locate import VARIANT
+from test_locate import Document as IndexedDocument
 
 from tarot.llm import LlmClient
 from tarot.ontology.clauses import (
@@ -24,6 +26,7 @@ from tarot.schemas.extraction import (
 )
 from tarot.schemas.status import AttributeConflict, Status
 from tarot.slice.extract import extract_span
+from tarot.slice.locate import extract_document
 from tarot.slice.rules import RULES_DIR, RuleError, RuleFile, rules_for, score_clause
 
 AD = ClauseType.anti_dilution
@@ -519,3 +522,75 @@ def test_a_board_without_seats_needs_review_and_keeps_no_values():
     assert extracted.status is Status.needs_review
     assert extracted.evidence == {}
     assert "the values contradict each other" in requests[1]["messages"][-1]["content"]
+
+
+LIQUIDATION = "Section 4.1 Liquidation Preference. Series A Preferred receives one times its price."
+ANTI_DILUTION = "Section 4.4 Anti-Dilution. " + AD_CLAUSE
+BOARD = "Section 4.6 Election of Directors. " + BOARD_CLAUSE
+VOTING = "Section 4.9 Voting. Each share has one vote on every matter."
+
+
+def locate(tmp_path, clause_type, replies, *sections):
+    document = IndexedDocument(tmp_path, *sections)
+    asked = []
+
+    def handler(request):
+        block = json.loads(request.content)["messages"][1]["content"]
+        asked.append(block)
+        reply = next((r for marker, r in replies.items() if marker in block), {})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
+
+    found = extract_document(
+        document.text,
+        document.chunks,
+        document_id="d",
+        client=LlmClient(httpx.Client(transport=httpx.MockTransport(handler))),
+        qdrant=document.qdrant,
+        embed=document._embed,
+        variant=VARIANT,
+        clause_type=clause_type,
+    )
+    return found, asked
+
+
+@pytest.mark.parametrize(
+    ("clause_type", "reply", "section"),
+    [(AD, AD_REPLY, "Section 4.4 Anti-Dilution."), (BC, BOARD_REPLY, "Section 4.6 Election")],
+)
+def test_each_type_reads_only_the_sections_under_its_own_heading(
+    tmp_path, clause_type, reply, section
+):
+    sections = (LIQUIDATION, ANTI_DILUTION, BOARD, VOTING)
+    (found,), asked = locate(tmp_path, clause_type, {section: reply}, *sections)
+
+    assert found.clause_type is clause_type
+    assert found.clause_id == f"d/{clause_type}/1"
+    assert found.status is Status.ok
+    assert len(asked) == 1 and section in asked[0]
+
+
+@pytest.mark.parametrize("clause_type", [AD, BC])
+def test_a_type_that_the_filing_never_states_is_missing_evidence(tmp_path, clause_type):
+    (found,), _ = locate(tmp_path, clause_type, {}, LIQUIDATION, VOTING)
+
+    assert found.status is Status.missing_evidence
+    assert found.clause_type is clause_type
+    assert type(found.attributes) is type(rules_for(clause_type).benchmark)
+
+
+def test_two_sections_that_disagree_on_seats_are_a_conflict(tmp_path):
+    other = "Section 4.7 Board of Directors. Holders of Series A Preferred elect three directors."
+    replies = {
+        "Section 4.6 Election": BOARD_REPLY,
+        "Section 4.7 Board": {
+            "investor_seats": quoted(3, "Series A Preferred elect three directors")
+        },
+    }
+    (found,), _ = locate(tmp_path, BC, replies, BOARD, other)
+
+    assert found.status is Status.conflict_detected
+    (conflict,) = found.conflicts
+    assert conflict.attribute == "investor_seats"
+    assert [value for value, _ in conflict.pairs] == [2, 3]
+    assert found.attributes.investor_seats is None
+    assert found.attributes.common_seats == 2
