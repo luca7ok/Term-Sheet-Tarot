@@ -1,6 +1,13 @@
 from tarot.schemas.base import TarotModel, sha256_hex
 from tarot.schemas.chunk import Chunk, ChunkingVariant
-from tarot.schemas.document import Document, DocumentSource, EdgarMetadata, FileType
+from tarot.schemas.document import (
+    Document,
+    DocumentSource,
+    EdgarMetadata,
+    FileType,
+    Page,
+    PageEngine,
+)
 from tarot.schemas.manifest import ComponentVersion, Manifest
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeConflict, RowError, RunId, Status
@@ -16,6 +23,8 @@ __all__ = [
     "EdgarMetadata",
     "FileType",
     "Manifest",
+    "Page",
+    "PageEngine",
     "RowError",
     "RunId",
     "Span",
