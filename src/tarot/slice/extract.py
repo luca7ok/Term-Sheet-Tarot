@@ -22,6 +22,7 @@ from tarot.schemas.extraction import (
 )
 from tarot.schemas.span import Span
 from tarot.schemas.status import AttributeValue, Status
+from tarot.slice.holders import unsupported_choice
 from tarot.slice.verify import (
     _NOT,
     _NOT_MONEY,
@@ -56,6 +57,15 @@ _SYSTEMS: dict[ClauseType, str] = {
     "common_seats: whole number of directors elected by the holders of common stock. "
     "independent_seats: whole number of independent directors. Quote the words that name who "
     "elects each count. " + _SERIES_FIELD,
+    ClauseType.drag_along: _INSTRUCTIONS.format(clause="drag-along right")
+    + "trigger_holders: list of every group whose approval triggers the forced sale: board, "
+    "preferred_majority, common_majority. founder_carve_outs: true or false, whether founders "
+    "are excepted from the forced sale. " + _SERIES_FIELD,
+    ClauseType.protective_provisions: _INSTRUCTIONS.format(clause="protective provisions")
+    + "veto_matters: list of every matter that needs the consent of the preferred holders: "
+    "amend_charter, new_senior_security, change_board_size, dividends, liquidation_or_sale, "
+    "debt_above_threshold, redemption. Quote the whole list of matters. voting_threshold: "
+    "majority, or supermajority for any vote above 50 percent. " + _SERIES_FIELD,
 }
 
 
@@ -570,6 +580,8 @@ def _unsupported(
         for counts in (_seat_counts(alone, 0, len(alone)), _seat_counts(sentence, start, stop)):
             if counts != [Fraction(str(value))]:
                 return "the quote does not clearly state this number of seats"
+    if reason := unsupported_choice(name, value, alone, sentence[:start], sentence[stop:]):
+        return reason
     if name in _CHOICES:
         in_quote_only = _choices_left(name, alone, 0, len(alone))
         in_sentence_too = _choices_left(name, sentence, start, stop)
