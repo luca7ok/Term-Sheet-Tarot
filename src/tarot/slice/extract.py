@@ -893,8 +893,6 @@ def _unsupported(
                 return "the quote does not clearly state this number of seats"
         if not _states_the_seats(name, named):
             return "the quote does not say in one statement who elects this number of seats"
-    if reason := unsupported_choice(name, value, alone, sentence[:start], sentence[stop:]):
-        return reason
     if name in _CHOICES:
         in_quote_only = _choices_left(name, alone, 0, len(alone))
         in_sentence_too = _choices_left(name, sentence, start, stop)
@@ -956,6 +954,11 @@ def _check(
         stop = offset + len(quoted.quote)
         around = _rest_of_sentence(block, offset, stop)
         if reason := _unsupported(name, quoted.value, quoted.quote, *around):
+            checked.errors[name] = reason
+            continue
+        whole = _blank(_ABBREVIATION, block)
+        parts = map(_normalize_inside, (whole[offset:stop], whole[:offset], whole[stop:]))
+        if reason := unsupported_choice(name, quoted.value, *parts):
             checked.errors[name] = reason
             continue
         if _names_another_method(name, quoted.value, _normalize(block)):

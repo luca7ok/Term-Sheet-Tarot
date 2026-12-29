@@ -315,11 +315,12 @@ SECOND = "Section 6.2 Protective Provisions of the Preferred. " + PROTECTIVE
 )
 def test_order_is_no_conflict_but_a_different_set_is(tmp_path, other, status):
     quote = VETO_LIST if len(other) > 1 else "pay any dividend"
+    second = SECOND.replace(VETO_LIST, quote)
     replies = {
         "Section 6.1": {"veto_matters": quoted(list(VetoMatter), VETO_LIST)},
         "Section 6.2": {"veto_matters": quoted(other, quote)},
     }
-    (found,), _ = locate(tmp_path, PP, replies, FIRST, SECOND)
+    (found,), _ = locate(tmp_path, PP, replies, FIRST, second)
 
     assert found.status is status
     if status is Status.conflict_detected:
