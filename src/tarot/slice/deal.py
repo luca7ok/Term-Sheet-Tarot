@@ -455,7 +455,15 @@ def _check_entry(name: DealTermName, item: Any, document_text: str, window: Span
     start = document_text.find(quoted.quote, window.start, window.end)
     if start < 0 or not quoted.quote.strip():
         raise DealRejected("quote is not an exact substring of the block")
-    stated = _read_term(name, quoted, document_text, start)
+    while True:
+        try:
+            stated = _read_term(name, quoted, document_text, start)
+            break
+        except DealRejected:
+            later = document_text.find(quoted.quote, start + 1, window.end)
+            if later < 0 or name not in (DealTermName.round, DealTermName.series):
+                raise
+            start = later
     evidence = Evidence(quote=quoted.quote, span=Span(start=start, end=start + len(quoted.quote)))
     return stated.model_copy(update={"evidence": evidence})
 

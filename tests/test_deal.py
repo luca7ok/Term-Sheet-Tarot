@@ -1436,3 +1436,11 @@ def test_a_long_run_of_filler_words_does_not_stall_the_reader():
     assert deal.terms["invested"].status is Status.ok
     deal, _, _ = read(f"{quote} {'the a ' * 30}end\n", {"invested": quoted("2000000", quote)})
     assert deal.terms["invested"].status is Status.ok
+
+
+@pytest.mark.parametrize("name", ["round", "series"])
+def test_a_name_is_looked_for_in_every_place_that_holds_the_quote(name):
+    text = "Prior Series A notes and Series A-1 aside\nRound: Series A Preferred\n"
+    deal, _, _ = read(text, {name: quoted("Series A", "Series A")})
+    stated = deal.terms[name].stated
+    assert stated.evidence.span.start == text.index("Series A Preferred")
