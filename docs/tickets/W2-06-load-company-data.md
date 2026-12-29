@@ -1,6 +1,6 @@
 # W2-06: Load a cap table or KPI sheet with exact errors
 
-**Status:** ready-for-agent
+**Status:** done
 
 **What to build:** A user uploads a cap table or KPI sheet (XLSX or CSV). It is either stored exactly as given, or rejected with every bad row and column listed.
 
