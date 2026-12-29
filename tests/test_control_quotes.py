@@ -1,5 +1,6 @@
 import pytest
-from test_rules_control import AD, BC, extract, quoted
+from test_locate import Document
+from test_rules_control import AD, BC, extract, locate, quoted
 
 from tarot.schemas.status import Status
 from tarot.slice.rules import RuleError, rules_for, score_clause
@@ -775,3 +776,105 @@ def test_a_seat_that_the_model_leaves_out_needs_review():
     assert extracted.status is Status.needs_review
     assert extracted.attributes.investor_seats == 2
     assert "a seat that no count covers" in requests[1]["messages"][-1]["content"]
+
+
+SECTION = "Section {} Election of Directors. "
+FIRST = SECTION.format("4.6") + "{} elect two directors. {} " + INDEPENDENT_ONE
+OTHER = SECTION.format("4.7") + "{} elect two directors."
+COMMON_TWO = "The holders of Common Stock elect two directors."
+A, B = "Holders of Series A Preferred", "Holders of Series B Preferred"
+ANY = "Holders of Preferred Stock"
+
+
+def two_sections(tmp_path, one, two, names=(None, None), second=OTHER, value=2):
+    stated = second.removeprefix(SECTION.format("4.7")).removesuffix(".").format(two)
+    replies = {
+        "Section 4.6": seats_of(
+            (2, f"{one} elect two directors"), (2, "Common Stock elect two directors")
+        ),
+        "Section 4.7": {"investor_seats": quoted(value, stated)},
+    }
+    for reply, name in zip(replies.values(), names, strict=True):
+        reply |= {"series": name} if name else {}
+    found, _ = locate(tmp_path, BC, replies, FIRST.format(one, COMMON_TWO), second.format(two))
+    return found
+
+
+@pytest.mark.parametrize(
+    ("one", "two", "names", "clauses"),
+    [
+        (A, B, ("Series A Preferred", "Series B Preferred"), 2),
+        (A, B, (None, None), 1),
+        (A, B, ("Series A Preferred", None), 2),
+        (ANY, ANY, (None, None), 1),
+        (A, ANY, (None, None), 1),
+        (A, "Holders of Series A and B Preferred", (None, None), 1),
+        (A, "Holders of Series A-1 Preferred", (None, None), 1),
+    ],
+)
+def test_seats_of_another_series_in_another_section_hold_every_clause(
+    tmp_path, one, two, names, clauses
+):
+    found = two_sections(tmp_path, one, two, names)
+    assert [clause.status for clause in found] == [Status.needs_review] * clauses
+    for clause in found:
+        with pytest.raises(RuleError, match="status 'needs_review'"):
+            score_clause(clause, rules_for(BC))
+
+
+def test_seats_of_two_series_that_differ_are_not_a_conflict_to_choose_from(tmp_path):
+    second = SECTION.format("4.7") + "{} elect three directors."
+    (found,) = two_sections(tmp_path, A, B, second=second, value=3)
+    assert found.status is Status.needs_review
+    assert found.attributes.investor_seats is None
+
+
+def test_seats_that_differ_without_a_series_name_stay_a_conflict(tmp_path):
+    second = SECTION.format("4.7") + "{} elect three directors."
+    (found,) = two_sections(tmp_path, ANY, ANY, second=second, value=3)
+    assert found.status is Status.conflict_detected
+    assert [value for value, _ in found.conflicts[0].pairs] == [2, 3]
+
+
+def test_unclear_seats_in_another_section_hold_every_clause(tmp_path):
+    second = SECTION.format("4.7") + "{} elect up to two directors."
+    found = two_sections(
+        tmp_path, A, B, ("Series A Preferred", "Series B Preferred"), second=second
+    )
+    assert [clause.status for clause in found] == [Status.needs_review] * 2
+
+
+@pytest.mark.parametrize("names", [(None, None), ("Series A Preferred", "Series A Preferred")])
+def test_the_same_series_in_two_sections_is_scored_once(tmp_path, names):
+    (found,) = two_sections(tmp_path, A, A, names)
+    assert found.status is Status.ok
+    assert score_clause(found, rules_for(BC)).score == 20
+
+
+def test_each_type_is_asked_for_with_its_own_prompt():
+    for clause_type, words in ((AD, "anti-dilution protection"), (BC, "board composition")):
+        _, (request,) = extract(clause_type, "Each share has one vote.", {})
+        system = request["messages"][0]["content"]
+        assert system.startswith(f"Extract the {words} stated in the <span-")
+
+
+@pytest.mark.parametrize(
+    ("clause_type", "query"),
+    [
+        (AD, "How is the conversion price of the preferred stock adjusted for a dilutive issue?"),
+        (BC, "How many directors does each class of stock elect?"),
+    ],
+)
+def test_a_missing_heading_is_searched_with_the_question_of_its_type(
+    tmp_path, monkeypatch, clause_type, query
+):
+    searched = []
+    embed = Document._embed
+
+    def recorded(document, texts):
+        searched.extend(texts)
+        return embed(document, texts)
+
+    monkeypatch.setattr(Document, "_embed", recorded)
+    locate(tmp_path, clause_type, {}, "Section 4.9 Voting. Each share has one vote.")
+    assert searched[-1].endswith(query)
