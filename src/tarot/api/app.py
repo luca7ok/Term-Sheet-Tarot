@@ -1,36 +1,61 @@
-"""A thin HTTP layer: it validates an upload and calls the ingest tool and the slice."""
+"""A thin HTTP layer: it validates requests and calls the MCP tools and the slice."""
 
+import json
 import logging
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import anyio
 from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import Path as ApiPath
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from mcp.client.client import Client
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
+from pydantic import TypeAdapter, ValidationError
 from qdrant_client.http.exceptions import ApiException
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tarot import traces
-from tarot.api.models import Problem, RunState, StepDone, UploadAccepted, UploadResult
+from tarot.api.models import (
+    ConfirmRequest,
+    ConfirmResponse,
+    DealReview,
+    OcrDoubt,
+    Problem,
+    RunState,
+    StepDone,
+    UploadAccepted,
+    UploadResult,
+    ValidationProblem,
+)
+from tarot.ingest.parse import PAGE_IMAGE_FOLDER
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import (
     POLICY_DOWN_REFUSAL,
+    ConfirmResult,
+    DealResult,
     Deps,
     IngestResult,
     build_server,
     default_deps,
 )
 from tarot.retention import DOCUMENT_SUFFIXES, discard_upload, has_upload_record
-from tarot.schemas import RunId, TraceRecord
+from tarot.schemas import RunId, TarotModel, TraceRecord
+from tarot.schemas.deal import DealTermName, DealTerms
+from tarot.schemas.extraction import ExtractedClause, attributes_to_review
+from tarot.schemas.ocr import Comparison, OcrReading
+from tarot.slice.confirm import Choice, ChoiceRejected, settle
+from tarot.slice.deal import Choice as DealChoice
+from tarot.slice.deal import DealRejected, supply, typed_value
+from tarot.slice.explain import build_fact_sheet, render_template
 from tarot.slice.run import ClauseReading, run_slice
 
 MAX_UPLOAD_BYTES = 20_000_000
@@ -39,6 +64,9 @@ _FORM_BYTES = 16_384
 _LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 _NOT_PROCESSED = "The upload could not be processed. The server log has the reason"
 _GONE = "The document was deleted or has expired, so its result is no longer shown"
+_NOT_READY = "The run has not finished with a readable document yet"
+_NO_IMAGE = "The page image is not available"
+_CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 
 log = logging.getLogger(__name__)
 
@@ -81,17 +109,31 @@ class _Guard:
         await self.app(scope, limited, send)
 
 
-async def _call_ingest(deps: Deps, path: Path, run_id: str) -> IngestResult:
-    async with Client(build_server(lambda: deps)) as client:
-        arguments = {"path": str(path), "run_id": run_id}
-        result = await client.call_tool("ingest_document", arguments)
+def _unwrap_tool[T: TarotModel](
+    name: str, result: CallToolResult, model: type[T], *, hide_path: Path | None = None
+) -> T:
     if not result.is_error:
-        return IngestResult.model_validate(result.structured_content)
+        return model.model_validate(result.structured_content)
     text = "".join(c.text for c in result.content if isinstance(c, TextContent))
-    reason = text.removeprefix("Error executing tool ingest_document").removeprefix(": ")
-    # the tool names the stored file or its path, and the user knows neither
-    reason = reason.replace(str(path), "The file").replace(path.name, "The file")
+    reason = text.removeprefix(f"Error executing tool {name}").removeprefix(": ")
+    if hide_path is not None:
+        # the tool names the stored file or its path, and the user knows neither
+        reason = reason.replace(str(hide_path), "The file").replace(hide_path.name, "The file")
     raise _Refused(reason or _NOT_PROCESSED)
+
+
+async def _call_tool[T: TarotModel](
+    deps: Deps,
+    name: str,
+    arguments: dict[str, object],
+    model: type[T],
+    *,
+    hide_path: Path | None = None,
+) -> T:
+    # exit the MCP client before raising, so anyio does not wrap _Refused in an ExceptionGroup
+    async with Client(build_server(lambda: deps)) as client:
+        result = await client.call_tool(name, arguments)
+    return _unwrap_tool(name, result, model, hide_path=hide_path)
 
 
 def _message(error: BaseException) -> str:
@@ -115,6 +157,7 @@ class _Job:
         self.steps: tuple[StepDone, ...] = ()
         self.error: str | None = None
         self.future: Future[UploadResult] | None = None
+        self.latest_result: UploadResult | None = None
 
 
 def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
@@ -126,11 +169,149 @@ def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
         job.future = None
 
 
+def _page_image_path(deps: Deps, document_id: str, page_number: int) -> Path | None:
+    parsed = deps.store.get(document_id)
+    if parsed is None:
+        return None
+    page = next((p for p in parsed.document.pages if p.number == page_number), None)
+    if page is None or page.image is None:
+        return None
+    folder = (deps.upload_dir / PAGE_IMAGE_FOLDER).resolve()
+    path = (folder / page.image).resolve()
+    if not path.is_relative_to(folder) or not path.is_file():
+        return None
+    return path
+
+
+def _read_page_image(deps: Deps, document_id: str, page_number: int) -> bytes | None:
+    path = _page_image_path(deps, document_id, page_number)
+    if path is None:
+        return None
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _ocr_doubts(
+    deps: Deps,
+    run_id: str,
+    document_id: str,
+    records: list[TraceRecord],
+    *,
+    scope: Literal["clause", "deal"],
+    unresolved: dict[str, set[str]] | None = None,
+) -> tuple[OcrDoubt, ...]:
+    items: list[tuple[str | None, object]] = []
+    if scope == "clause":
+        newest: dict[str, TraceRecord] = {}
+        for record in records:
+            if record.step == "ocr_check" and record.clause_id is not None:
+                newest[record.clause_id] = record
+        for clause_id, record in newest.items():
+            raw = record.output.get("readings")
+            if isinstance(raw, list):
+                items.extend((clause_id, entry) for entry in raw)
+    else:
+        extracted = [r for r in records if r.step == "extract_deal_terms"]
+        if extracted:
+            raw = extracted[-1].input.get("ocr_readings")
+            if isinstance(raw, list):
+                items.extend((None, entry) for entry in raw)
+    doubts: list[OcrDoubt] = []
+    for item_clause_id, entry in items:
+        reading = OcrReading.model_validate(entry)
+        if reading.comparison is Comparison.agree:
+            continue
+        if (
+            unresolved is not None
+            and item_clause_id is not None
+            and reading.attribute not in unresolved.get(item_clause_id, set())
+        ):
+            continue
+        has_image = _page_image_path(deps, document_id, reading.page) is not None
+        doubts.append(
+            OcrDoubt(
+                scope=scope,
+                clause_id=item_clause_id,
+                attribute=reading.attribute,
+                page=reading.page,
+                first=reading.first,
+                second=reading.second,
+                comparison=reading.comparison,
+                reason=reading.reason,
+                candidates=reading.candidates,
+                image_url=f"/api/runs/{run_id}/pages/{reading.page}" if has_image else None,
+            )
+        )
+    return tuple(doubts)
+
+
+def _newest_extraction(records: list[TraceRecord]) -> dict[str, TraceRecord]:
+    newest: dict[str, TraceRecord] = {}
+    for record in records:
+        if record.step == "extract" and record.clause_id is not None:
+            if record.clause_id in newest:
+                newest = {}
+            newest[record.clause_id] = record
+    return newest
+
+
+def _prior_deal(
+    records: list[TraceRecord],
+) -> tuple[DealTerms | None, list[DealChoice], DealTerms | None]:
+    extracted: DealTerms | None = None
+    latest: DealTerms | None = None
+    choices: list[DealChoice] = []
+    for record in records:
+        if record.step == "extract_deal_terms":
+            deal_result = DealResult.model_validate(record.output)
+            extracted = deal_result.deal
+            latest = deal_result.deal
+            choices = []
+        elif record.step == "supply_deal_term" and extracted is not None:
+            name = DealTermName(str(record.input["name"]))
+            value = str(record.input["value"])
+            currency = record.input["currency"]
+            typed = typed_value(extracted, name, value, str(currency) if currency else None)
+            choices.append((name, typed))
+            latest = DealResult.model_validate(record.output).deal
+    return extracted, choices, latest
+
+
+def _unresolved_map(readings: tuple[ClauseReading, ...]) -> dict[str, set[str]]:
+    return {
+        reading.clause.clause_id: attributes_to_review(reading.clause)
+        | {conflict.attribute for conflict in reading.clause.conflicts}
+        for reading in readings
+    }
+
+
+def _has_clause_ocr_doubt(records: list[TraceRecord]) -> bool:
+    for record in records:
+        if record.step != "ocr_check":
+            continue
+        raw = record.output.get("readings")
+        if isinstance(raw, list) and any(
+            OcrReading.model_validate(entry).comparison is not Comparison.agree for entry in raw
+        ):
+            return True
+    return False
+
+
 def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadResult:
     deps.upload_dir.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
     try:
-        ingested = anyio.run(_call_ingest, deps, path, run_id)
+        ingested = anyio.run(
+            lambda: _call_tool(
+                deps,
+                "ingest_document",
+                {"path": str(path), "run_id": run_id},
+                IngestResult,
+                hide_path=path,
+            )
+        )
     except _Refused as refusal:
         # this refusal promises that nothing was stored
         if str(refusal) == POLICY_DOWN_REFUSAL:
@@ -141,15 +322,221 @@ def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadR
         if not has_upload_record(deps.store, path.name):
             path.unlink(missing_ok=True)
     readings: tuple[ClauseReading, ...] = ()
+    ocr_doubts: tuple[OcrDoubt, ...] = ()
     if ingested.status == "ok":
         client = deps.llm or LlmClient()
         readings = run_slice(ingested.document_id, run_id, deps, client, runs=deps.runs)
+        records = traces.read(run_id, deps.runs)
+        ocr_doubts = _ocr_doubts(
+            deps,
+            run_id,
+            ingested.document_id,
+            records,
+            scope="clause",
+            unresolved=_unresolved_map(readings),
+        )
     return UploadResult(
         status=ingested.status,
         document_id=ingested.document_id,
         policy=ingested.policy,
         readings=readings,
+        ocr_doubts=ocr_doubts,
     )
+
+
+def _validate_confirm(
+    records: list[TraceRecord],
+    document_text: str,
+    payload: ConfirmRequest,
+) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    extractions = _newest_extraction(records)
+    extracted_clauses = {
+        cid: ExtractedClause.model_validate_json(json.dumps(rec.output))
+        for cid, rec in extractions.items()
+    }
+    by_clause: dict[str, list[tuple[str, object]]] = {}
+    for item in payload.clauses:
+        by_clause.setdefault(item.clause_id, []).append((item.attribute, item.value))
+    for clause_id, items in by_clause.items():
+        extraction = extractions.get(clause_id)
+        if extraction is None:
+            for attr, _ in items:
+                errors[f"clause:{clause_id}:{attr}"] = "Unknown clause"
+            continue
+        original = extracted_clauses[clause_id]
+        after = records[records.index(extraction) + 1 :]
+        prior = [
+            _CHOICE.validate_python((r.input["attribute"], r.input["value"]))
+            for r in after
+            if r.step == "confirm_value" and r.clause_id == clause_id
+        ]
+        others = [
+            clause
+            for cid, clause in extracted_clauses.items()
+            if cid != clause_id and clause.clause_type is original.clause_type
+        ]
+        accepted: list[Choice] = []
+        for attr, value in items:
+            key = f"clause:{clause_id}:{attr}"
+            try:
+                choice = _CHOICE.validate_python((attr, value))
+                settle(original, [*prior, *accepted, choice], document_text, others)
+            except ValidationError:
+                errors[key] = f"{attr}: the value is not valid"
+            except ChoiceRejected as error:
+                errors[key] = str(error)
+            else:
+                accepted.append(choice)
+    if payload.deal_terms:
+        extracted_deal, prior_deal_choices, _ = _prior_deal(records)
+        if extracted_deal is None:
+            for deal_item in payload.deal_terms:
+                errors[f"deal:{deal_item.name}"] = "Deal terms have not been extracted yet"
+        else:
+            accepted_deal = list(prior_deal_choices)
+            for deal_item in payload.deal_terms:
+                key = f"deal:{deal_item.name}"
+                try:
+                    typed = typed_value(
+                        extracted_deal, deal_item.name, deal_item.value, deal_item.currency
+                    )
+                    supply(extracted_deal, [*accepted_deal, (deal_item.name, typed)])
+                except DealRejected as error:
+                    errors[key] = str(error)
+                else:
+                    accepted_deal.append((deal_item.name, typed))
+    return errors
+
+
+def _updated_reading(confirm: ConfirmResult, document_text: str) -> ClauseReading:
+    sheet = build_fact_sheet(confirm.clause, confirm.result, None) if confirm.result else None
+    paragraph = render_template(sheet) if sheet is not None else None
+    conflict_quotes = tuple(
+        (span, document_text[span.start : span.end])
+        for conflict in confirm.clause.conflicts
+        for _, span in conflict.pairs
+    )
+    notes = tuple([*([confirm.reason] if confirm.reason else []), *confirm.warnings])
+    return ClauseReading(
+        clause=confirm.clause,
+        status=confirm.status,
+        conflict_quotes=conflict_quotes,
+        sheet=sheet,
+        paragraph=paragraph,
+        notes=notes,
+    )
+
+
+async def _apply_confirm(
+    deps: Deps,
+    run_id: str,
+    document_id: str,
+    payload: ConfirmRequest,
+) -> tuple[dict[str, ConfirmResult], DealTerms | None]:
+    clause_raw: list[tuple[str, CallToolResult]] = []
+    deal_raw: list[CallToolResult] = []
+    failed: tuple[str, CallToolResult] | None = None
+    async with Client(build_server(lambda: deps)) as client:
+        for item in payload.clauses:
+            result = await client.call_tool(
+                "confirm_value",
+                {
+                    "document_id": document_id,
+                    "run_id": run_id,
+                    "clause_id": item.clause_id,
+                    "attribute": item.attribute,
+                    "value": item.value,
+                },
+            )
+            if result.is_error:
+                failed = ("confirm_value", result)
+                break
+            clause_raw.append((item.clause_id, result))
+        if failed is None:
+            for deal_item in payload.deal_terms:
+                result = await client.call_tool(
+                    "supply_deal_term",
+                    {
+                        "document_id": document_id,
+                        "run_id": run_id,
+                        "name": deal_item.name.value,
+                        "value": deal_item.value,
+                        "currency": deal_item.currency,
+                    },
+                )
+                if result.is_error:
+                    failed = ("supply_deal_term", result)
+                    break
+                deal_raw.append(result)
+    if failed is not None:
+        _unwrap_tool(failed[0], failed[1], ConfirmResult)
+    updated_clauses = {
+        clause_id: _unwrap_tool("confirm_value", result, ConfirmResult)
+        for clause_id, result in clause_raw
+    }
+    latest_deal = (
+        _unwrap_tool("supply_deal_term", deal_raw[-1], DealResult).deal if deal_raw else None
+    )
+    return updated_clauses, latest_deal
+
+
+def _confirm_work(
+    deps: Deps,
+    run_id: str,
+    base_result: UploadResult,
+    payload: ConfirmRequest,
+) -> ConfirmResponse | dict[str, str]:
+    parsed = deps.store.get(base_result.document_id)
+    if parsed is None:
+        raise _Refused(_GONE)
+    records = traces.read(run_id, deps.runs)
+    field_errors = _validate_confirm(records, parsed.text, payload)
+    if field_errors:
+        return field_errors
+    updated_clauses, latest_deal = anyio.run(
+        lambda: _apply_confirm(deps, run_id, base_result.document_id, payload)
+    )
+    if latest_deal is None:
+        _, _, latest_deal = _prior_deal(records)
+    readings = tuple(
+        _updated_reading(updated_clauses[r.clause.clause_id], parsed.text)
+        if r.clause.clause_id in updated_clauses
+        else r
+        for r in base_result.readings
+    )
+    warnings = tuple(dict.fromkeys(w for res in updated_clauses.values() for w in res.warnings))
+    after_records = traces.read(run_id, deps.runs)
+    ocr_doubts = _ocr_doubts(
+        deps,
+        run_id,
+        base_result.document_id,
+        after_records,
+        scope="clause",
+        unresolved=_unresolved_map(readings),
+    )
+    updated_result = base_result.model_copy(update={"readings": readings, "ocr_doubts": ocr_doubts})
+    return ConfirmResponse(result=updated_result, deal=latest_deal, warnings=warnings)
+
+
+def _deal_terms_work(deps: Deps, run_id: str, document_id: str) -> DealReview:
+    records = traces.read(run_id, deps.runs)
+    _, _, existing = _prior_deal(records)
+    if existing is None:
+        deal_result = anyio.run(
+            lambda: _call_tool(
+                deps,
+                "extract_deal_terms",
+                {"document_id": document_id, "run_id": run_id},
+                DealResult,
+            )
+        )
+        deal = deal_result.deal
+        records = traces.read(run_id, deps.runs)
+    else:
+        deal = existing
+    doubts = _ocr_doubts(deps, run_id, document_id, records, scope="deal")
+    return DealReview(deal=deal, ocr_doubts=doubts)
 
 
 def create_app(
@@ -164,6 +551,34 @@ def create_app(
     worker = ThreadPoolExecutor(max_workers=1)
     # shortcut: jobs live in memory until restart, drop old ones when a server runs for long
     jobs: dict[str, _Job] = {}
+
+    def _live_run(run_id: RunId) -> tuple[_Job, list[TraceRecord], UploadResult]:
+        job = jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
+        future = job.future
+        if future is None or not future.done() or future.exception() is not None:
+            raise HTTPException(409, _NOT_READY)
+        records = _read_trace(job, run_id) or []
+        result = job.latest_result if job.latest_result is not None else future.result()
+        has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())
+        if records == [] or not has_file:
+            jobs.pop(run_id, None)
+            raise HTTPException(404, _GONE)
+        if result.status != "ok":
+            raise HTTPException(409, _NOT_READY)
+        return job, records, result
+
+    def _read_trace(job: _Job, run_id: RunId) -> list[TraceRecord] | None:
+        if job.runs is None:
+            return []
+        try:
+            return traces.read(run_id, job.runs)
+        except FileNotFoundError:
+            return []
+        except ValueError:
+            # a line that is still being written: keep the steps of the last read
+            return None
 
     def work(job: _Job, content: bytes, suffix: str, run_id: str) -> UploadResult:
         try:
@@ -207,19 +622,11 @@ def create_app(
         # read before the trace, so that a finished run never shows fewer steps than it ran
         future = job.future
         done = future is None or future.done()
-        records: list[TraceRecord] | None = None
-        if job.runs is not None:
-            try:
-                records = traces.read(run_id, job.runs)
-            except FileNotFoundError:
-                records = []
-            except ValueError:
-                # a line that is still being written: keep the steps of the last read
-                records = None
-            if records is not None:
-                job.steps = tuple(
-                    StepDone(step=r.step, clause_id=r.clause_id, status=r.status) for r in records
-                )
+        records = _read_trace(job, run_id)
+        if records is not None:
+            job.steps = tuple(
+                StepDone(step=r.step, clause_id=r.clause_id, status=r.status) for r in records
+            )
         if not done:
             return RunState(run_id=run_id, state="running", steps=job.steps)
         if future is None:
@@ -229,14 +636,85 @@ def create_app(
             job.error = message
             job.future = None
             return RunState(run_id=run_id, state="failed", steps=job.steps, error=message)
-        result = future.result()
-        # no sqlite here: a deletion removes the run's trace and the file, and polls must not wait
-        # behind another upload. A quarantined upload has no quotes, and its file has moved
+        result = job.latest_result if job.latest_result is not None else future.result()
+        # no sqlite here unless a finished run has an OCR doubt whose image URL must be verified
         has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())
         if records == [] or not has_file:
             jobs.pop(run_id, None)
             raise HTTPException(404, _GONE)
+        if result.status == "ok" and records is not None and _has_clause_ocr_doubt(records):
+            doubts = worker.submit(
+                lambda: _ocr_doubts(
+                    deps(),
+                    run_id,
+                    result.document_id,
+                    records,
+                    scope="clause",
+                    unresolved=_unresolved_map(result.readings),
+                )
+            ).result()
+            result = result.model_copy(update={"ocr_doubts": doubts})
         return RunState(run_id=run_id, state="done", steps=job.steps, result=result)
+
+    @app.get(
+        "/api/runs/{run_id}/pages/{page_number}",
+        responses={404: {"model": Problem}, 409: {"model": Problem}},
+    )
+    def page_image(run_id: RunId, page_number: int = ApiPath(ge=1)) -> Response:
+        _, _, result = _live_run(run_id)
+        data = worker.submit(
+            lambda: _read_page_image(deps(), result.document_id, page_number)
+        ).result()
+        if data is None:
+            raise HTTPException(404, _NO_IMAGE)
+        return Response(
+            content=data,
+            media_type="image/png",
+            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"},
+        )
+
+    @app.post(
+        "/api/runs/{run_id}/deal-terms",
+        responses={code: {"model": Problem} for code in (404, 409, 503)},
+    )
+    def deal_terms(run_id: RunId) -> DealReview:
+        _, _, result = _live_run(run_id)
+        try:
+            return worker.submit(
+                lambda: _deal_terms_work(deps(), run_id, result.document_id)
+            ).result()
+        except _Refused as refusal:
+            text = str(refusal)
+            code = 503 if "unavailable" in text or "no language model" in text else 422
+            raise HTTPException(code, text) from refusal
+
+    @app.post(
+        "/api/runs/{run_id}/confirm",
+        response_model=ConfirmResponse,
+        responses={
+            404: {"model": Problem},
+            409: {"model": Problem},
+            422: {"model": ValidationProblem},
+        },
+    )
+    def confirm(run_id: RunId, payload: ConfirmRequest) -> ConfirmResponse | JSONResponse:
+        job, _, result = _live_run(run_id)
+        try:
+            outcome = worker.submit(lambda: _confirm_work(deps(), run_id, result, payload)).result()
+        except _Refused as refusal:
+            text = str(refusal)
+            code = 404 if text == _GONE else 409
+            raise HTTPException(code, text) from refusal
+        if isinstance(outcome, dict):
+            return JSONResponse(
+                ValidationProblem(
+                    detail="Some values could not be saved",
+                    field_errors=outcome,
+                ).model_dump(mode="json"),
+                status_code=422,
+            )
+        job.latest_result = outcome.result
+        return outcome
 
     return app
 

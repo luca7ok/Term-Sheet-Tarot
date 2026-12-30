@@ -27,6 +27,13 @@ function doubt({ clause }: ClauseReading, name: string) {
   return unlisted || clause.to_review?.includes(name) ? " (in doubt)" : "";
 }
 
+function origin({ clause }: ClauseReading, name: string) {
+  if (clause.user_supplied?.includes(name)) return " (supplied by you)";
+  if (clause.user_confirmed?.includes(name)) return " (confirmed by you)";
+  if (clause.user_left_out?.includes(name)) return " (left out by you)";
+  return "";
+}
+
 function Terms({ reading }: { reading: ClauseReading }) {
   const conflicting = reading.clause.conflicts.map((conflict) => conflict.attribute);
   const terms = Object.entries(reading.clause.attributes).filter(
@@ -39,6 +46,7 @@ function Terms({ reading }: { reading: ClauseReading }) {
           <li key={name}>
             {words(name)}: {String(value ?? "not stated")}
             {doubt(reading, name)}
+            {origin(reading, name)}
           </li>
         ))}
       </ul>
@@ -67,6 +75,7 @@ function Row({ reading }: { reading: ClauseReading }) {
       <th scope="row">
         {words(clause.clause_type)}, series {clause.series ?? "not stated"}
         {doubt(reading, "series")}
+        {origin(reading, "series")}
       </th>
       <td>{STATUS_WORDS[reading.status]}</td>
       <td>

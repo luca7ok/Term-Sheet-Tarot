@@ -33,7 +33,7 @@ function reading(status: ClauseReading["status"], extra: Partial<ClauseReading> 
 }
 
 function result(...readings: ClauseReading[]): UploadResult {
-  return { status: "ok", document_id: "d", policy, readings };
+  return { status: "ok", document_id: "d", policy, readings, ocr_doubts: [] };
 }
 
 function scored(quote: string): ClauseReading {

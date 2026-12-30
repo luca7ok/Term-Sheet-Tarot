@@ -24,11 +24,15 @@ from test_slice import (
     FilingWithFakeModel,
 )
 
+from tarot import traces
 from tarot.api.app import create_app
-from tarot.ingest.parse import Store
-from tarot.llm import LlmClient
+from tarot.ingest.parse import PAGE_IMAGE_FOLDER, PDF_PARSER_VERSION, Store
+from tarot.llm import LlmClient, LlmError
 from tarot.policy import PolicyResult, PolicyServiceError
 from tarot.retention import Places, delete_document, expire_uploads
+from tarot.schemas import FileType, Page, PageEngine, Span, Status, TraceRecord
+from tarot.schemas.base import sha256_hex
+from tarot.schemas.ocr import Comparison, OcrReading
 
 
 def fake_deps(folder, replies):
@@ -480,3 +484,309 @@ def test_the_server_binds_to_localhost_only(monkeypatch):
     runpy.run_module("tarot.api", run_name="__main__")
 
     assert bound == {"host": "127.0.0.1", "port": 8010}
+
+
+_PNG = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+
+
+def _add_ocr_doubt(tmp_path, deps, run_id, document_id, *, with_image):
+    store = Store(tmp_path / "data" / "tarot.db")
+    parsed = store.get(document_id)
+    text_hash = sha256_hex(parsed.text)
+    image_name = f"{parsed.document.content_hash}-page-1.png"
+    if with_image:
+        pages_dir = deps.upload_dir / PAGE_IMAGE_FOLDER
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        (pages_dir / image_name).write_bytes(_PNG)
+    page = Page(
+        number=1,
+        engine=PageEngine.paddleocr_vl,
+        span=Span(start=0, end=len(parsed.text)),
+        image=image_name,
+    )
+    updated_doc = parsed.document.model_copy(update={"file_type": FileType.PDF, "pages": (page,)})
+    store.db.execute(
+        "UPDATE documents SET document_json = ?, parser_version = ? WHERE document_id = ?",
+        (updated_doc.model_dump_json(), PDF_PARSER_VERSION, document_id),
+    )
+    store.db.commit()
+    records = traces.read(run_id, deps.runs)
+    clause_id = next(r.clause_id for r in records if r.step == "extract" and r.clause_id)
+    reading = OcrReading(
+        attribute="multiple",
+        page=1,
+        first="1x",
+        second="2x",
+        comparison=Comparison.differ,
+    )
+    traces.append(
+        TraceRecord(
+            run_id=run_id,
+            document_id=document_id,
+            clause_id=clause_id,
+            step="ocr_check",
+            status=Status.needs_review,
+            input={"content_hash": parsed.document.content_hash},
+            output={"readings": [reading.model_dump(mode="json")]},
+            created_at=datetime.now(UTC),
+            text_sha256=text_hash,
+        ),
+        deps.runs,
+    )
+    return clause_id
+
+
+def test_upload_with_ocr_doubt_includes_page_image_url_and_serves_png(tmp_path):
+    held = []
+    client = make_client(
+        tmp_path, factory=deps_with(tmp_path, held.append, replies={"one times": BAD_QUOTE_REPLY})
+    )
+    first = read(client, ONE_X)
+    (deps,) = held
+    document_id = first["result"]["document_id"]
+    clause_id = _add_ocr_doubt(tmp_path, deps, first["run_id"], document_id, with_image=True)
+
+    state = client.get(f"/api/runs/{first['run_id']}").json()
+    (doubt,) = state["result"]["ocr_doubts"]
+    assert doubt == {
+        "scope": "clause",
+        "clause_id": clause_id,
+        "attribute": "multiple",
+        "page": 1,
+        "first": "1x",
+        "second": "2x",
+        "comparison": "differ",
+        "reason": None,
+        "candidates": [],
+        "image_url": f"/api/runs/{first['run_id']}/pages/1",
+    }
+
+    image = client.get(doubt["image_url"])
+    assert image.status_code == 200
+    assert image.headers["content-type"] == "image/png"
+    assert image.headers["x-content-type-options"] == "nosniff"
+    assert image.content == _PNG
+
+    missing_page = client.get(f"/api/runs/{first['run_id']}/pages/99")
+    assert missing_page.status_code == 404
+    assert "not available" in missing_page.json()["detail"]
+
+    places = Places(Store(tmp_path / "data" / "tarot.db"), deps.qdrant, deps.upload_dir, deps.runs)
+    assert delete_document(places, document_id).status == "deleted"
+    assert client.get(doubt["image_url"]).status_code == 404
+
+
+def test_ocr_doubt_without_page_image_sets_image_url_none(tmp_path):
+    held = []
+    client = make_client(
+        tmp_path, factory=deps_with(tmp_path, held.append, replies={"one times": BAD_QUOTE_REPLY})
+    )
+    first = read(client, ONE_X)
+    (deps,) = held
+    document_id = first["result"]["document_id"]
+    _add_ocr_doubt(tmp_path, deps, first["run_id"], document_id, with_image=False)
+
+    state = client.get(f"/api/runs/{first['run_id']}").json()
+    (doubt,) = state["result"]["ocr_doubts"]
+    assert doubt["image_url"] is None
+    response = client.get(f"/api/runs/{first['run_id']}/pages/1")
+    assert response.status_code == 404
+    assert "not available" in response.json()["detail"]
+
+
+def test_deal_terms_calls_extract_deal_terms_and_reuses_trace(tmp_path):
+    calls = 0
+
+    def count_calls(deps):
+        original = deps.llm.complete_json
+
+        def counted(messages, schema):
+            nonlocal calls
+            calls += 1
+            return original(messages, schema)
+
+        deps.llm.complete_json = counted
+
+    client = make_client(tmp_path, factory=deps_with(tmp_path, count_calls))
+    state = read(client, ONE_X)
+    before = calls
+
+    first = client.post(f"/api/runs/{state['run_id']}/deal-terms")
+    assert first.status_code == 200, first.text
+    after_first = calls
+    assert after_first > before
+    review = first.json()
+    assert "invested" in review["deal"]["missing"]
+    assert review["ocr_doubts"] == []
+
+    second = client.post(f"/api/runs/{state['run_id']}/deal-terms")
+    assert second.status_code == 200
+    assert second.json() == review
+    assert calls == after_first
+
+    assert client.post("/api/runs/unknown/deal-terms").status_code == 404
+
+
+def test_confirm_resolves_conflict_scores_clause_and_marks_user_origin(tmp_path):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    client = make_client(tmp_path, replies=replies)
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    (reading,) = state["result"]["readings"]
+    assert reading["status"] == "conflict_detected"
+    assert reading["sheet"] is None
+    clause_id = reading["clause"]["clause_id"]
+
+    confirmed = client.post(
+        f"/api/runs/{state['run_id']}/confirm",
+        json={
+            "clauses": [
+                {"clause_id": clause_id, "attribute": "multiple", "value": 2},
+                {"clause_id": clause_id, "attribute": "participating", "value": False},
+            ]
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    payload = confirmed.json()
+    (updated,) = payload["result"]["readings"]
+    assert updated["status"] == "ok"
+    assert updated["sheet"]["rule_result"]["score"] == 50
+    assert updated["clause"]["user_confirmed"] == ["multiple", "participating"]
+    assert updated["clause"].get("user_supplied", []) == []
+    paragraph = " ".join(claim["text"] for claim in updated["paragraph"]["claims"])
+    assert "confirmed by you" in paragraph
+
+    polled = client.get(f"/api/runs/{state['run_id']}").json()
+    assert polled["result"]["readings"][0]["sheet"]["rule_result"]["score"] == 50
+
+    # Typing a value not in the document marks it as user_supplied.
+    supplied = client.post(
+        f"/api/runs/{state['run_id']}/confirm",
+        json={"clauses": [{"clause_id": clause_id, "attribute": "multiple", "value": 1.5}]},
+    )
+    assert supplied.status_code == 200, supplied.text
+    (updated_supplied,) = supplied.json()["result"]["readings"]
+    assert updated_supplied["clause"]["user_supplied"] == ["multiple"]
+    assert updated_supplied["clause"]["user_confirmed"] == ["participating"]
+    supplied_text = " ".join(claim["text"] for claim in updated_supplied["paragraph"]["claims"])
+    assert "supplied by you" in supplied_text
+
+    steps = [r.step for r in traces.read(state["run_id"], tmp_path / "data" / "runs")]
+    assert steps.count("confirm_value") == 3
+
+
+def test_confirm_supplies_deal_term_and_recomputes_ownership(tmp_path):
+    def empty_deal(deps):
+        original = deps.llm.complete_json
+
+        def reply(messages, schema):
+            if "Extract the numbers of the deal" in messages[0]["content"]:
+                return "{}"
+            return original(messages, schema)
+
+        deps.llm.complete_json = reply
+
+    client = make_client(tmp_path, factory=deps_with(tmp_path, empty_deal))
+    state = read(client, ONE_X)
+    assert client.post(f"/api/runs/{state['run_id']}/deal-terms").status_code == 200
+
+    saved = client.post(
+        f"/api/runs/{state['run_id']}/confirm",
+        json={
+            "deal_terms": [
+                {"name": "invested", "value": "2000000", "currency": "USD"},
+                {"name": "pre_money", "value": "8000000", "currency": "USD"},
+            ]
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    deal = saved.json()["deal"]
+    assert deal["ownership"] == "0.2"
+    assert deal["terms"]["invested"]["user_supplied"] is True
+    assert deal["terms"]["pre_money"]["user_supplied"] is True
+    steps = [r.step for r in traces.read(state["run_id"], tmp_path / "data" / "runs")]
+    assert steps.count("supply_deal_term") == 2
+
+
+@pytest.mark.parametrize(
+    ("bad_clauses", "bad_deal", "expected_key"),
+    [
+        ([("multiple", "abc")], [], "clause:{cid}:multiple"),
+        ([("multiple", -2)], [], "clause:{cid}:multiple"),
+        ([], [("invested", "not-a-number")], "deal:invested"),
+        ([], [("invested", "-500")], "deal:invested"),
+    ],
+)
+def test_confirm_refuses_invalid_values_atomically_and_saves_nothing(
+    tmp_path, bad_clauses, bad_deal, expected_key
+):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    client = make_client(tmp_path, replies=replies)
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    clause_id = state["result"]["readings"][0]["clause"]["clause_id"]
+    assert client.post(f"/api/runs/{state['run_id']}/deal-terms").status_code == 200
+
+    clauses = [{"clause_id": clause_id, "attribute": "participating", "value": False}]
+    clauses.extend(
+        {"clause_id": clause_id, "attribute": name, "value": value} for name, value in bad_clauses
+    )
+    deal_terms = [{"name": name, "value": value, "currency": "USD"} for name, value in bad_deal]
+    response = client.post(
+        f"/api/runs/{state['run_id']}/confirm",
+        json={"clauses": clauses, "deal_terms": deal_terms},
+    )
+
+    assert response.status_code == 422, response.text
+    field_errors = response.json()["field_errors"]
+    assert expected_key.format(cid=clause_id) in field_errors
+    steps = [r.step for r in traces.read(state["run_id"], tmp_path / "data" / "runs")]
+    assert "confirm_value" not in steps
+    assert "supply_deal_term" not in steps
+    polled = client.get(f"/api/runs/{state['run_id']}").json()
+    assert polled["result"]["readings"][0]["status"] == "conflict_detected"
+
+
+def test_confirm_skipping_everything_saves_nothing_and_keeps_gaps(tmp_path):
+    replies = {"one times": ONE_X_REPLY, "two times": TWO_X_REPLY}
+    client = make_client(tmp_path, replies=replies)
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    assert client.post(f"/api/runs/{state['run_id']}/deal-terms").status_code == 200
+
+    response = client.post(f"/api/runs/{state['run_id']}/confirm", json={})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["result"]["readings"][0]["status"] == "conflict_detected"
+    assert "invested" in body["deal"]["missing"]
+    steps = [r.step for r in traces.read(state["run_id"], tmp_path / "data" / "runs")]
+    assert "confirm_value" not in steps
+    assert "supply_deal_term" not in steps
+
+
+def test_confirm_unknown_or_deleted_run_returns_404(tmp_path):
+    held = []
+    client = make_client(tmp_path, factory=deps_with(tmp_path, held.append))
+    assert client.post("/api/runs/unknown/confirm", json={}).status_code == 404
+
+    state = read(client, ONE_X)
+    (deps,) = held
+    places = Places(Store(tmp_path / "data" / "tarot.db"), deps.qdrant, deps.upload_dir, deps.runs)
+    assert delete_document(places, state["result"]["document_id"]).status == "deleted"
+    assert client.post(f"/api/runs/{state['run_id']}/confirm", json={}).status_code == 404
+
+
+def test_deal_terms_llm_outage_returns_503_without_paths(tmp_path):
+    def down_on_deal(deps):
+        original = deps.llm.complete_json
+
+        def fail_on_deal(messages, schema):
+            if "Extract the numbers of the deal" in messages[0]["content"]:
+                raise LlmError("http://internal:9999 refused")
+            return original(messages, schema)
+
+        deps.llm.complete_json = fail_on_deal
+
+    client = make_client(tmp_path, factory=deps_with(tmp_path, down_on_deal))
+    state = read(client, ONE_X)
+    response = client.post(f"/api/runs/{state['run_id']}/deal-terms")
+    assert response.status_code == 503
+    assert "internal" not in response.json()["detail"]
