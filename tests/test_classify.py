@@ -329,7 +329,8 @@ def test_a_quote_that_shows_another_type_everywhere_needs_review():
 
 
 @pytest.mark.parametrize(
-    "quote", ["Series A", "Series B-1", "SERIES A", "Series Seed", "series B", "Series AA"]
+    "quote",
+    ["Series A", "Series B-1", "Series A1", "SERIES A", "Series Seed", "series B", "Series AA"],
 )
 def test_a_named_series_is_a_priced_round(quote):
     text = f"TERM SHEET\nSale of {quote} shares at $1.25 each.\n"

@@ -33,7 +33,7 @@ _SAFE = r"\b(?:SAFE|Safe)s?\b|(?i:\bsimple agreement for future equity\b)"
 _NOTE = r"(?i:\b(?:convertible|promissory)\s+notes?\b|\bnotes?\b(?!\s*:))"
 _NAMES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.priced_round: re.compile(
-        r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES) (?:Seed|SEED|[A-Z]{1,2}(?:-?\d+)?)\b"
+        r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES) (?:Seed|SEED|[A-Z]{1,2}\d*)\b"
     ),
     InstrumentType.safe: re.compile(_SAFE),
     InstrumentType.unsupported: re.compile(r"\S"),
