@@ -22,9 +22,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tarot import traces
 from tarot.api.models import Problem, RunState, StepDone, UploadAccepted, UploadResult
 from tarot.llm import LlmClient, LlmError
-from tarot.mcp_server.server import Deps, IngestResult, build_server, default_deps
-from tarot.retention import DOCUMENT_SUFFIXES, has_upload_record
-from tarot.schemas import RunId
+from tarot.mcp_server.server import (
+    POLICY_DOWN_REFUSAL,
+    Deps,
+    IngestResult,
+    build_server,
+    default_deps,
+)
+from tarot.retention import DOCUMENT_SUFFIXES, discard_upload, has_upload_record
+from tarot.schemas import RunId, TraceRecord
 from tarot.slice.run import ClauseReading, run_slice
 
 MAX_UPLOAD_BYTES = 20_000_000
@@ -32,6 +38,7 @@ MAX_UPLOAD_BYTES = 20_000_000
 _FORM_BYTES = 16_384
 _LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 _NOT_PROCESSED = "The upload could not be processed. The server log has the reason"
+_GONE = "The document was deleted or has expired, so its result is no longer shown"
 
 log = logging.getLogger(__name__)
 
@@ -111,16 +118,21 @@ def _log_failure(run_id: str, future: Future[UploadResult]) -> None:
 class _Job:
     def __init__(self) -> None:
         self.runs: Path | None = None
+        self.upload: Path | None = None
         self.steps: tuple[StepDone, ...] = ()
         self.future: Future[UploadResult]
 
 
-def _read_upload(deps: Deps, content: bytes, suffix: str, run_id: str) -> UploadResult:
+def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadResult:
     deps.upload_dir.mkdir(parents=True, exist_ok=True)
-    path = deps.upload_dir / f"{uuid4().hex}{suffix}"
     path.write_bytes(content)
     try:
         ingested = anyio.run(_call_ingest, deps, path, run_id)
+    except _Refused as refusal:
+        # this refusal promises that nothing was stored
+        if str(refusal) == POLICY_DOWN_REFUSAL:
+            discard_upload(deps.store, path.name)
+        raise
     finally:
         # a file with an upload record is left for retention to delete
         if not has_upload_record(deps.store, path.name):
@@ -158,7 +170,8 @@ def create_app(
                 "The server could not start: a required service or file is not available"
             ) from error
         job.runs = d.runs
-        return _read_upload(d, content, suffix, run_id)
+        job.upload = d.upload_dir / f"{uuid4().hex}{suffix}"
+        return _read_upload(d, content, job.upload, run_id)
 
     @app.post(
         "/api/uploads",
@@ -188,6 +201,7 @@ def create_app(
             raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
         # read before the trace, so that a finished run never shows fewer steps than it ran
         done = job.future.done()
+        records: list[TraceRecord] | None = None
         if job.runs is not None:
             try:
                 records = traces.read(run_id, job.runs)
@@ -204,7 +218,14 @@ def create_app(
             return RunState(run_id=run_id, state="running", steps=job.steps)
         if (error := job.future.exception()) is not None:
             return RunState(run_id=run_id, state="failed", steps=job.steps, error=_message(error))
-        return RunState(run_id=run_id, state="done", steps=job.steps, result=job.future.result())
+        result = job.future.result()
+        # no sqlite here: a deletion removes the run's trace and the file, and polls must not wait
+        # behind another upload. A quarantined upload has no quotes, and its file has moved
+        has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())
+        if records == [] or not has_file:
+            jobs.pop(run_id, None)
+            raise HTTPException(404, _GONE)
+        return RunState(run_id=run_id, state="done", steps=job.steps, result=result)
 
     return app
 

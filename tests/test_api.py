@@ -1,12 +1,16 @@
 import re
 import runpy
+import shutil
+import sqlite3
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
 from test_slice import (
     BAD_QUOTE_REPLY,
     ONE_X,
@@ -17,8 +21,10 @@ from test_slice import (
 )
 
 from tarot.api.app import create_app
+from tarot.ingest.parse import Store
 from tarot.llm import LlmClient
 from tarot.policy import PolicyResult, PolicyServiceError
+from tarot.retention import Places, delete_document, expire_uploads
 
 
 def fake_deps(folder, replies):
@@ -196,8 +202,94 @@ def test_a_refusal_of_the_ingest_tool_reaches_the_page_without_paths(tmp_path):
     assert state["error"] == (
         "Policy service unavailable: the upload was refused and nothing was stored"
     )
-    # the upload was recorded before the screen, so retention owns the file
-    assert len(stored(tmp_path)) == 1
+    assert stored(tmp_path) == []
+    assert rows(tmp_path, "uploads") == 0
+
+
+def rows(tmp_path, table):
+    with sqlite3.connect(tmp_path / "data" / "tarot.db") as db:
+        return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def test_a_policy_outage_keeps_an_identical_earlier_upload(tmp_path):
+    checks = []
+
+    def down_the_second_time(deps):
+        def check(text, policy):
+            checks.append(policy)
+            if len([p for p in checks if p == "prompt_injection"]) > 1:
+                raise PolicyServiceError("down")
+            return PolicyResult(policy=policy, score=0.1, threshold=0.5)
+
+        deps.check_policy = check
+
+    client = make_client(tmp_path, factory=deps_with(tmp_path, down_the_second_time))
+    first = read(client, ONE_X)
+    (kept,) = stored(tmp_path)
+
+    assert read(client, ONE_X)["state"] == "failed"
+
+    assert stored(tmp_path) == [kept]
+    assert (rows(tmp_path, "uploads"), rows(tmp_path, "documents")) == (1, 2)  # one is the seed
+    assert client.get(f"/api/runs/{first['run_id']}").json() == first
+
+
+def delete_it(places, document_id):
+    assert delete_document(places, document_id).status == "deleted"
+
+
+def expire_it(places, document_id):
+    assert expire_uploads(places, datetime.now(UTC) + timedelta(days=31)).deleted == 1
+
+
+def remove_the_file_only(places, document_id):
+    for path in places.upload_dir.iterdir():
+        path.unlink()
+
+
+def remove_the_trace_only(places, document_id):
+    shutil.rmtree(places.runs)
+
+
+@pytest.mark.parametrize(
+    "remove", [delete_it, expire_it, remove_the_file_only, remove_the_trace_only]
+)
+def test_the_quotes_of_a_document_that_is_gone_are_not_served(tmp_path, remove):
+    held = []
+    client = make_client(tmp_path, factory=deps_with(tmp_path, held.append))
+    state = read(client, ONE_X)
+    (deps,) = held
+    places = Places(Store(tmp_path / "data" / "tarot.db"), deps.qdrant, deps.upload_dir, deps.runs)
+
+    remove(places, state["result"]["document_id"])
+    response = client.get(f"/api/runs/{state['run_id']}")
+
+    assert response.status_code == 404
+    assert "deleted or has expired" in response.json()["detail"]
+    assert "one times" not in response.text
+    assert "Unknown run" in client.get(f"/api/runs/{state['run_id']}").json()["detail"]
+
+
+def test_a_search_index_that_is_down_during_ingestion_is_named(tmp_path):
+    def down(deps):
+        deps.qdrant = QdrantClient(url="http://127.0.0.1:1", check_compatibility=False)
+
+    state = read(make_client(tmp_path, factory=deps_with(tmp_path, down)), ONE_X)
+
+    assert (state["state"], state["error"]) == ("failed", "The search index is unavailable")
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("blank.txt", " \n\t\n"),
+        ("empty.html", "<html><head><title></title></head><body><p>&nbsp;</p></body></html>"),
+    ],
+)
+def test_a_document_without_text_is_refused(tmp_path, name, content):
+    state = read(make_client(tmp_path), content, name)
+
+    assert (state["state"], state["error"]) == ("failed", "The file contains no text")
 
 
 def test_a_refusal_before_the_upload_is_recorded_leaves_no_file(tmp_path):
@@ -300,4 +392,4 @@ def test_the_server_binds_to_localhost_only(monkeypatch):
 
     runpy.run_module("tarot.api", run_name="__main__")
 
-    assert bound == {"host": "127.0.0.1", "port": 8000}
+    assert bound == {"host": "127.0.0.1", "port": 8010}

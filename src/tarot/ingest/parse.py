@@ -632,6 +632,10 @@ def parse_file(
         stripper.feed(text)
         text = unescape("".join(stripper.parts))
     text = _normalize(text)
+    # filings are left alone: one blank filing must not stop a corpus run. So is a 0-byte .txt,
+    # which the ingest tool accepts and the API refuses before it gets here
+    if source is DocumentSource.UPLOAD and raw and not text.strip():
+        raise DocumentRejected("contains no text")
     content_hash = sha256_hex(raw)
     spans = page_spans([page for _, page in read], text)
     pages = tuple(

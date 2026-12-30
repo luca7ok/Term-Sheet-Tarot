@@ -116,6 +116,7 @@ test("a quarantined upload shows the reason and no table", () => {
 function api(...answers: [number, unknown][]) {
   const fetch = vi.fn(async () => {
     const [status, body] = answers.length > 1 ? answers.shift()! : answers[0];
+    if (status === 0) throw new TypeError("fetch failed");
     // a string is sent as it is, the way a proxy sends its own error page
     return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
   });
@@ -196,4 +197,58 @@ test.each([
 
   expect(fetch).toHaveBeenCalledTimes(requests);
   expect(screen.getByRole("alert").textContent).toMatch(requests ? "stop here" : "larger than");
+});
+
+const done = { run_id: "r", state: "done", steps: [step], result: result(reading("needs_review")) };
+const accepted: [number, unknown] = [202, { run_id: "r" }];
+
+test.each([
+  ["a network error", [0, null]],
+  ["a 5xx answer", [503, "Service Unavailable"]],
+] as const)("polling gets over %s", async (_, failure) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fail = failure as unknown as [number, unknown];
+  api(accepted, fail, fail, fail, [200, done]);
+
+  await uploadWithTheKeyboard();
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+
+  expect(screen.getByRole("table")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test.each([
+  ["a network error", [0, null], 5, "The server could not be reached"],
+  ["a 5xx answer", [500, "oops"], 5, "The server could not be reached"],
+  ["a 404", [404, { detail: "Unknown run" }], 2, "Unknown run"],
+] as const)("polling that always gets %s ends with an error", async (_, failure, calls, words) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fetch = api(accepted, failure as unknown as [number, unknown]);
+
+  await uploadWithTheKeyboard();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+  expect(screen.getByRole("alert").textContent).toBe(words);
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(fetch).toHaveBeenCalledTimes(calls);
+});
+
+function inDoubt(to_review: string[] | undefined) {
+  const base = scored("two times");
+  const attributes = { multiple: 2, participating: false, seniority: null };
+  const clause = { ...base.clause, status: "needs_review" as const, attributes, to_review };
+  return result({ ...base, status: "needs_review", sheet: null, clause });
+}
+
+test.each([
+  [["multiple", "seniority"], ["multiple: 2 (in doubt)", "participating: false", "seniority: not stated (in doubt)"], "series Series A"],
+  [["series"], ["multiple: 2", "participating: false"], "series Series A (in doubt)"],
+  [undefined, ["multiple: 2 (in doubt)", "participating: false (in doubt)", "seniority: not stated (in doubt)"], "series Series A (in doubt)"],
+])("with to_review %j the doubtful terms are marked", (to_review, terms, series) => {
+  render(<RiskTable result={inDoubt(to_review)} />);
+
+  const cells = within(screen.getByRole("row", { name: /liquidation preference/ }));
+  expect(cells.getByRole("rowheader").textContent).toBe(`liquidation preference, ${series}`);
+  const shown = within(cells.getAllByRole("list")[0]).getAllByRole("listitem");
+  expect(shown.map((item) => item.textContent)).toEqual(terms);
 });

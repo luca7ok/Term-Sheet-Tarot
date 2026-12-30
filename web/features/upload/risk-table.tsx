@@ -21,14 +21,24 @@ function quoteAt(reading: ClauseReading, span: Span) {
   return cite(found?.[1] ?? "", span);
 }
 
+function doubt({ clause }: ClauseReading, name: string) {
+  // no list on a clause that needs review: the run did not record which, so any can be wrong
+  const unlisted = clause.to_review == null && clause.status === "needs_review";
+  return unlisted || clause.to_review?.includes(name) ? " (in doubt)" : "";
+}
+
 function Terms({ reading }: { reading: ClauseReading }) {
-  const terms = Object.entries(reading.clause.attributes).filter(([, value]) => value !== null);
+  const conflicting = reading.clause.conflicts.map((conflict) => conflict.attribute);
+  const terms = Object.entries(reading.clause.attributes).filter(
+    ([name, value]) => !conflicting.includes(name) && (value !== null || doubt(reading, name)),
+  );
   return (
     <>
       <ul>
         {terms.map(([name, value]) => (
           <li key={name}>
-            {words(name)}: {String(value)}
+            {words(name)}: {String(value ?? "not stated")}
+            {doubt(reading, name)}
           </li>
         ))}
       </ul>
@@ -56,6 +66,7 @@ function Row({ reading }: { reading: ClauseReading }) {
     <tr>
       <th scope="row">
         {words(clause.clause_type)}, series {clause.series ?? "not stated"}
+        {doubt(reading, "series")}
       </th>
       <td>{STATUS_WORDS[reading.status]}</td>
       <td>

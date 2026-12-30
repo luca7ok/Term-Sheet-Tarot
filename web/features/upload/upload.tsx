@@ -11,6 +11,7 @@ const ACCEPTED = ".docx,.htm,.html,.pdf,.txt";
 const POLL_MS = 1000;
 // the API's MAX_UPLOAD_BYTES. It refuses a larger file too, but the proxy loses that answer
 const MAX_BYTES = 20_000_000;
+const RETRIES = 3;
 const STEP_WORDS: Record<string, string> = {
   ingest_document: "Ingest the document",
   extract: "Extract the clause",
@@ -21,13 +22,39 @@ const STEP_WORDS: Record<string, string> = {
   compose: "Write and check the paragraph",
 };
 
+class Refused extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function call<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
-  const body = await response.json();
-  if (!response.ok) {
-    throw new Error(typeof body.detail === "string" ? body.detail : "The request was refused");
+  // a proxy sends its own error page, which is not JSON
+  const body = await response.json().catch(() => null);
+  if (!response.ok || body === null) {
+    const detail = typeof body?.detail === "string" ? body.detail : "The server could not be reached";
+    throw new Refused(detail, response.status);
   }
   return body as T;
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, POLL_MS));
+
+// reading a run changes nothing, so it is safe to ask again. An upload is never sent twice
+async function poll(runId: string) {
+  for (let failures = 1; ; failures++) {
+    try {
+      return await call<Schemas["RunState"]>(`/api/runs/${runId}`);
+    } catch (problem) {
+      const isFinal = problem instanceof Refused && problem.status >= 400 && problem.status < 500;
+      if (isFinal || failures > RETRIES) throw problem;
+      await pause();
+    }
+  }
 }
 
 export function Upload() {
@@ -53,21 +80,17 @@ export function Upload() {
         method: "POST",
         body,
       });
-      let state = await call<Schemas["RunState"]>(`/api/runs/${run_id}`);
+      let state = await poll(run_id);
       setRun(state);
       while (state.state === "running") {
-        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-        state = await call<Schemas["RunState"]>(`/api/runs/${run_id}`);
+        await pause();
+        state = await poll(run_id);
         setRun(state);
       }
       setError(state.error ?? "");
     } catch (problem) {
       // a failed fetch or a reply that is not JSON has no message for the user
-      setError(
-        problem instanceof Error && !(problem instanceof TypeError || problem instanceof SyntaxError)
-          ? problem.message
-          : "The server could not be reached",
-      );
+      setError(problem instanceof Refused ? problem.message : "The server could not be reached");
     } finally {
       setBusy(false);
     }

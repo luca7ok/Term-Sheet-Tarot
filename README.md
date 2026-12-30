@@ -9,7 +9,7 @@ The API needs the same services as `python -m tarot.slice`: Qdrant and the self-
 
 ```bash
 uv sync --extra embed --extra documents
-uv run python -m tarot.api        # API on http://127.0.0.1:8000
+uv run python -m tarot.api        # API on http://127.0.0.1:8010
 ```
 
 In a second terminal (Node 22 or newer):
