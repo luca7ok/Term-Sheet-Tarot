@@ -24,6 +24,7 @@ from tarot.schemas.company import (
     KpiSeries,
     class_terms,
     month_index,
+    month_text,
 )
 from tarot.schemas.status import RowError
 
@@ -553,7 +554,7 @@ def _month_errors(months: Sequence[tuple[int, str | None]]) -> list[RowError]:
         elif index < start:
             message = f"{month} is out of order after {before}"
         elif missing is not None:
-            message = f"{missing // 12:04d}-{missing % 12 + 1:02d} is missing before {month}"
+            message = f"{month_text(missing)} is missing before {month}"
         if message:
             errors.append(RowError(row=row, column="month", message=message))
         if index not in seen:
