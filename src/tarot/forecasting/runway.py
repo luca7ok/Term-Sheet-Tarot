@@ -35,7 +35,7 @@ def _runway(last_cash_is_gone: bool, months: tuple[MonthForecast, ...]) -> Runwa
 def forecast_runway(
     company_id: str, horizon: int, forecaster: Forecaster, store: Store
 ) -> RunwayForecast | None:
-    if not 1 <= horizon <= MAX_HORIZON:
+    if isinstance(horizon, bool) or not 1 <= horizon <= MAX_HORIZON:
         raise ValueError(f"horizon must be from 1 to {MAX_HORIZON} months")
     series = get_kpi_series(store, company_id)
     if series is None and get_cap_table(store, company_id) is None:

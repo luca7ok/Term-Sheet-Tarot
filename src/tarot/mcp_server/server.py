@@ -14,7 +14,7 @@ from typing import Literal, NamedTuple
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 from qdrant_client import QdrantClient
 
 from tarot import traces
@@ -1126,7 +1126,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         return result
 
     @mcp.tool(name="forecast_runway", annotations=ToolAnnotations(read_only_hint=True))
-    async def forecast_runway_tool(company_id: str, horizon: int) -> RunwayForecastResult:
+    async def forecast_runway_tool(company_id: str, horizon: StrictInt) -> RunwayForecastResult:
         """Forecast the cash and revenue of a company from its stored KPI sheet for the next
         months: 21 quantiles per month, and the months of runway until the median cash is 0 or
         below, or "beyond_horizon". The Future card uses a horizon of 24. Under 12 months of KPIs

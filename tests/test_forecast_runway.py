@@ -156,7 +156,7 @@ def test_the_shortest_and_the_longest_horizon_are_accepted(tmp_path, horizon):
     assert len(forecast_runway("acme", horizon, TrendModel(), store).months) == horizon
 
 
-@pytest.mark.parametrize("horizon", [0, -1, 37])
+@pytest.mark.parametrize("horizon", [0, -1, 37, True, False])
 def test_a_horizon_out_of_range_is_an_error(tmp_path, horizon):
     model = TrendModel()
     store = store_with(tmp_path, kpis(falling()))
@@ -234,6 +234,8 @@ def test_the_tool_refuses_bad_input_and_a_missing_model(tmp_path):
     deps, _ = runway_deps(tmp_path, kpis(falling()))
     ask = {"company_id": "acme", "horizon": 24}
     assert "horizon must be" in refusal(deps, "forecast_runway", **ask | {"horizon": 37})
+    for flag in (True, False):
+        assert refusal(deps, "forecast_runway", **ask | {"horizon": flag})
 
     def not_installed():
         raise ModuleNotFoundError("No module named 'timestral'")
