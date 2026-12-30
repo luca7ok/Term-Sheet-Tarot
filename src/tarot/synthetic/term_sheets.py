@@ -4,6 +4,7 @@ import json
 import os
 import random
 from pathlib import Path
+from typing import Literal
 
 from tarot.ontology.clauses import (
     BENCHMARK,
@@ -20,6 +21,7 @@ from tarot.ontology.clauses import (
     VetoMatter,
     VotingThreshold,
 )
+from tarot.synthetic.seeds import require_eval_seed, require_train_seed
 
 HEADINGS = {
     ClauseType.liquidation_preference: "Liquidation Preference",
@@ -221,7 +223,15 @@ def _atomic(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
-def write_corpus(n: int, seed: int, out: str | Path) -> int:
+def write_corpus(
+    n: int, seed: int, out: str | Path, split: Literal["train", "eval"] = "train"
+) -> int:
+    if split == "train":
+        require_train_seed(seed)
+    elif split == "eval":
+        require_eval_seed(seed)
+    else:
+        raise ValueError(f"unknown split: {split}")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     for i in range(n):

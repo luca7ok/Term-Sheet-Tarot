@@ -1,0 +1,254 @@
+import { act, cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+
+import { RiskTable, type ClauseReading, type UploadResult } from "./risk-table";
+import { Upload } from "./upload";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+const SCRIPT = "<script>window.pwned = true</script>";
+const span = { start: 0, end: 9 };
+const policy = { policy: "prompt_injection" as const, score: 0.9, threshold: 0.5 };
+
+function reading(status: ClauseReading["status"], extra: Partial<ClauseReading> = {}) {
+  const clause = {
+    document_id: "d",
+    clause_id: "lp-1",
+    clause_type: "liquidation_preference" as const,
+    series: "Series A",
+    status,
+    spans: [],
+    attributes: {},
+    conflicts: [],
+    user_supplied: [],
+    user_confirmed: [],
+    user_left_out: [],
+  };
+  return { clause, status, conflict_quotes: [], notes: [], ...extra } satisfies ClauseReading;
+}
+
+function result(...readings: ClauseReading[]): UploadResult {
+  return { status: "ok", document_id: "d", policy, readings };
+}
+
+function scored(quote: string): ClauseReading {
+  const base = reading("ok");
+  const clause = {
+    ...base.clause,
+    attributes: { multiple: 2 },
+    evidence: { multiple: { quote, span } },
+  };
+  const rule_result = {
+    score: 70,
+    fired: [["LP-BASE", 70] as [string, number]],
+    base_rule_ids: ["LP-BASE"],
+    deviations: ["2x instead of 1x"],
+    worse_than_benchmark: true,
+    rules_version: "1",
+  };
+  const card = { suit: "pentacles" as const, rank: 7, orientation: "reversed" as const };
+  return { ...base, clause, sheet: { clause, rule_result, card, payout: null } };
+}
+
+test("an ok clause shows its terms, score, benchmark comparison and quote", () => {
+  render(<RiskTable result={result(scored("two times"))} />);
+
+  const row = screen.getByRole("row", { name: /liquidation preference/ });
+  expect(row.textContent).toContain("multiple: 2");
+  expect(within(row).getByRole("cell", { name: "70 out of 100" })).toBeTruthy();
+  expect(row.textContent).toContain("Worse than the benchmark: 2x instead of 1x");
+  expect(row.textContent).toContain("“two times” [0–9]");
+});
+
+test("text from the document is shown as text and never run", () => {
+  const { container } = render(<RiskTable result={result(scored(SCRIPT))} />);
+
+  expect(container.textContent).toContain(SCRIPT);
+  expect(container.querySelector("script")).toBeNull();
+});
+
+test.each([
+  ["missing_evidence", "Not found / Needs review"],
+  ["needs_review", "Needs manual review"],
+] as const)("a %s clause says so and has no score", (status, words) => {
+  render(<RiskTable result={result(reading(status))} />);
+
+  const row = screen.getByRole("row", { name: /liquidation preference/ });
+  expect(within(row).getByRole("cell", { name: words })).toBeTruthy();
+  expect(within(row).getByRole("cell", { name: "No score" })).toBeTruthy();
+});
+
+test("a conflict cites both quotes side by side and asks which value governs", () => {
+  const other = { start: 20, end: 29 };
+  const base = reading("conflict_detected", {
+    conflict_quotes: [
+      [span, "one times"],
+      [other, "two times"],
+    ],
+  });
+  const conflicts = [
+    { attribute: "multiple", pairs: [[1, span] as [number, typeof span], [2, other]] as never },
+  ];
+  render(<RiskTable result={result({ ...base, clause: { ...base.clause, conflicts } })} />);
+
+  const banner = screen.getByRole("alert").textContent;
+  expect(banner).toContain("“one times” [0–9]");
+  expect(banner).toContain("“two times” [20–29]");
+  const row = screen.getByRole("row", { name: /liquidation preference/ });
+  expect(within(row).getByRole("cell", { name: "Conflict" })).toBeTruthy();
+  const sides = within(row).getAllByRole("listitem").map((item) => item.textContent);
+  expect(sides).toEqual(["1: “one times” [0–9]", "2: “two times” [20–29]"]);
+  expect(row.textContent).toContain("Which value governs?");
+});
+
+test("a quarantined upload shows the reason and no table", () => {
+  render(<RiskTable result={{ ...result(), status: "quarantined" }} />);
+
+  expect(screen.getByRole("alert").textContent).toMatch(/quarantined.*prompt injection.*0\.9.*0\.5/);
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
+function api(...answers: [number, unknown][]) {
+  const fetch = vi.fn(async () => {
+    const [status, body] = answers.length > 1 ? answers.shift()! : answers[0];
+    if (status === 0) throw new TypeError("fetch failed");
+    // a string is sent as it is, the way a proxy sends its own error page
+    return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+async function uploadWithTheKeyboard() {
+  const user = userEvent.setup({ applyAccept: false });
+  render(<Upload />);
+  await user.tab();
+  const input = screen.getByLabelText("Term sheet file");
+  expect(document.activeElement).toBe(input);
+  // jsdom has no file dialog: the file is set on the focused input
+  await user.upload(input, new File(["text"], "sheet.txt"));
+  input.focus();
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Upload" }));
+  await user.keyboard("{Enter}");
+}
+
+const running = { run_id: "r", state: "running", steps: [] };
+const step = { step: "ingest_document", clause_id: null, status: "ok" };
+
+test("the keyboard alone uploads, and a failed run ends the progress display", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fetch = api(
+    [202, { run_id: "r" }],
+    [200, running],
+    [200, { run_id: "r", state: "failed", steps: [step], error: "The model service is down" }],
+  );
+
+  await uploadWithTheKeyboard();
+  expect((await screen.findByRole("status")).textContent).toContain("Reading");
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+
+  expect((await screen.findByRole("alert")).textContent).toBe("The model service is down");
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(screen.getByRole("list", { name: "Steps that ran" }).textContent).toContain("Ingest");
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+test.each([
+  ["a refused upload", [[415, { detail: "Not accepted" }]], "Not accepted"],
+  ["a lost run", [[202, { run_id: "r" }], [404, { detail: "Unknown run" }]], "Unknown run"],
+  ["a server error", [[500, "oops"]], "The server could not be reached"],
+] as const)("%s shows an error instead of a progress display", async (_, answers, words) => {
+  api(...(answers as unknown as [number, unknown][]));
+
+  await uploadWithTheKeyboard();
+
+  expect((await screen.findByRole("alert")).textContent).toContain(words);
+  expect(screen.getByRole("status").textContent).toBe("");
+});
+
+test("without a file it says so and calls nothing", async () => {
+  const fetch = api([202, { run_id: "r" }]);
+  render(<Upload />);
+
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+
+  expect(screen.getByRole("alert").textContent).toBe("Choose a file first");
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test.each([
+  [20_000_000, 1],
+  [20_000_001, 0],
+])("a file of %i bytes makes %i upload requests", async (size, requests) => {
+  const fetch = api([415, { detail: "stop here" }]);
+  render(<Upload />);
+  const file = new File(["x"], "sheet.txt");
+  Object.defineProperty(file, "size", { value: size });
+
+  await userEvent.upload(screen.getByLabelText("Term sheet file"), file);
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+
+  expect(fetch).toHaveBeenCalledTimes(requests);
+  expect(screen.getByRole("alert").textContent).toMatch(requests ? "stop here" : "larger than");
+});
+
+const done = { run_id: "r", state: "done", steps: [step], result: result(reading("needs_review")) };
+const accepted: [number, unknown] = [202, { run_id: "r" }];
+
+test.each([
+  ["a network error", [0, null]],
+  ["a 5xx answer", [503, "Service Unavailable"]],
+] as const)("polling gets over %s", async (_, failure) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fail = failure as unknown as [number, unknown];
+  api(accepted, fail, fail, fail, [200, done]);
+
+  await uploadWithTheKeyboard();
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+
+  expect(screen.getByRole("table")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test.each([
+  ["a network error", [0, null], 5, "The server could not be reached"],
+  ["a 5xx answer", [500, "oops"], 5, "The server could not be reached"],
+  ["a 404", [404, { detail: "Unknown run" }], 2, "Unknown run"],
+] as const)("polling that always gets %s ends with an error", async (_, failure, calls, words) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fetch = api(accepted, failure as unknown as [number, unknown]);
+
+  await uploadWithTheKeyboard();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+  expect(screen.getByRole("alert").textContent).toBe(words);
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(fetch).toHaveBeenCalledTimes(calls);
+});
+
+function inDoubt(to_review: string[] | undefined) {
+  const base = scored("two times");
+  const attributes = { multiple: 2, participating: false, seniority: null };
+  const clause = { ...base.clause, status: "needs_review" as const, attributes, to_review };
+  return result({ ...base, status: "needs_review", sheet: null, clause });
+}
+
+test.each([
+  [["multiple", "seniority"], ["multiple: 2 (in doubt)", "participating: false", "seniority: not stated (in doubt)"], "series Series A"],
+  [["series"], ["multiple: 2", "participating: false"], "series Series A (in doubt)"],
+  [undefined, ["multiple: 2 (in doubt)", "participating: false (in doubt)", "seniority: not stated (in doubt)"], "series Series A (in doubt)"],
+])("with to_review %j the doubtful terms are marked", (to_review, terms, series) => {
+  render(<RiskTable result={inDoubt(to_review)} />);
+
+  const cells = within(screen.getByRole("row", { name: /liquidation preference/ }));
+  expect(cells.getByRole("rowheader").textContent).toBe(`liquidation preference, ${series}`);
+  const shown = within(cells.getAllByRole("list")[0]).getAllByRole("listitem");
+  expect(shown.map((item) => item.textContent)).toEqual(terms);
+});

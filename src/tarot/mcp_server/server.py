@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import ApiException
 
 from tarot import traces
 from tarot.forecasting.market import (
@@ -99,6 +100,8 @@ from tarot.slice.deal import DealRejected, extract_deal, other_series, supply, t
 from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
+
+POLICY_DOWN_REFUSAL = "Policy service unavailable: the upload was refused and nothing was stored"
 
 _CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 _OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
@@ -598,9 +601,7 @@ def _screen_upload(d: Deps, text: str) -> PolicyResult:
         screened = d.check_policy(text, Policy.prompt_injection)
     except PolicyServiceError as error:
         log.error("upload refused: %s", error)
-        raise ToolError(
-            "Policy service unavailable: the upload was refused and nothing was stored"
-        ) from error
+        raise ToolError(POLICY_DOWN_REFUSAL) from error
     if screened.flagged:
         log.warning(
             "upload flagged: policy=%s score=%s threshold=%s",
@@ -698,9 +699,12 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 _save_page_images(d.upload_dir, parsed)
                 d.store.put(parsed)
         chunks = chunk(parsed, d.variant, d.count_tokens)
-        embedded = index_chunks(
-            d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
-        )
+        try:
+            embedded = index_chunks(
+                d.qdrant, chunks, d.embed, {}, variant=d.variant, document_ids=[document_id]
+            )
+        except ApiException as error:
+            raise ToolError("The search index is unavailable") from error
         with _refusing_deleted_uploads():
             confirm_stored(Places(d.store, d.qdrant, d.upload_dir, d.runs), upload)
         result = IngestResult(

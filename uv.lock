@@ -700,6 +700,24 @@ wheels = [
 ]
 
 [[package]]
+name = "fastapi"
+version = "0.170.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "annotated-doc" },
+    { name = "anyio" },
+    { name = "opentelemetry-api" },
+    { name = "pydantic" },
+    { name = "starlette" },
+    { name = "typing-extensions" },
+    { name = "typing-inspection" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cf/7c/c719560473f2e90e456420b3e971311dcc69e1aad701a8296cceb5fc5542/fastapi-0.170.4.tar.gz", hash = "sha256:76f7a726ad6cfebdf7bee17c546533c9af961db5b24beef91238f221bfdfe5ee", size = 583348, upload-time = "2026-12-29T23:07:20.044Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/5d/7b/53e361edeed77887a3b663599aada4aaad51d0243483f444a007e617c728/fastapi-0.170.4-py3-none-any.whl", hash = "sha256:6d5cb79937df7b60aebc79b1907a8f17e7785dbd1f54e5607db0ba10238b6a9f", size = 170749, upload-time = "2026-12-29T23:07:18.38Z" },
+]
+
+[[package]]
 name = "fastmcp-slim"
 version = "4.2.11"
 source = { registry = "https://pypi.org/simple" }
@@ -2825,15 +2843,18 @@ name = "term-sheet-tarot"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fastapi" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "networkx" },
     { name = "openpyxl" },
     { name = "pydantic" },
     { name = "pydantic-ai" },
+    { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "qdrant-client" },
     { name = "tokenizers" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -2860,17 +2881,20 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "docling", marker = "extra == 'documents'", specifier = ">=2.159.2" },
+    { name = "fastapi", specifier = ">=0.170.4" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mcp", specifier = ">=2.3" },
     { name = "networkx", specifier = ">=3.7" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pydantic", specifier = ">=2.14.3" },
     { name = "pydantic-ai", specifier = ">=2.84.0" },
+    { name = "python-multipart", specifier = ">=0.0.34" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "qdrant-client", specifier = ">=1.20.0" },
     { name = "sentence-transformers", marker = "extra == 'embed'", specifier = ">=6.3.0" },
     { name = "timestral", marker = "extra == 'forecast'", git = "https://github.com/mistralai/timestral.git?rev=a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" },
     { name = "tokenizers", specifier = ">=0.23.3" },
+    { name = "uvicorn", specifier = ">=0.54.0" },
 ]
 provides-extras = ["embed", "documents", "forecast"]
 
