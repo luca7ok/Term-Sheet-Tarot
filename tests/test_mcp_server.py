@@ -99,6 +99,7 @@ def test_tools_listed(tmp_path):
             "load_company_data",
             "delete_document",
             "forecast_market",
+            "forecast_runway",
         }
 
     session(tmp_path, body)

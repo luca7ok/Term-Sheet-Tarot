@@ -3,8 +3,10 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 from test_company import CAP_HEADER, COMMON, PREFERRED, lines, parse
-from test_mcp_server import make_deps
+from test_mcp_server import call, make_deps, refusal
+from test_slice import ONE_X, ONE_X_REPLY, FilingWithFakeModel
 
+from tarot import traces
 from tarot.forecasting.market import MODEL, MODEL_REVISION
 from tarot.forecasting.runway import UnknownCompany, forecast_runway
 from tarot.ingest.company import CompanyDataKind, put_company_data
@@ -174,3 +176,84 @@ def test_a_model_that_returns_crossing_quantiles_is_refused(tmp_path):
     store = store_with(tmp_path, kpis(falling()))
     with pytest.raises(ValidationError, match="must not decrease"):
         forecast_runway("acme", 1, lambda values, horizon: [[1.0] * 20 + [0.9]] * horizon, store)
+
+
+class Loader:
+    def __init__(self, model):
+        self.model = model
+        self.loads = 0
+
+    def __call__(self):
+        self.loads += 1
+        return self.model
+
+
+def runway_deps(tmp_path, series=None):
+    deps = make_deps(tmp_path)
+    loader = Loader(TrendModel())
+    deps.load_forecaster = loader
+    if series is not None:
+        put_company_data(deps.store, series, file_name="k.csv", content=b"k")
+    return deps, loader
+
+
+def test_the_tool_returns_the_forecast_and_writes_no_trace_without_a_run(tmp_path):
+    deps, loader = runway_deps(tmp_path, kpis(falling()))
+    content = call(deps, "forecast_runway", company_id="acme", horizon=24).structured_content
+    assert (content["status"], content["reason"]) == ("ok", None)
+    assert content["forecast"]["runway_months"] == 3
+    assert len(content["forecast"]["months"]) == 24
+    assert len(loader.model.calls) == 2
+    assert not deps.runs.exists()
+
+
+def test_the_tool_reports_beyond_the_horizon_as_text(tmp_path):
+    deps, _ = runway_deps(tmp_path, kpis(falling()))
+    content = call(deps, "forecast_runway", company_id="acme", horizon=2).structured_content
+    assert content["forecast"]["runway_months"] == "beyond_horizon"
+
+
+@pytest.mark.parametrize("count", [0, 11])
+def test_the_tool_falls_back_to_the_market_under_12_months(tmp_path, count):
+    deps, loader = runway_deps(tmp_path, kpis(falling(count=count)))
+    content = call(deps, "forecast_runway", company_id="acme", horizon=24).structured_content
+    assert content == {
+        "status": "missing_evidence",
+        "reason": "Market-only forecast (insufficient KPI history).",
+        "forecast": None,
+    }
+    assert (loader.loads, loader.model.calls) == (0, [])
+
+
+def test_the_tool_refuses_an_unknown_company(tmp_path):
+    deps, loader = runway_deps(tmp_path, kpis(falling()))
+    assert "'other'" in refusal(deps, "forecast_runway", company_id="other", horizon=24)
+    assert (loader.loads, loader.model.calls) == (0, [])
+
+
+def test_the_tool_refuses_bad_input_and_a_missing_model(tmp_path):
+    deps, _ = runway_deps(tmp_path, kpis(falling()))
+    ask = {"company_id": "acme", "horizon": 24}
+    assert "horizon must be" in refusal(deps, "forecast_runway", **ask | {"horizon": 37})
+    assert "together" in refusal(deps, "forecast_runway", **ask, document_id="d")
+
+    def not_installed():
+        raise ModuleNotFoundError("No module named 'timestral'")
+
+    deps.load_forecaster = not_installed
+    assert "model is not available" in refusal(deps, "forecast_runway", **ask)
+    deps.load_forecaster = None
+    assert "no forecasting model" in refusal(deps, "forecast_runway", **ask)
+
+
+@pytest.mark.parametrize(("count", "status"), [(12, "ok"), (11, "missing_evidence")])
+def test_the_tool_adds_the_forecast_to_an_existing_run(tmp_path, count, status):
+    filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
+    filing.run()
+    filing.deps.load_forecaster = Loader(TrendModel())
+    put_company_data(filing.deps.store, kpis(falling(count=count)), file_name="k", content=b"k")
+    ask = {"company_id": "acme", "horizon": 3, "document_id": "d", "run_id": "r1"}
+    result = call(filing.deps, "forecast_runway", **ask)
+    record = traces.read("r1", filing.runs)[-1]
+    assert (record.step, record.status, record.input) == ("forecast_runway", status, ask)
+    assert record.output == result.structured_content
