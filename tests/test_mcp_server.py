@@ -1,5 +1,6 @@
 import hashlib
 import re
+import struct
 import subprocess
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -34,6 +35,7 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
+from tarot.schemas.status import Status
 
 TEXT = (
     "ARTICLE IV\nSection 4.1 Liquidation. The holders receive the preference.\n\n"
@@ -99,6 +101,7 @@ def test_tools_listed(tmp_path):
             "load_company_data",
             "delete_document",
             "forecast_market",
+            "draw_spread",
         }
 
     session(tmp_path, body)
@@ -888,3 +891,253 @@ def test_a_clause_that_the_newest_extraction_did_not_find_is_gone(tmp_path):
 
     assert f"unknown clause_id '{LP2}' in run 'r1'" in old
     assert payout["status"] == "ok"
+
+
+SPREAD_CLAUSES = [
+    clause(ClauseType.liquidation_preference, multiple=2.0, participating=True),
+    clause(ClauseType.anti_dilution, method="full_ratchet", pay_to_play=False),
+    clause(ClauseType.board_composition, investor_seats=3, common_seats=1, independent_seats=1),
+    clause(ClauseType.drag_along, trigger_holders=["preferred_majority"], founder_carve_outs=False),
+    clause(
+        ClauseType.protective_provisions, veto_matters=["dividends"], voting_threshold="majority"
+    ),
+]
+HANDLES = {"document_id": "d", "run_id": "r1"}
+MEDIANS = (18.0, 19.0, 21.0, 22.0)
+
+
+def market_model(values, horizon):
+    return [[median] * 21 for median in (MEDIANS * 10)[:horizon]]
+
+
+def spread_run(tmp_path, *clauses, horizon=4, series_id="down_round_share"):
+    deps = make_deps(tmp_path)
+    write_run(deps, tmp_path, *(item.model_dump(mode="json") for item in clauses))
+    rows = [
+        f"down_round_share,{2020 + i // 4}-Q{i % 4 + 1},{10 if i < 15 else 30},percent,"
+        "https://example.com/synthetic"
+        for i in range(20)
+    ]
+    deps.market_data = tmp_path / "sources.csv"
+    deps.market_data.write_text("series_id,quarter,value,unit,source_url\n" + "\n".join(rows))
+    deps.load_forecaster = lambda: market_model
+    if horizon:
+        ask = {"series_id": series_id, "horizon": horizon} | HANDLES
+        call(deps, "forecast_market", **ask)
+    return deps
+
+
+def kpi_sheet(deps, tmp_path, months, company_id="acme"):
+    path = tmp_path / f"{company_id}.csv"
+    rows = [f"{2024 + i // 12}-{i % 12 + 1:02d},100,50,{1000 - i}" for i in range(months)]
+    path.write_text("\n".join(["month,revenue,burn,cash", *rows]) + "\n")
+    loaded = call(deps, "load_company_data", path=str(path), company_id=company_id, kind="kpi")
+    assert loaded.structured_content["status"] == "ok"
+
+
+def drawn(deps, **arguments):
+    result = call(deps, "draw_spread", **HANDLES, **arguments)
+    assert not result.is_error, result.content[0].text
+    return result.structured_content
+
+
+def test_draw_spread_draws_three_cards_from_the_run(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+
+    result = drawn(deps)
+
+    spread = result["spread"]
+    assert (result["document_id"], result["run_id"]) == ("d", "r1")
+    assert spread["economics"] == {
+        "kind": "card",
+        "card": {"suit": "pentacles", "rank": 7, "orientation": "reversed"},
+        "score": 70,
+        "clause_id": "c1",
+        "clause_type": "liquidation_preference",
+        "worse_than_benchmark": True,
+        "held": [],
+    }
+    assert (spread["control"]["clause_id"], spread["control"]["score"]) == ("c4", 50)
+    assert spread["control"]["card"] == {"suit": "swords", "rank": 5, "orientation": "reversed"}
+    future = spread["future"]
+    assert (future["score"], future["forecast"], future["quarters_below"]) == (75, 20.0, 15)
+    assert future["card"] == {"suit": "wands", "rank": 8, "orientation": "reversed"}
+    assert future["market_only"] == "Market-only forecast (no KPI sheet)."
+    assert spread["patterns"] == [
+        "drag_without_common",
+        "full_ratchet_no_pay_to_play",
+        "investor_board_control",
+    ]
+    assert spread["not_checked"] == ["c1"]
+    record = traces.read("r1", deps.runs)[-1]
+    assert (record.step, record.status, record.input) == (
+        "draw_spread",
+        "ok",
+        HANDLES | {"company_id": None, "runway_months": None},
+    )
+    assert record.output == result
+
+
+@pytest.mark.parametrize(
+    ("months", "runway", "score", "market_only"),
+    [
+        (12, 12, 63, None),
+        (12, 24, 38, None),
+        (13, "beyond_horizon", 38, None),
+        (12, None, 75, "Market-only forecast (no runway forecast)."),
+        (11, None, 75, "Market-only forecast (insufficient KPI history)."),
+    ],
+)
+def test_the_runway_counts_only_with_12_months_of_kpis(
+    tmp_path, months, runway, score, market_only
+):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    kpi_sheet(deps, tmp_path, months)
+
+    future = drawn(deps, company_id="acme", runway_months=runway)["spread"]["future"]
+
+    assert (future["score"], future["market_only"], future["runway_months"]) == (
+        score,
+        market_only,
+        runway,
+    )
+
+
+@pytest.mark.parametrize(
+    ("months", "company_id", "message"),
+    [
+        (11, "acme", "a runway needs 12 or more months of KPIs, not 11 months"),
+        (12, "other", "a runway needs 12 or more months of KPIs, not no KPI sheet"),
+        (12, None, "a runway needs 12 or more months of KPIs, not no KPI sheet"),
+    ],
+)
+def test_a_runway_without_12_months_of_kpis_is_refused_and_not_traced(
+    tmp_path, months, company_id, message
+):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    kpi_sheet(deps, tmp_path, months)
+    before = trace_bytes(deps)
+
+    text = refusal(deps, "draw_spread", **HANDLES, company_id=company_id, runway_months=6)
+
+    assert message in text
+    assert trace_bytes(deps) == before
+
+
+def test_an_unknown_company_has_no_kpi_sheet(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    future = drawn(deps, company_id="nobody")["spread"]["future"]
+    assert future["market_only"] == "Market-only forecast (no KPI sheet)."
+
+
+@pytest.mark.parametrize("runway", [-1, 1.5, "never"])
+def test_a_bad_runway_is_refused(tmp_path, runway):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    kpi_sheet(deps, tmp_path, 12)
+    assert refusal(deps, "draw_spread", **HANDLES, company_id="acme", runway_months=runway)
+
+
+@pytest.mark.parametrize(
+    ("horizon", "series_id", "reason"),
+    [
+        (0, "down_round_share", "there is no down_round_share forecast"),
+        (4, "missing_series", "there is no down_round_share forecast"),
+        (3, "down_round_share", "the down_round_share forecast covers 3 of the 4 quarters needed"),
+    ],
+)
+def test_without_a_4_quarter_down_round_forecast_the_future_is_insufficient_data(
+    tmp_path, horizon, series_id, reason
+):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES, horizon=horizon, series_id=series_id)
+
+    spread = drawn(deps)["spread"]
+
+    assert spread["future"] == {
+        "kind": "insufficient_data",
+        "label": "Insufficient data",
+        "reason": reason,
+        "held": [],
+    }
+    assert spread["economics"]["kind"] == spread["control"]["kind"] == "card"
+
+
+def test_the_newest_down_round_forecast_of_the_run_is_used(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES, horizon=4)
+    call(deps, "forecast_market", series_id="down_round_share", horizon=2, **HANDLES)
+    assert drawn(deps)["spread"]["future"]["kind"] == "insufficient_data"
+    call(deps, "forecast_market", series_id="down_round_share", horizon=5, **HANDLES)
+    call(deps, "forecast_market", series_id="missing_series", horizon=4, **HANDLES)
+    assert drawn(deps)["spread"]["future"]["score"] == 75
+
+
+def test_a_stored_forecast_that_breaks_its_schema_is_refused(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    rewrite_trace(deps, lambda line: line.replace('"quarter":"2025-Q1"', '"quarter":"Q1"'))
+
+    text = refusal(deps, "draw_spread", **HANDLES)
+
+    assert "the down_round_share forecast in run 'r1' is not valid" in text
+
+
+def test_held_clauses_of_the_run_are_never_drawn(tmp_path):
+    held = [
+        clause(
+            ClauseType.liquidation_preference,
+            status=Status.needs_review,
+            multiple=2.0,
+            participating=True,
+        ),
+        clause(ClauseType.anti_dilution, status=Status.missing_evidence),
+        clause(
+            ClauseType.board_composition,
+            status=Status.needs_review,
+            investor_seats=3,
+            common_seats=1,
+            independent_seats=1,
+        ),
+        SPREAD_CLAUSES[4],
+    ]
+    deps = spread_run(tmp_path, *held)
+
+    spread = drawn(deps)["spread"]
+
+    assert spread["economics"]["reason"] == (
+        "no scored economics clause: c1 is needs_review; c2 is missing_evidence"
+    )
+    assert spread["economics"]["held"] == ["c1", "c2"]
+    assert (spread["control"]["clause_id"], spread["control"]["score"]) == ("c4", 5)
+    assert spread["control"]["held"] == ["c3"]
+    assert spread["not_checked"] == ["c1", "c2", "c3"]
+
+
+def test_drawing_calls_no_model_and_gives_the_same_spread_every_time(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES)
+    kpi_sheet(deps, tmp_path, 12)
+
+    def no_model():
+        raise AssertionError("draw_spread called the forecasting model")
+
+    deps.load_forecaster = no_model
+    first = drawn(deps, company_id="acme", runway_months=12)
+    record = traces.read("r1", deps.runs)[-1]
+
+    replayed = call(deps, record.step, **record.input).structured_content
+
+    assert replayed == first == record.output
+    assert deps.llm is None
+
+
+def test_a_forecast_from_a_float32_model_equal_to_every_past_quarter_counts_none_below(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES, horizon=0)
+    rows = [
+        f"down_round_share,{2020 + i // 4}-Q{i % 4 + 1},17.1,percent,https://example.com/synthetic"
+        for i in range(20)
+    ]
+    deps.market_data.write_text("series_id,quarter,value,unit,source_url\n" + "\n".join(rows))
+    float32 = struct.unpack("f", struct.pack("f", 17.1))[0]
+    deps.load_forecaster = lambda: lambda values, horizon: [[float32] * 21] * horizon
+    call(deps, "forecast_market", series_id="down_round_share", horizon=4, **HANDLES)
+
+    future = drawn(deps)["spread"]["future"]
+
+    assert (future["forecast"], future["quarters_below"], future["score"]) == (17.1, 0, 0)

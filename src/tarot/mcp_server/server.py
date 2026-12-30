@@ -31,6 +31,7 @@ from tarot.ingest.company import (
     CompanyDataKind,
     CompanyDataRejected,
     MappingRejected,
+    get_kpi_series,
     grid_text,
     parse_company_data,
     put_company_data,
@@ -89,6 +90,7 @@ from tarot.schemas.extraction import (
     to_gold,
 )
 from tarot.schemas.forecast import QuantileForecast
+from tarot.schemas.reading import RunwayMonths, ScoredClause, Spread
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
@@ -96,6 +98,7 @@ from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, extract_deal, other_series, supply, typed_value
 from tarot.slice.rules import RuleError, rules_for, score_clause
+from tarot.slice.spread import FUTURE, draw_spread
 
 log = logging.getLogger(__name__)
 
@@ -221,6 +224,12 @@ class MarketForecastResult(TarotModel):
     status: Status
     reason: str | None = None
     forecast: QuantileForecast | None = None
+
+
+class SpreadResult(TarotModel):
+    document_id: str
+    run_id: str
+    spread: Spread
 
 
 class SuppliedDealValue(TarotModel):
@@ -403,6 +412,46 @@ def _ontology_clause(run: _Run, clause_id: str, record: TraceRecord) -> Clause |
         return CLAUSE_ADAPTER.validate_json(json.dumps(record.output))
     except ValidationError as error:
         raise ToolError(f"clause {clause_id!r} in run {record.run_id!r} is not valid") from error
+
+
+def _graph(run: _Run) -> GraphResult:
+    clauses = {
+        clause_id: _ontology_clause(run, clause_id, record)
+        for clause_id, record in _newest_extraction(run).items()
+    }
+    checked = [clause for clause in clauses.values() if clause is not None]
+    return GraphResult(
+        patterns=[
+            PatternHit(id=p.id, description=p.description, reads=list(p.reads))
+            for p in match_patterns(checked)
+        ],
+        expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in checked})},
+        not_checked=[clause_id for clause_id, clause in clauses.items() if clause is None],
+    )
+
+
+def _scored_clause(run: _Run, clause_id: str) -> ScoredClause:
+    clause = _stored_clause(run, clause_id)
+    status, _, result = _score(clause, None)
+    return ScoredClause(
+        clause_id=clause_id, clause_type=clause.clause_type, status=status, result=result
+    )
+
+
+def _run_forecast(run: _Run) -> QuantileForecast | None:
+    found = [
+        record
+        for record in run.records
+        if record.step == "forecast_market" and record.input.get("series_id") == FUTURE.series_id
+    ]
+    if not found:
+        return None
+    try:
+        return MarketForecastResult.model_validate_json(json.dumps(found[-1].output)).forecast
+    except ValidationError as error:
+        raise ToolError(
+            f"the {FUTURE.series_id} forecast in run {found[-1].run_id!r} is not valid"
+        ) from error
 
 
 def _deal_and_choices(run: _Run) -> tuple[DealTerms | None, list[DealChoice]]:
@@ -731,23 +780,58 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         A clause in not_checked was not tested: finding no pattern does not mean it is safe."""
         d = deps()
         run = _open_run(d, document_id, run_id)
-        clauses = {
-            clause_id: _ontology_clause(run, clause_id, record)
-            for clause_id, record in _newest_extraction(run).items()
-        }
-        checked = [clause for clause in clauses.values() if clause is not None]
-        result = GraphResult(
-            patterns=[
-                PatternHit(id=p.id, description=p.description, reads=list(p.reads))
-                for p in match_patterns(checked)
-            ],
-            expansions={t: sorted(expand(t)) for t in sorted({c.clause_type for c in checked})},
-            not_checked=[clause_id for clause_id, clause in clauses.items() if clause is None],
-        )
+        result = _graph(run)
         _trace(
             d,
             "query_graph",
             {"document_id": document_id, "run_id": run_id},
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=run.text_sha256,
+        )
+        return result
+
+    @mcp.tool(name="draw_spread", annotations=ToolAnnotations(read_only_hint=True))
+    async def draw_spread_tool(
+        document_id: str,
+        run_id: str,
+        company_id: str | None = None,
+        runway_months: RunwayMonths | None = None,
+    ) -> SpreadResult:
+        """Draw the Economics, Control and Future cards from the clauses, patterns and
+        down_round_share forecast of the run. Call forecast_market for down_round_share with a
+        horizon of 4 or more in this run first. A position without a scored clause or a forecast
+        is "Insufficient data". The Economics and Control positions list in held the clauses of
+        their domain that were not drawn because their status is not ok. runway_months is the
+        runway the caller supplies. It counts only when company_id has 12 or more months of KPIs,
+        and it is refused otherwise. Without runway_months the Future card says it is
+        market-only."""
+        d = deps()
+        run = _open_run(d, document_id, run_id)
+        kpi = get_kpi_series(d.store, company_id) if company_id is not None else None
+        graph = _graph(run)
+        try:
+            spread = draw_spread(
+                [_scored_clause(run, clause_id) for clause_id in _newest_extraction(run)],
+                [pattern.id for pattern in graph.patterns],
+                _run_forecast(run),
+                kpi_months=None if kpi is None else len(kpi.months),
+                runway_months=runway_months,
+                not_checked=graph.not_checked,
+            )
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        result = SpreadResult(document_id=document_id, run_id=run_id, spread=spread)
+        _trace(
+            d,
+            "draw_spread",
+            {
+                "document_id": document_id,
+                "run_id": run_id,
+                "company_id": company_id,
+                "runway_months": runway_months,
+            },
             result,
             run_id=run_id,
             document_id=document_id,
