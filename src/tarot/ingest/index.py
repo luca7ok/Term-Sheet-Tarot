@@ -1,7 +1,10 @@
+import hashlib
 import importlib
 import json
 import os
+import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,7 +19,50 @@ if sys.platform != "win32":  # Windows has no fcntl
 Embedder = Callable[[list[str]], list[list[float]]]
 MODEL = "Qwen/Qwen3-Embedding-0.6B"
 EMBEDDING_MODEL = ComponentVersion(name=MODEL, version="97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3")
+SPARSE_VECTOR_NAME = "bm25"
+BM25_K1 = 1.2
+BM25_B = 0.75
+BM25_AVG_LEN = 256.0
+_TOKEN_RE = re.compile(r"[^\W_]+")
 SLICE = 64  # upsert every 64 chunks so a crash keeps finished work
+
+
+def _token_id(token: str) -> int:
+    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=4).digest()
+    return int.from_bytes(digest, "little") & 0x7FFFFFFF
+
+
+def bm25_document_vector(text: str) -> models.SparseVector:
+    tokens = _TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return models.SparseVector(indices=[], values=[])
+    counts: Counter[int] = Counter(_token_id(t) for t in tokens)
+    norm = BM25_K1 * (1.0 - BM25_B + BM25_B * len(tokens) / BM25_AVG_LEN)
+    items = sorted(counts.items())
+    return models.SparseVector(
+        indices=[idx for idx, _ in items],
+        values=[tf * (BM25_K1 + 1.0) / (tf + norm) for _, tf in items],
+    )
+
+
+def bm25_query_vector(text: str) -> models.SparseVector:
+    tokens = _TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return models.SparseVector(indices=[], values=[])
+    indices = sorted({_token_id(t) for t in tokens})
+    return models.SparseVector(indices=indices, values=[1.0] * len(indices))
+
+
+def has_sparse_vector(client: QdrantClient, collection: str) -> bool:
+    sparse = client.get_collection(collection).config.params.sparse_vectors
+    return bool(sparse and SPARSE_VECTOR_NAME in sparse)
+
+
+def require_sparse_vector(client: QdrantClient, collection: str) -> None:
+    if not has_sparse_vector(client, collection):
+        raise ValueError(
+            f"{collection}: collection has no {SPARSE_VECTOR_NAME!r} sparse vector; re-index needed"
+        )
 
 
 def qwen_embedder(batch_size: int = 16, allow_cpu: bool = False) -> Embedder:
@@ -106,6 +152,8 @@ def _index_locked(
     edgar: dict[str, EdgarMetadata],
     model: ComponentVersion,
 ) -> int:
+    if client.collection_exists(name):
+        require_sparse_vector(client, name)
     have = _existing(client, name, documents)
     new = []
     current_ids = set()
@@ -127,6 +175,9 @@ def _index_locked(
                         size=len(vectors[0]), distance=models.Distance.COSINE
                     )
                 },
+                sparse_vectors_config={
+                    SPARSE_VECTOR_NAME: models.SparseVectorParams(modifier=models.Modifier.IDF)
+                },
             )
             client.create_payload_index(name, "document_id", models.PayloadSchemaType.KEYWORD)
         result = client.upsert(
@@ -134,7 +185,7 @@ def _index_locked(
             [
                 models.PointStruct(
                     id=str(c.chunk_id),
-                    vector={"dense": v},
+                    vector={"dense": v, SPARSE_VECTOR_NAME: bm25_document_vector(body)},
                     payload={
                         "document_id": c.document_id,
                         "variant": str(c.variant),
@@ -152,7 +203,7 @@ def _index_locked(
                         ),
                     },
                 )
-                for (c, _, fingerprint), v in zip(batch, vectors, strict=True)
+                for (c, body, fingerprint), v in zip(batch, vectors, strict=True)
             ],
             wait=True,
         )

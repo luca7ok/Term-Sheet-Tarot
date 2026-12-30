@@ -13,9 +13,10 @@ from pydantic import Field
 from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
-from tarot.ingest.index import EMBEDDING_MODEL, qwen_embedder
+from tarot.ingest.index import EMBEDDING_MODEL, has_sparse_vector, qwen_embedder
 from tarot.retrieval.evaluate import G2, load_split, score_questions
 from tarot.retrieval.index_g1 import parsed_g1
+from tarot.retrieval.search import SearchMode, qwen_reranker
 from tarot.schemas import ChunkingVariant, TarotModel, sha256_hex
 from tarot.schemas.eval_result import EvalResult, MetricResult
 
@@ -45,14 +46,33 @@ class E1Config(TarotModel):
     qdrant_path: str
 
 
+class E2Config(TarotModel):
+    variant: ChunkingVariant
+    mode: SearchMode
+    k: int = Field(ge=1)
+    qdrant_path: str
+
+
 def load_config(path: Path) -> E1Config:
     return E1Config.model_validate(yaml.safe_load(path.read_bytes()))
 
 
-def require_current_index(qdrant: QdrantClient, rows: list[dict], variant: ChunkingVariant) -> None:
+def load_e2_config(path: Path) -> E2Config:
+    return E2Config.model_validate(yaml.safe_load(path.read_bytes()))
+
+
+def require_current_index(
+    qdrant: QdrantClient,
+    rows: list[dict],
+    variant: ChunkingVariant,
+    *,
+    require_sparse: bool = False,
+) -> None:
     name, wanted = f"chunks_{variant}", {r["document_id"] for r in rows}
     if not qdrant.collection_exists(name):
         raise SystemExit(f"no {name} collection in the index; build it with index_g1")
+    if require_sparse and not has_sparse_vector(qdrant, name):
+        raise SystemExit(f"{name}: collection has no sparse vector; re-index needed")
     expected, indexed, count = defaultdict(set), defaultdict(set), qwen_token_counter()
     for doc in parsed_g1():
         if (document_id := doc.document.document_id) in wanted:
@@ -84,7 +104,24 @@ def run_e1(rows: list[dict], config: Path) -> dict[str, dict[str, float]]:
     return {name: dict(zip(ids, s, strict=True)) for name, s in per_question.items()}
 
 
-EXPERIMENTS = {"E1": run_e1}
+def run_e2(rows: list[dict], config: Path) -> dict[str, dict[str, float]]:
+    c = load_e2_config(config)
+    qdrant = QdrantClient(path=c.qdrant_path)
+    try:
+        require_current_index(
+            qdrant, rows, c.variant, require_sparse=c.mode is not SearchMode.DENSE
+        )
+        rerank = qwen_reranker() if c.mode is SearchMode.HYBRID_RERANK else None
+        _, per_question = score_questions(
+            qdrant, qwen_embedder(), rows, c.variant, c.k, mode=c.mode, rerank=rerank
+        )
+    finally:
+        qdrant.close()
+    ids = [r["id"] for r in rows]
+    return {name: dict(zip(ids, s, strict=True)) for name, s in per_question.items()}
+
+
+EXPERIMENTS = {"E1": run_e1, "E2": run_e2}
 
 
 def compare(name: str, rows: list[dict], base: dict, new: dict) -> MetricResult:

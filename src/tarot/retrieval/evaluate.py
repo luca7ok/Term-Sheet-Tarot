@@ -7,7 +7,7 @@ from statistics import mean
 from qdrant_client import QdrantClient, models
 
 from tarot.ingest.index import EMBEDDING_MODEL, Embedder, qwen_embedder
-from tarot.retrieval.search import search
+from tarot.retrieval.search import DEFAULT_MODE, Reranker, SearchMode, search
 from tarot.schemas import ChunkingVariant, Span
 
 G2 = Path("data/golden/g2_qa")
@@ -49,7 +49,14 @@ def chunk_spans(qdrant: QdrantClient, variant: ChunkingVariant, document_id: str
 
 
 def score_questions(
-    qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
+    qdrant: QdrantClient,
+    embed: Embedder,
+    rows: list[dict],
+    variant: ChunkingVariant,
+    k: int,
+    *,
+    mode: SearchMode | str = DEFAULT_MODE,
+    rerank: Reranker | None = None,
 ) -> tuple[dict[str, float], dict[str, list[float]]]:
     """Return the mean report and, under the same metric names, one score per row in row order."""
     chunks = {d: chunk_spans(qdrant, variant, d) for d in sorted({r["document_id"] for r in rows})}
@@ -58,7 +65,9 @@ def score_questions(
     recall, ndcg, n_relevant = [], [], []
     for r in rows:
         gold = [Span(start=s["start"], end=s["end"]) for s in r["supporting_spans"]]
-        hits = search(qdrant, embed, variant, r["document_id"], r["question"], k)
+        hits = search(
+            qdrant, embed, variant, r["document_id"], r["question"], k, mode=mode, rerank=rerank
+        )
         ranked = [Span(start=h.span_start, end=h.span_end) for h in hits]
         recall.append(recall_at_k(gold, ranked, k))
         ndcg.append(ndcg_at_k(gold, ranked, chunks[r["document_id"]], k))
@@ -74,9 +83,16 @@ def score_questions(
 
 
 def evaluate(
-    qdrant: QdrantClient, embed: Embedder, rows: list[dict], variant: ChunkingVariant, k: int
+    qdrant: QdrantClient,
+    embed: Embedder,
+    rows: list[dict],
+    variant: ChunkingVariant,
+    k: int,
+    *,
+    mode: SearchMode | str = DEFAULT_MODE,
+    rerank: Reranker | None = None,
 ) -> dict[str, float]:
-    return score_questions(qdrant, embed, rows, variant, k)[0]
+    return score_questions(qdrant, embed, rows, variant, k, mode=mode, rerank=rerank)[0]
 
 
 def main(argv: list[str] | None = None) -> None:
