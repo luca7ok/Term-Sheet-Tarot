@@ -716,16 +716,18 @@ def _document_for_model(
     return records, parsed, d.llm
 
 
-class _Read(NamedTuple):
+class _OcrCheckedClause(NamedTuple):
     clause: ExtractedClause
     notes: tuple[str, ...]
     readings: tuple[OcrReading, ...]
 
 
-def _extract_every_type(d: Deps, parsed: ParsedDocument, client: LlmClient) -> list[_Read]:
+def _extract_every_type(
+    d: Deps, parsed: ParsedDocument, client: LlmClient
+) -> list[_OcrCheckedClause]:
     pages = parsed.document.pages
     read_again = _second_reader(d)
-    checked: dict[tuple[ClauseType, ClauseSpan], _Read] = {}
+    checked: dict[tuple[ClauseType, ClauseSpan], _OcrCheckedClause] = {}
 
     def check_ocr_numbers(clause: ExtractedClause) -> ExtractedClause:
         readings: tuple[OcrReading, ...] = ()
@@ -734,17 +736,19 @@ def _extract_every_type(d: Deps, parsed: ParsedDocument, client: LlmClient) -> l
         else:
             clause, notes, readings = compare_ocr_numbers(clause, parsed.text, pages, read_again)
         for span in clause.spans:
-            checked[clause.clause_type, span] = _Read(clause, notes, readings)
+            checked[clause.clause_type, span] = _OcrCheckedClause(clause, notes, readings)
         return clause
 
-    def with_checks(clause: ExtractedClause) -> _Read:
+    def with_checks(clause: ExtractedClause) -> _OcrCheckedClause:
         found = [
             checked[clause.clause_type, s]
             for s in clause.spans
             if (clause.clause_type, s) in checked
         ]
         notes = dict.fromkeys(note for check in found for note in check.notes)
-        return _Read(clause, tuple(notes), tuple(r for check in found for r in check.readings))
+        return _OcrCheckedClause(
+            clause, tuple(notes), tuple(r for check in found for r in check.readings)
+        )
 
     chunks = chunk(parsed, d.variant, d.count_tokens)
     clause_types: tuple[ExtractedType, ...] = get_args(ExtractedType)
