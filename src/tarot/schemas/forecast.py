@@ -15,7 +15,7 @@ Unit = Literal["usd_millions", "percent"]
 Value = Annotated[float, Field(allow_inf_nan=False)]
 
 
-def _rising(quantiles: tuple[float, ...]) -> tuple[float, ...]:
+def _never_decreasing(quantiles: tuple[float, ...]) -> tuple[float, ...]:
     if len(quantiles) != len(QUANTILE_LEVELS):
         raise ValueError(f"expected {len(QUANTILE_LEVELS)} quantiles")
     if any(low > high for low, high in pairwise(quantiles)):
@@ -25,7 +25,7 @@ def _rising(quantiles: tuple[float, ...]) -> tuple[float, ...]:
 
 Quantiles = Annotated[
     tuple[Value, ...],
-    AfterValidator(_rising),
+    AfterValidator(_never_decreasing),
     Field(description="One value per level, from low to high"),
 ]
 Runway = Annotated[StrictInt, Field(ge=0)] | Literal["beyond_horizon"]
