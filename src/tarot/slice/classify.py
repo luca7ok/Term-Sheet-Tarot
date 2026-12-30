@@ -29,11 +29,11 @@ _SCHEMA: dict[str, Any] = {
     "required": ["instrument", "confidence", "quote"],
     "additionalProperties": False,
 }
-_SAFE = r"\bSAFEs?\b|(?i:\bsimple agreement for future equity\b)"
-_NOTE = r"(?i:\bnotes?\b)"
+_SAFE = r"\b(?:SAFE|Safe)s?\b|(?i:\bsimple agreement for future equity\b)"
+_NOTE = r"(?i:\b(?:convertible|promissory)\s+notes?\b|\bnotes?\b(?!\s*:))"
 _NAMES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.priced_round: re.compile(
-        r"(?i:\bpreferred\b|\bseries (?:seed|[a-z]{1,2}\d*)\b)"
+        r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES) (?:Seed|SEED|[A-Z]{1,2}(?:-?\d+)?)\b"
     ),
     InstrumentType.safe: re.compile(_SAFE),
     InstrumentType.unsupported: re.compile(r"\S"),
@@ -43,6 +43,9 @@ _OTHER_TYPES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.safe: re.compile(_NOTE),
     InstrumentType.unsupported: re.compile(r"(?!)"),
 }
+_ABBREVIATION = re.compile(
+    r"\b(?:Inc|Corp|Co|Ltd|LLC|L\.L\.C|LP|L\.P|No|Nos|Sec|Art|U\.S|e\.g|i\.e|etc|vs)\."
+)
 _SENTENCE_START = re.compile(r".*(?:[.!?;]\s|\n)", re.DOTALL)
 _SENTENCE_END = re.compile(r"[.!?;](?:\s|$)|\n")
 
@@ -53,26 +56,30 @@ class _Reply(TarotModel):
     quote: str
 
 
+def _sentence(block: str, start: int, stop: int) -> str:
+    masked = _ABBREVIATION.sub(lambda m: m[0].replace(".", "_"), block)
+    opening = _SENTENCE_START.match(masked[:start])
+    closing = _SENTENCE_END.search(masked, stop)
+    return block[opening.end() if opening else 0 : closing.start() if closing else len(block)]
+
+
 def _check(raw: str, document_text: str, window: Span) -> Classification | str:
     try:
         reply = _Reply.model_validate_json(raw)
     except ValidationError:
         return "the reply does not fit the schema"
-    start = document_text.find(reply.quote, window.start, window.end)
-    if start < 0 or not reply.quote.strip():
+    block = document_text[window.start : window.end]
+    starts = [m.start() for m in re.finditer(f"(?={re.escape(reply.quote)})", block)]
+    if not starts or not reply.quote.strip():
         return "quote is not an exact substring of the block"
-    stop = start + len(reply.quote)
     if not _NAMES[reply.instrument].search(reply.quote):
         return "the quote does not name this type"
-    before = document_text[window.start : start]
-    after = document_text[stop : window.end]
-    opening = _SENTENCE_START.match(before)
-    closing = _SENTENCE_END.search(after)
-    sentence = before[opening.end() if opening else 0 :] + reply.quote
-    sentence += after[: closing.start() if closing else len(after)]
-    if _OTHER_TYPES[reply.instrument].search(sentence):
+    other_types = _OTHER_TYPES[reply.instrument]
+    shown = [s for s in starts if not other_types.search(_sentence(block, s, s + len(reply.quote)))]
+    if not shown:
         return "the sentence that holds the quote names another type"
-    evidence = Evidence(quote=reply.quote, span=Span(start=start, end=stop))
+    start = window.start + shown[0]
+    evidence = Evidence(quote=reply.quote, span=Span(start=start, end=start + len(reply.quote)))
     return Classification(
         status=Status.ok,
         instrument=reply.instrument,

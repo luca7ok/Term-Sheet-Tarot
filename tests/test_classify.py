@@ -139,7 +139,7 @@ NOTES_CONVERT = "Conversion: every outstanding convertible note converts at clos
         f"{PRICED}{NOTES_CONVERT}\n",
         f"{NOTES_CONVERT}\n{PRICED}",
         f"{NOTES_CONVERT} {PRICED}",
-        PRICED.replace("Inc.\n", f"Inc. {NOTES_CONVERT}\n"),
+        PRICED.replace("Inc.\n", f"Inc., today. {NOTES_CONVERT}\n"),
     ],
 )
 def test_a_priced_round_that_mentions_notes_elsewhere_is_still_a_priced_round(text):
@@ -240,3 +240,141 @@ QUOTE = Evidence(quote="Series A", span=Span(start=0, end=8))
 def test_a_classification_holds_a_type_and_quote_only_when_ok(fields):
     with pytest.raises(ValidationError):
         Classification.model_validate(fields)
+
+
+YC_SAFE = (
+    "SAFE\n(Simple Agreement for Future Equity)\n"
+    "If there is an Equity Financing before the termination of this Safe, on the initial "
+    "closing of such Equity Financing, this Safe will automatically convert into the number "
+    "of shares of Standard Preferred Stock equal to the Purchase Amount divided by the "
+    "Conversion Price.\n"
+)
+
+
+def test_the_yc_safe_wording_is_a_safe_and_not_a_priced_round():
+    found, _ = run(YC_SAFE, reply("safe", "this Safe"))
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.safe)
+
+    found, _ = run(YC_SAFE, reply("priced_round", "Standard Preferred Stock"))
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the sentence that holds the quote names another type",
+    )
+
+
+def test_the_word_safe_in_lower_case_does_not_name_a_safe():
+    text = f"{PRICED}This is a safe harbor for the Company.\n"
+
+    found, _ = run(text, reply("safe", "safe harbor"))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the quote does not name this type",
+    )
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    ["Acme Robotics, Inc.", "Acme Corp.", "Acme Co.", "Acme Ltd.", "Acme LLC.", "Acme L.L.C."],
+)
+def test_a_company_suffix_does_not_end_the_sentence(issuer):
+    text = (
+        "CONVERTIBLE PROMISSORY NOTE\n"
+        f"This Note is issued by {issuer} and converts into Series A Preferred Stock "
+        "at the next financing.\n"
+    )
+
+    found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the sentence that holds the quote names another type",
+    )
+
+
+def test_note_no_does_not_end_the_sentence():
+    text = "This Note No. 4 converts into Series A Preferred Stock at the next financing.\n"
+
+    found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    assert found.status is Status.needs_review
+
+
+def test_a_quote_is_accepted_where_it_shows_the_type_even_if_it_appears_earlier():
+    text = (
+        "Conversion: the outstanding convertible notes convert into Series A Preferred Stock.\n"
+        "Securities: Series A Preferred Stock at $1.25 per share.\n"
+    )
+
+    found, requests = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    second = text.rindex("Series A Preferred Stock")
+    assert (found.status, found.instrument, len(requests)) == (
+        Status.ok,
+        InstrumentType.priced_round,
+        1,
+    )
+    assert found.evidence.span == Span(start=second, end=second + len("Series A Preferred Stock"))
+
+
+def test_a_quote_that_shows_another_type_everywhere_needs_review():
+    text = (
+        "This Note converts into Series A Preferred Stock.\n"
+        "Each Note holder gets Series A Preferred Stock.\n"
+    )
+
+    found, requests = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    assert (found.status, len(requests)) == (Status.needs_review, 2)
+
+
+@pytest.mark.parametrize(
+    "quote", ["Series A", "Series B-1", "SERIES A", "Series Seed", "series B", "Series AA"]
+)
+def test_a_named_series_is_a_priced_round(quote):
+    text = f"TERM SHEET\nSale of {quote} shares at $1.25 each.\n"
+
+    found, _ = run(text, reply("priced_round", quote))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
+
+
+@pytest.mark.parametrize("quote", ["series of", "series to", "Series of", "series a"])
+def test_the_word_series_without_a_series_name_is_not_a_priced_round(quote):
+    text = f"The Company may issue a {quote} shares under this agreement.\n"
+
+    found, _ = run(text, reply("priced_round", quote))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the quote does not name this type",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Securities: Series A Preferred Stock (Note: the price is set at closing).\n",
+        "Securities: Series A Preferred Stock Amount Raised: $5,000,000 Conversion of "
+        "outstanding notes: none\n",
+    ],
+)
+def test_a_note_label_beside_a_priced_round_is_not_a_convertible_note(text):
+    found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Security: Convertible Note: converts into Series A Preferred Stock.\n",
+        "Security: Promissory Notes: convert into Series A Preferred Stock.\n",
+        "Securities: Series A Preferred Stock Amount Raised: $5,000,000, including $1,000,000 "
+        "from the conversion of outstanding notes\n",
+    ],
+)
+def test_a_convertible_note_followed_by_a_colon_is_still_a_note(text):
+    found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
+
+    assert found.status is Status.needs_review
