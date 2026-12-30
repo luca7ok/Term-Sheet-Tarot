@@ -46,10 +46,8 @@ def forecast_runway(
     revenue = _predict(forecaster, [float(month.revenue) for month in series.months], horizon)
     last = month_index(series.months[-1].month)
     months = tuple(
-        MonthForecast(month=_month(last + step), cash=cash_quantiles, revenue=revenue_quantiles)
-        for step, (cash_quantiles, revenue_quantiles) in enumerate(
-            zip(cash, revenue, strict=True), 1
-        )
+        MonthForecast(month=_month(last + step), cash=tuple(money), revenue=tuple(sales))
+        for step, (money, sales) in enumerate(zip(cash, revenue, strict=True), 1)
     )
     return RunwayForecast(
         company_id=company_id,
