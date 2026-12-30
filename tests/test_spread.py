@@ -1,5 +1,4 @@
 from itertools import permutations
-from pathlib import Path
 
 import pytest
 import yaml
@@ -287,9 +286,6 @@ def test_matched_patterns_are_listed_and_change_no_score():
     assert flagged.patterns == ("drag_without_common", "participating_uncapped")
     assert plain.patterns == ()
     assert flagged.model_dump(exclude={"patterns"}) == plain.model_dump(exclude={"patterns"})
-
-
-RULES = Path(__file__).parents[1] / "rules" / "future_card.yaml"
 
 
 def test_the_future_constants_are_a_draft_in_their_own_file():
