@@ -171,6 +171,15 @@ def load_market_series(path: Path) -> dict[str, Series]:
     }
 
 
+def predict(
+    forecaster: Forecaster, values: Sequence[float], horizon: int, steps: str
+) -> list[list[float]]:
+    predicted = forecaster(values, horizon)
+    if len(predicted) != horizon:
+        raise ValueError(f"the model returned {len(predicted)} {steps} instead of {horizon}")
+    return predicted
+
+
 def seasonal_naive(values: Sequence[float], horizon: int) -> list[float]:
     if len(values) < QUARTERS_PER_YEAR:
         raise ValueError(f"a forecast needs at least {QUARTERS_PER_YEAR} quarters")
@@ -206,9 +215,7 @@ def forecast_market(
         return None
     values = [point.value for point in series.points]
     baseline = seasonal_naive(values, horizon)
-    predicted = forecaster(values, horizon)
-    if len(predicted) != horizon:
-        raise ValueError(f"the model returned {len(predicted)} quarters instead of {horizon}")
+    predicted = predict(forecaster, values, horizon, "quarters")
     last = _index(series.points[-1].quarter)
     return QuantileForecast(
         series_id=series_id,

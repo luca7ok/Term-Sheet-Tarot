@@ -17,6 +17,10 @@ def month_index(month: str) -> int:
     return int(month[:4]) * 12 + int(month[5:]) - 1
 
 
+def month_text(index: int) -> str:
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
 class CapTableRow(TarotModel):
     holder: NonEmpty
     share_class: NonEmpty
