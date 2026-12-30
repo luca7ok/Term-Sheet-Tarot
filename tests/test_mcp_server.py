@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -6,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import anyio
+import httpx
 import pytest
 from mcp.client.client import Client
 from qdrant_client import QdrantClient
@@ -24,9 +26,12 @@ from tarot import traces
 from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
+from tarot.llm import LlmClient
+from tarot.mcp_server import server
 from tarot.mcp_server.server import Deps, build_server
 from tarot.ontology.clauses import ClauseType
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
+from tarot.retention import append_trace
 from tarot.schemas import (
     ChunkingVariant,
     DocumentSource,
@@ -34,6 +39,7 @@ from tarot.schemas import (
     TraceRecord,
     sha256_hex,
 )
+from tarot.slice.locate import extract_document
 
 TEXT = (
     "ARTICLE IV\nSection 4.1 Liquidation. The holders receive the preference.\n\n"
@@ -99,6 +105,8 @@ def test_tools_listed(tmp_path):
             "load_company_data",
             "delete_document",
             "forecast_market",
+            "classify_instrument",
+            "extract_clauses",
         }
 
     session(tmp_path, body)
@@ -888,3 +896,417 @@ def test_a_clause_that_the_newest_extraction_did_not_find_is_gone(tmp_path):
 
     assert f"unknown clause_id '{LP2}' in run 'r1'" in old
     assert payout["status"] == "ok"
+
+
+DRAG = (
+    "Section 4.3 Drag-Along. If the Board approves a sale of the Company, each holder of "
+    "Preferred Stock and Common Stock shall sell its shares. The Founders are also bound by "
+    "this Section."
+)
+DRAG_REPLY = {
+    "trigger_holders": quoted(["board"], "If the Board approves"),
+    "founder_carve_outs": quoted(False, "The Founders are also bound"),
+}
+PRICED_ROUND = {"instrument": "priced_round", "confidence": 0.9, "quote": "Series A Preferred"}
+SAFE_REPLY = {"instrument": "safe", "confidence": 0.6, "quote": "SAFE"}
+RUN = {"document_id": "d", "run_id": "r1"}
+LIQUIDATION = "Extract the liquidation preference"
+DRAG_ALONG = "Extract the drag-along right"
+CLASSIFY = "Classify the financing instrument"
+TYPES = [
+    "liquidation_preference",
+    "anti_dilution",
+    "board_composition",
+    "drag_along",
+    "protective_provisions",
+]
+
+
+def with_model(filing, replies):
+    asked = []
+
+    def handler(request):
+        system, block = (m["content"] for m in json.loads(request.content)["messages"][:2])
+        asked.append(system)
+        reply = next(
+            (r for (asks, marker), r in replies.items() if asks in system and marker in block), {}
+        )
+        content = reply if isinstance(reply, str) else json.dumps(reply)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    filing.deps.llm = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    return asked
+
+
+def filing_with(tmp_path, replies, *sections):
+    filing = FilingWithFakeModel(tmp_path, {}, *sections)
+    with_model(filing, replies)
+    return filing
+
+
+def entries(result):
+    return {entry["clause"]["clause_type"]: entry for entry in result["clauses"]}
+
+
+def test_extract_clauses_lists_every_type_and_traces_each_clause(tmp_path):
+    replies = {(LIQUIDATION, "one times"): ONE_X_REPLY, (DRAG_ALONG, "Board approves"): DRAG_REPLY}
+    filing = filing_with(tmp_path, replies, ONE_X, DRAG)
+
+    result = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert [e["clause"]["clause_type"] for e in result["clauses"]] == TYPES
+    found = entries(result)
+    assert [found[t]["clause"]["status"] for t in TYPES] == [
+        "ok",
+        "missing_evidence",
+        "missing_evidence",
+        "ok",
+        "missing_evidence",
+    ]
+    assert found["drag_along"]["clause"]["attributes"]["trigger_holders"] == ["board"]
+    assert found["anti_dilution"]["reason"] == "not stated in the document"
+    assert (found["liquidation_preference"]["reason"], found["drag_along"]["reason"]) == (
+        None,
+        None,
+    )
+    records = traces.read("r1", filing.runs)
+    assert [(r.step, r.clause_id, r.status) for r in records] == [
+        ("extract", e["clause"]["clause_id"], e["clause"]["status"]) for e in result["clauses"]
+    ]
+    assert [r.output for r in records] == [e["clause"] for e in result["clauses"]]
+    assert {r.input["clauses"] for r in records} == {5}
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+    assert (scored["status"], scored["result"]["score"]) == ("ok", 20)
+
+
+def test_a_document_without_a_drag_along_lists_it_as_missing_evidence(tmp_path):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): ONE_X_REPLY}, ONE_X)
+
+    result = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert len(result["clauses"]) == 5
+    drag = entries(result)["drag_along"]
+    assert drag["clause"]["clause_id"] == "d/drag_along/1"
+    assert drag["clause"]["status"] == "missing_evidence"
+    assert drag["clause"]["attributes"] == {"trigger_holders": None, "founder_carve_outs": None}
+    assert drag["clause"]["evidence"] == {}
+    scored = call(filing.deps, "score_clause", **RUN, clause_id="d/drag_along/1")
+    assert (scored.structured_content["status"], scored.structured_content["result"]) == (
+        "missing_evidence",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("replies", "status"),
+    [
+        (
+            {(LIQUIDATION, "one times"): ONE_X_REPLY, (LIQUIDATION, "two times"): TWO_X_REPLY},
+            "conflict_detected",
+        ),
+        ({(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, "needs_review"),
+    ],
+)
+def test_a_conflict_or_a_clause_in_doubt_passes_through_unchanged(tmp_path, replies, status):
+    filing = filing_with(tmp_path, replies, ONE_X, TWO_X)
+    expected = extract_document_directly(filing)
+
+    result = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    lp = entries(result)["liquidation_preference"]["clause"]
+    assert lp == expected.model_dump(mode="json")
+    assert lp["status"] == status
+    assert bool(lp["conflicts"]) is (status == "conflict_detected")
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+    assert (scored["status"], scored["result"]) == (status, None)
+
+
+def extract_document_directly(filing):
+    parsed = filing.deps.store.get("d")
+    (clause,) = extract_document(
+        parsed.text,
+        chunk(parsed, filing.deps.variant, filing.deps.count_tokens),
+        document_id="d",
+        client=filing.deps.llm,
+        qdrant=filing.deps.qdrant,
+        embed=filing.deps.embed,
+        variant=filing.deps.variant,
+    )
+    return clause
+
+
+def test_extracting_again_replaces_the_older_clauses_of_the_run(tmp_path):
+    replies = {(LIQUIDATION, "one times"): ONE_X_REPLY}
+    filing = filing_with(tmp_path, replies, ONE_X)
+    call(filing.deps, "extract_clauses", **RUN)
+    replies[(LIQUIDATION, "one times")] = BAD_QUOTE_REPLY
+    with_model(filing, replies)
+
+    call(filing.deps, "extract_clauses", **RUN)
+
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+    assert scored["status"] == "needs_review"
+    assert len(traces.read("r1", filing.runs)) == 11
+
+
+def test_extract_clauses_refuses_a_run_it_cannot_use(tmp_path):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): ONE_X_REPLY}, ONE_X)
+    call(filing.deps, "extract_clauses", **RUN)
+    before = trace_bytes(filing)
+
+    for handles, message in [
+        ({"document_id": "e"}, "run 'r1' does not belong to document 'e'"),
+        ({"run_id": "../x"}, "'../x' is not a valid run_id"),
+        ({"document_id": "e", "run_id": "r2"}, "unknown document_id 'e': ingest it first"),
+    ]:
+        for tool in ("extract_clauses", "classify_instrument"):
+            assert message in refusal(filing.deps, tool, **(RUN | handles))
+
+    assert trace_bytes(filing) == before
+    assert [p.name for p in filing.runs.iterdir()] == ["r1"]
+
+
+def test_a_document_changed_since_the_run_started_is_refused(tmp_path):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): ONE_X_REPLY}, ONE_X)
+    call(filing.deps, "extract_clauses", **RUN)
+    (tmp_path / "d.txt").write_text(TWO_X)
+    parse_and_store(filing.deps.store, tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+
+    for tool in ("extract_clauses", "classify_instrument"):
+        assert "document 'd' has changed since run 'r1' started" in refusal(
+            filing.deps, tool, **RUN
+        )
+
+
+def test_without_a_language_model_nothing_is_read_or_traced(tmp_path):
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
+
+    for tool in ("extract_clauses", "classify_instrument"):
+        assert "no language model is set up" in refusal(filing.deps, tool, **RUN)
+
+    assert not filing.runs.exists()
+
+
+@pytest.mark.parametrize(("tool", "answered"), [("extract_clauses", 2), ("classify_instrument", 0)])
+def test_a_model_that_fails_midway_leaves_no_partial_extraction(tmp_path, tool, answered):
+    filing = FilingWithFakeModel(tmp_path, {}, ONE_X)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) > answered:
+            return httpx.Response(503)
+        content = json.dumps(ONE_X_REPLY)
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    filing.deps.llm = LlmClient(httpx.Client(transport=httpx.MockTransport(handler)))
+
+    assert "the language model is unavailable" in refusal(filing.deps, tool, **RUN)
+
+    assert len(calls) == answered + 1
+    assert not filing.runs.exists()
+
+
+def test_classify_instrument_reports_the_type_and_traces_it(tmp_path):
+    filing = filing_with(tmp_path, {(CLASSIFY, "Series A"): PRICED_ROUND}, ONE_X)
+
+    result = call(filing.deps, "classify_instrument", **RUN).structured_content
+
+    classification = result["classification"]
+    assert (classification["status"], classification["instrument"]) == ("ok", "priced_round")
+    assert classification["confidence"] == 0.9
+    assert classification["evidence"]["quote"] == "Series A Preferred"
+    (record,) = traces.read("r1", filing.runs)
+    assert (record.step, record.status, record.clause_id) == ("classify_instrument", "ok", None)
+    assert (record.input, record.output) == (RUN, result)
+
+
+def test_a_classification_in_doubt_is_traced_as_needs_review(tmp_path):
+    bad = PRICED_ROUND | {"quote": "Series A preferred"}
+    filing = filing_with(tmp_path, {(CLASSIFY, "Series A"): bad}, ONE_X)
+
+    result = call(filing.deps, "classify_instrument", **RUN).structured_content
+
+    assert result["classification"] == {
+        "status": "needs_review",
+        "instrument": None,
+        "confidence": None,
+        "evidence": None,
+        "reason": "quote is not an exact substring of the block",
+    }
+    assert traces.read("r1", filing.runs)[-1].status == "needs_review"
+
+
+SAFE_TEXT = f"{ONE_X} This SAFE converts at the next financing. The Convertible Note is repaid."
+NOT_SCORED = {
+    "safe": "the document is classified as safe: its clauses are listed, not scored",
+    "unsupported": "the document is classified as unsupported: its clauses are listed, not scored",
+    "doubt": "the instrument type is not settled: its clauses are listed, not scored",
+}
+
+
+@pytest.mark.parametrize(
+    ("classified", "reason"),
+    [
+        (SAFE_REPLY, NOT_SCORED["safe"]),
+        (
+            {"instrument": "unsupported", "confidence": 0.6, "quote": "Convertible Note"},
+            NOT_SCORED["unsupported"],
+        ),
+        (SAFE_REPLY | {"quote": "SAFE Converts"}, NOT_SCORED["doubt"]),
+    ],
+)
+def test_the_clauses_of_a_document_that_is_not_a_priced_round_are_not_scored(
+    tmp_path, classified, reason
+):
+    replies = {(CLASSIFY, "SAFE"): classified, (LIQUIDATION, "one times"): ONE_X_REPLY}
+    filing = filing_with(tmp_path, replies, SAFE_TEXT)
+    call(filing.deps, "classify_instrument", **RUN)
+
+    listed = call(filing.deps, "extract_clauses", **RUN).structured_content
+    handles = RUN | {"clause_id": LP1}
+    scored = call(filing.deps, "score_clause", **handles).structured_content
+    paid = call(filing.deps, "simulate_payout", **handles, **DEAL).structured_content
+    replies[(LIQUIDATION, "one times")] = BAD_QUOTE_REPLY
+    with_model(filing, replies)
+    call(filing.deps, "extract_clauses", **RUN)
+    confirmed = call(filing.deps, "confirm_value", **handles, attribute="multiple", value=1)
+
+    assert entries(listed)["liquidation_preference"]["clause"]["status"] == "ok"
+    assert confirmed.structured_content["clause"]["status"] == "ok"
+    for result in (scored, paid, confirmed.structured_content):
+        assert (result["status"], result["reason"], result["result"]) == ("ok", reason, None)
+
+
+def test_a_priced_round_classified_again_is_scored_again(tmp_path):
+    replies = {(CLASSIFY, "SAFE"): SAFE_REPLY, (LIQUIDATION, "one times"): ONE_X_REPLY}
+    filing = filing_with(tmp_path, replies, SAFE_TEXT)
+    call(filing.deps, "classify_instrument", **RUN)
+    call(filing.deps, "extract_clauses", **RUN)
+    replies[(CLASSIFY, "SAFE")] = PRICED_ROUND
+    with_model(filing, replies)
+    call(filing.deps, "classify_instrument", **RUN)
+
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+
+    assert (scored["status"], scored["reason"], scored["result"]["score"]) == ("ok", None, 20)
+
+
+def test_a_document_missing_from_the_search_index_is_refused_without_a_trace(tmp_path):
+    deps = make_deps(tmp_path)
+    call(deps, "ingest_document", **ingest(deps, TEXT, document_id="b"))
+    (tmp_path / "d.txt").write_text(TEXT)
+    parse_and_store(deps.store, tmp_path / "d.txt", "d", DocumentSource.UPLOAD)
+    deps.llm = LlmClient(
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, json={"choices": [{"message": {"content": "{}"}}]}
+                )
+            )
+        )
+    )
+
+    text = refusal(deps, "extract_clauses", **RUN)
+
+    assert "'d' has chunks but none are in the search index" in text
+    assert not deps.runs.exists()
+
+
+@pytest.mark.parametrize(
+    ("replies", "sections"),
+    [
+        ({(LIQUIDATION, "one times"): ONE_X_REPLY}, (ONE_X, DRAG)),
+        (
+            {
+                (LIQUIDATION, "one times"): SERIES_B_REPLY,
+                (LIQUIDATION, "two times"): SENIOR_TO_COMMON,
+            },
+            (SERIES_B, TWO_X_SENIOR, DRAG),
+        ),
+    ],
+)
+def test_only_a_liquidation_preference_has_a_payout(tmp_path, replies, sections):
+    filing = filing_with(
+        tmp_path, replies | {(DRAG_ALONG, "Board approves"): DRAG_REPLY}, *sections
+    )
+    listed = call(filing.deps, "extract_clauses", **RUN).structured_content
+    drag = entries(listed)["drag_along"]["clause"]
+    before = trace_bytes(filing)
+
+    text = refusal(filing.deps, "simulate_payout", **RUN, clause_id=drag["clause_id"], **DEAL)
+
+    assert drag["status"] == "ok"
+    assert text.endswith(
+        "clause 'd/drag_along/1' is drag_along: only a liquidation preference has a payout"
+    )
+    assert trace_bytes(filing) == before
+
+
+def test_extracting_again_lists_the_confirmed_values_that_no_longer_count(tmp_path):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    first = call(filing.deps, "extract_clauses", **RUN).structured_content
+    confirmed = call(
+        filing.deps, "confirm_value", **RUN, clause_id=LP1, attribute="multiple", value=1
+    ).structured_content
+
+    again = call(filing.deps, "extract_clauses", **RUN).structured_content
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+    third = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert first["dropped"] == []
+    assert (confirmed["status"], confirmed["result"]["score"]) == ("ok", 20)
+    assert again["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
+    assert scored["status"] == "needs_review"
+    assert third["dropped"] == []
+
+
+def test_a_confirmed_value_is_listed_as_dropped_after_an_interrupted_extraction(
+    tmp_path, monkeypatch
+):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    call(filing.deps, "extract_clauses", **RUN)
+    call(filing.deps, "confirm_value", **RUN, clause_id=LP1, attribute="multiple", value=1)
+    written = []
+
+    def disk_full_at_the_third_write(*arguments):
+        written.append(arguments)
+        if len(written) == 3:
+            raise OSError("No space left on device")
+        return append_trace(*arguments)
+
+    monkeypatch.setattr(server, "append_trace", disk_full_at_the_third_write)
+    assert call(filing.deps, "extract_clauses", **RUN).is_error
+    monkeypatch.setattr(server, "append_trace", append_trace)
+
+    interrupted = refusal(filing.deps, "score_clause", **RUN, clause_id=LP1)
+    after = call(filing.deps, "extract_clauses", **RUN).structured_content
+    again = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert "has no complete extraction" in interrupted
+    assert after["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
+    assert again["dropped"] == []
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"document_id": "d", "run_id": "r1", "clause_id": LP1, "attribute": "multiple"},
+        {"document_id": "d", "run_id": "r1", "clause_id": LP1, "attribute": 3, "value": 1},
+    ],
+)
+def test_a_corrupt_confirmed_value_is_refused_before_anything_is_extracted(tmp_path, stored):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    asked = with_model(filing, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY})
+    call(filing.deps, "extract_clauses", **RUN)
+    record = traces.read("r1", filing.runs)[0]
+    traces.append(
+        record.model_copy(update={"step": "confirm_value", "input": stored, "output": {}}),
+        filing.runs,
+    )
+    before, calls = trace_bytes(filing), len(asked)
+
+    text = refusal(filing.deps, "extract_clauses", **RUN)
+
+    assert text.endswith("the confirmed values in run 'r1' are not valid: start a new run")
+    assert (trace_bytes(filing), len(asked)) == (before, calls)

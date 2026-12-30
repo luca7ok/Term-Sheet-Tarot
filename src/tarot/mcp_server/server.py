@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, get_args
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -41,7 +41,7 @@ from tarot.ingest.company import (
     SUFFIXES as SHEET_SUFFIXES,
 )
 from tarot.ingest.index import Embedder, index_chunks, qwen_embedder
-from tarot.ingest.ocr import OcrReader, read_page
+from tarot.ingest.ocr import OcrReader, read_page, review_ocr_numbers
 from tarot.ingest.parse import (
     PAGE_IMAGE_FOLDER,
     DocumentRejected,
@@ -49,7 +49,12 @@ from tarot.ingest.parse import (
     Store,
     load_or_parse,
 )
-from tarot.ingest.second_reader import read_page_again, stored_page_reader
+from tarot.ingest.second_reader import (
+    PageReading,
+    compare_ocr_numbers,
+    read_page_again,
+    stored_page_reader,
+)
 from tarot.llm import LlmClient, LlmError
 from tarot.ontology import CLAUSE_ADAPTER, Clause, ClauseType, expand, match_patterns
 from tarot.policy import Policy, PolicyResult, PolicyServiceError, check_policy
@@ -84,18 +89,24 @@ from tarot.schemas.company import KpiSeries
 from tarot.schemas.deal import DealTermName, DealTerms
 from tarot.schemas.extraction import (
     ATTRIBUTES,
+    ClauseSpan,
     ExtractedClause,
+    ExtractedType,
     StatedSeniority,
     attributes_to_review,
     to_gold,
 )
 from tarot.schemas.forecast import QuantileForecast
+from tarot.schemas.instrument import Classification, InstrumentType
+from tarot.schemas.ocr import OcrReading
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
 from tarot.simulation.payout import simulate_payout
+from tarot.slice.classify import classify
 from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, extract_deal, other_series, supply, typed_value
+from tarot.slice.locate import extract_document
 from tarot.slice.rules import RuleError, rules_for, score_clause
 
 log = logging.getLogger(__name__)
@@ -104,6 +115,7 @@ POLICY_DOWN_REFUSAL = "Policy service unavailable: the upload was refused and no
 
 _CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 _OTHER_PREFERRED = "other preferred stock shares the exit, and its terms are not simulated"
+_NOT_STATED = "not stated in the document"
 
 
 @dataclass
@@ -187,6 +199,35 @@ class GraphResult(TarotModel):
     )
 
 
+class InstrumentResult(TarotModel):
+    document_id: str
+    run_id: str
+    classification: Classification
+
+
+class ClauseEntry(TarotModel):
+    clause: ExtractedClause
+    reason: str | None = Field(default=None, description="Why the clause is not ok")
+
+
+class DroppedChoice(TarotModel):
+    clause_id: str
+    attribute: str
+    value: JsonValue
+
+
+class ClausesResult(TarotModel):
+    document_id: str
+    run_id: str
+    clauses: tuple[ClauseEntry, ...] = Field(
+        description="At least one entry for each clause type, also when the document lacks it"
+    )
+    dropped: tuple[DroppedChoice, ...] = Field(
+        default=(),
+        description="What the user had confirmed before this new extraction and no longer counts",
+    )
+
+
 class _ClauseResult(TarotModel):
     document_id: str
     run_id: str
@@ -252,6 +293,10 @@ class PayoutToolResult(_ClauseResult):
     )
 
 
+class _OcrCheck(TarotModel):
+    readings: tuple[OcrReading, ...]
+
+
 @dataclass(frozen=True)
 class _Run:
     records: list[TraceRecord]
@@ -298,19 +343,34 @@ def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
     return _Run(records, text_sha256, parsed.text)
 
 
-def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
-    newest: dict[str, TraceRecord] = {}
-    for record in run.records:
+class _Extraction(NamedTuple):
+    clauses: dict[str, TraceRecord]
+    last: int
+
+
+def _extractions(records: Sequence[TraceRecord]) -> list[_Extraction]:
+    found: list[_Extraction] = []
+    for index, record in enumerate(records):
         if record.step == "extract" and record.clause_id is not None:
-            if record.clause_id in newest:
-                newest = {}
-            newest[record.clause_id] = record
-    expected = [record.input.get("clauses") for record in newest.values()][-1:]
-    if expected != [len(newest)]:
+            if not found or record.clause_id in found[-1].clauses:
+                found.append(_Extraction({}, index))
+            found[-1].clauses[record.clause_id] = record
+            found[-1] = found[-1]._replace(last=index)
+    return found
+
+
+def _is_complete(extraction: _Extraction) -> bool:
+    expected = [record.input.get("clauses") for record in extraction.clauses.values()][-1:]
+    return expected == [len(extraction.clauses)]
+
+
+def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
+    newest = _extractions(run.records)[-1:]
+    if not (newest and _is_complete(newest[0])):
         raise ToolError(
             f"run {run.records[0].run_id!r} has no complete extraction: extract the clauses again"
         )
-    return newest
+    return newest[0].clauses
 
 
 def _extracted_clause(run: _Run, clause_id: str) -> ExtractedClause:
@@ -365,11 +425,30 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
         ) from error
 
 
+def _not_scored(run: _Run) -> str | None:
+    classified = [record for record in run.records if record.step == "classify_instrument"]
+    if not classified:
+        return None
+    try:
+        result = InstrumentResult.model_validate_json(json.dumps(classified[-1].output))
+    except ValidationError as error:
+        run_id = classified[-1].run_id
+        raise ToolError(f"the classification in run {run_id!r} is not valid") from error
+    instrument = result.classification.instrument
+    if instrument is InstrumentType.priced_round:
+        return None
+    if instrument is None:
+        return "the instrument type is not settled: its clauses are listed, not scored"
+    return f"the document is classified as {instrument}: its clauses are listed, not scored"
+
+
 def _score(
-    clause: ExtractedClause, held: str | None
+    run: _Run, clause_id: str, clause: ExtractedClause
 ) -> tuple[Status, str | None, RuleResult | None]:
     if clause.status is not Status.ok:
-        return clause.status, held, None
+        return clause.status, _held_reason(run, clause_id, clause), None
+    if reason := _not_scored(run):
+        return clause.status, reason, None
     try:
         return clause.status, None, score_clause(clause, rules_for(clause.clause_type))
     except RuleError as error:
@@ -440,6 +519,24 @@ def _read_deal(run: _Run) -> DealTerms | None:
         return supply(extracted, choices) if extracted is not None else None
     except DealRejected as error:
         raise _stale_deal(run, error) from error
+
+
+def _choices_given_so_far(records: list[TraceRecord]) -> tuple[DroppedChoice, ...]:
+    complete = [extraction.last for extraction in _extractions(records) if _is_complete(extraction)]
+    given: dict[tuple[str, str], DroppedChoice] = {}
+    try:
+        for record in records[complete[-1] + 1 if complete else 0 :]:
+            if record.step == "confirm_value":
+                choice = DroppedChoice.model_validate(
+                    {key: record.input[key] for key in DroppedChoice.model_fields}
+                )
+                given[choice.clause_id, choice.attribute] = choice
+    except (KeyError, ValidationError) as error:
+        run_id = records[0].run_id
+        raise ToolError(
+            f"the confirmed values in run {run_id!r} are not valid: start a new run"
+        ) from error
+    return tuple(given.values())
 
 
 def _values_given_so_far(records: list[TraceRecord]) -> tuple[SuppliedDealValue, ...]:
@@ -597,6 +694,79 @@ def _quarantine(d: Deps, p: Path, upload: Upload, content_hash: str) -> None:
         quarantine = d.upload_dir / QUARANTINE_FOLDER
         quarantine.mkdir(exist_ok=True)
         p.replace(quarantine / f"{quarantine_stem(upload.owner_id, content_hash)}{p.suffix}")
+
+
+def _second_reader(d: Deps) -> Callable[[str], PageReading] | None:
+    if d.second_ocr is None:
+        return None
+    return stored_page_reader(d.upload_dir / PAGE_IMAGE_FOLDER, d.second_ocr)
+
+
+def _document_for_model(
+    d: Deps, document_id: str, run_id: str
+) -> tuple[list[TraceRecord], ParsedDocument, LlmClient]:
+    if d.llm is None:
+        raise ToolError("no language model is set up")
+    records = _read_run(d, document_id, run_id, may_start=True)
+    if records:
+        _open_run(d, document_id, run_id)
+    parsed = d.store.get(document_id)
+    if parsed is None:
+        raise ToolError(f"unknown document_id {document_id!r}: ingest it first")
+    return records, parsed, d.llm
+
+
+class _OcrCheckedClause(NamedTuple):
+    clause: ExtractedClause
+    notes: tuple[str, ...]
+    readings: tuple[OcrReading, ...]
+
+
+def _extract_every_type(
+    d: Deps, parsed: ParsedDocument, client: LlmClient
+) -> list[_OcrCheckedClause]:
+    pages = parsed.document.pages
+    read_again = _second_reader(d)
+    checked: dict[tuple[ClauseType, ClauseSpan], _OcrCheckedClause] = {}
+
+    def check_ocr_numbers(clause: ExtractedClause) -> ExtractedClause:
+        readings: tuple[OcrReading, ...] = ()
+        if read_again is None:
+            clause, notes = review_ocr_numbers(clause, pages)
+        else:
+            clause, notes, readings = compare_ocr_numbers(clause, parsed.text, pages, read_again)
+        for span in clause.spans:
+            checked[clause.clause_type, span] = _OcrCheckedClause(clause, notes, readings)
+        return clause
+
+    def with_checks(clause: ExtractedClause) -> _OcrCheckedClause:
+        found = [
+            checked[clause.clause_type, s]
+            for s in clause.spans
+            if (clause.clause_type, s) in checked
+        ]
+        notes = dict.fromkeys(note for check in found for note in check.notes)
+        return _OcrCheckedClause(
+            clause, tuple(notes), tuple(r for check in found for r in check.readings)
+        )
+
+    chunks = chunk(parsed, d.variant, d.count_tokens)
+    clause_types: tuple[ExtractedType, ...] = get_args(ExtractedType)
+    return [
+        with_checks(clause)
+        for clause_type in clause_types
+        for clause in extract_document(
+            parsed.text,
+            chunks,
+            document_id=parsed.document.document_id,
+            client=client,
+            qdrant=d.qdrant,
+            embed=d.embed,
+            variant=d.variant,
+            clause_type=clause_type,
+            check=check_ocr_numbers,
+        )
+    ]
 
 
 def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
@@ -765,7 +935,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         d = deps()
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
-        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
+        status, reason, scored = _score(run, clause_id, clause)
         result = ScoreResult(
             document_id=document_id,
             run_id=run_id,
@@ -814,7 +984,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
             raise ToolError(f"{attribute}: the value is not valid") from error
         except ChoiceRejected as error:
             raise ToolError(str(error)) from error
-        status, reason, scored = _score(clause, _held_reason(run, clause_id, clause))
+        status, reason, scored = _score(run, clause_id, clause)
         result = ConfirmResult(
             document_id=document_id,
             run_id=run_id,
@@ -838,6 +1008,108 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         )
         return result
 
+    @mcp.tool(
+        name="classify_instrument",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+    )
+    async def classify_instrument_tool(document_id: str, run_id: str) -> InstrumentResult:
+        """Say whether the document is a priced_round, a safe or unsupported, such as a
+        convertible note, with the confidence the model gave and the quote that names the type.
+        Only a priced round is scored: for the others, list the clauses without scores. If the
+        status is not ok, the type is not settled and no clause of the run is scored. The newest
+        classification of a run counts. An unknown run_id starts a new run."""
+        d = deps()
+        _, parsed, client = _document_for_model(d, document_id, run_id)
+        try:
+            classification = classify(
+                parsed.text,
+                chunk(parsed, d.variant, d.count_tokens),
+                client=client,
+                count_tokens=d.count_tokens,
+            )
+        except LlmError as error:
+            log.error("instrument not classified: %s", error)
+            raise ToolError("the language model is unavailable: nothing was classified") from error
+        result = InstrumentResult(
+            document_id=document_id, run_id=run_id, classification=classification
+        )
+        _trace(
+            d,
+            "classify_instrument",
+            {"document_id": document_id, "run_id": run_id},
+            result,
+            run_id=run_id,
+            document_id=document_id,
+            text_sha256=sha256_hex(parsed.text),
+            status=classification.status,
+        )
+        return result
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
+    async def extract_clauses(document_id: str, run_id: str) -> ClausesResult:
+        """Read the liquidation preference, anti-dilution, board composition, drag-along and
+        protective provisions, each attribute with its quote. Every clause type has an entry:
+        missing_evidence means the document does not state it. A clause in conflict_detected or
+        needs_review is not scored until confirm_value settles it. Nothing is scored here. A new
+        extraction starts fresh: dropped lists what the user had confirmed and must confirm again.
+        An unknown run_id starts a new run."""
+        d = deps()
+        records, parsed, client = _document_for_model(d, document_id, run_id)
+        dropped = _choices_given_so_far(records)
+        try:
+            read = _extract_every_type(d, parsed, client)
+        except LlmError as error:
+            log.error("clauses not read: %s", error)
+            raise ToolError("the language model is unavailable: nothing was extracted") from error
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        text_sha256 = sha256_hex(parsed.text)
+        source: dict[str, JsonValue] = {
+            "content_hash": parsed.document.content_hash,
+            "variant": d.variant.value,
+            "clauses": len(read),
+        }
+        for clause, notes, readings in read:
+            _trace(
+                d,
+                "extract",
+                source | ({"notes": list(notes)} if notes else {}),
+                clause,
+                run_id=run_id,
+                document_id=document_id,
+                text_sha256=text_sha256,
+                status=clause.status,
+                clause_id=clause.clause_id,
+            )
+            if readings:
+                _trace(
+                    d,
+                    "ocr_check",
+                    {"content_hash": parsed.document.content_hash},
+                    _OcrCheck(readings=readings),
+                    run_id=run_id,
+                    document_id=document_id,
+                    text_sha256=text_sha256,
+                    status=Status.needs_review if notes else Status.ok,
+                    clause_id=clause.clause_id,
+                )
+        return ClausesResult(
+            document_id=document_id,
+            run_id=run_id,
+            clauses=tuple(
+                ClauseEntry(
+                    clause=clause,
+                    reason=(
+                        _NOT_STATED
+                        if clause.status is Status.missing_evidence
+                        else "; ".join(notes) or None
+                    ),
+                )
+                for clause, notes, _ in read
+            ),
+            dropped=dropped,
+        )
+
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
     async def extract_deal_terms(document_id: str, run_id: str) -> DealResult:
         """Read the company name, round, series, amounts, valuation, share price and share counts
@@ -845,28 +1117,16 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         user may skip any of them. Ownership is computed. An unknown run_id starts a new run. A new
         extraction starts fresh: dropped lists what the user had given and must give again."""
         d = deps()
-        if d.llm is None:
-            raise ToolError("no language model is set up")
-        records = _read_run(d, document_id, run_id, may_start=True)
-        if records:
-            _open_run(d, document_id, run_id)
-        parsed = d.store.get(document_id)
-        if parsed is None:
-            raise ToolError(f"unknown document_id {document_id!r}: ingest it first")
-        read_again = (
-            stored_page_reader(d.upload_dir / PAGE_IMAGE_FOLDER, d.second_ocr)
-            if d.second_ocr is not None
-            else None
-        )
+        records, parsed, client = _document_for_model(d, document_id, run_id)
         try:
             deal, readings = extract_deal(
                 parsed.text,
                 chunk(parsed, d.variant, d.count_tokens),
                 document_id=document_id,
-                client=d.llm,
+                client=client,
                 count_tokens=d.count_tokens,
                 pages=parsed.document.pages,
-                read_again=read_again,
+                read_again=_second_reader(d),
             )
         except LlmError as error:
             log.error("deal terms not read: %s", error)
@@ -955,11 +1215,18 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         amounts = {name: _number(name, text) for name, text in given.items() if text is not None}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
+        if clause.clause_type is not ClauseType.liquidation_preference:
+            raise ToolError(
+                f"clause {clause_id!r} is {clause.clause_type}: "
+                "only a liquidation preference has a payout"
+            )
         status, reason, payout = clause.status, None, None
         currency = None
         sources: dict[str, Literal["caller", "deal_terms"]] = dict.fromkeys(amounts, "caller")
         if status is not Status.ok:
             reason = _held_reason(run, clause_id, clause)
+        elif not_scored := _not_scored(run):
+            reason = not_scored
         elif _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         else:
@@ -970,7 +1237,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 amounts |= from_deal.amounts
                 sources |= dict.fromkeys(from_deal.amounts, "deal_terms")
                 currency = from_deal.currency
-        if status is Status.ok:
+        if status is Status.ok and reason is None:
             try:
                 payout = simulate_payout(clause, **amounts)
             except ValidationError as error:
