@@ -3,10 +3,9 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 from test_company import CAP_HEADER, COMMON, PREFERRED, lines, parse
-from test_mcp_server import call, make_deps, refusal
+from test_mcp_server import call, make_deps, refusal, session
 from test_slice import ONE_X, ONE_X_REPLY, FilingWithFakeModel
 
-from tarot import traces
 from tarot.forecasting.market import MODEL, MODEL_REVISION
 from tarot.forecasting.runway import UnknownCompany, forecast_runway
 from tarot.ingest.company import CompanyDataKind, put_company_data
@@ -235,7 +234,6 @@ def test_the_tool_refuses_bad_input_and_a_missing_model(tmp_path):
     deps, _ = runway_deps(tmp_path, kpis(falling()))
     ask = {"company_id": "acme", "horizon": 24}
     assert "horizon must be" in refusal(deps, "forecast_runway", **ask | {"horizon": 37})
-    assert "together" in refusal(deps, "forecast_runway", **ask, document_id="d")
 
     def not_installed():
         raise ModuleNotFoundError("No module named 'timestral'")
@@ -246,14 +244,32 @@ def test_the_tool_refuses_bad_input_and_a_missing_model(tmp_path):
     assert "no forecasting model" in refusal(deps, "forecast_runway", **ask)
 
 
-@pytest.mark.parametrize(("count", "status"), [(12, "ok"), (11, "missing_evidence")])
-def test_the_tool_adds_the_forecast_to_an_existing_run(tmp_path, count, status):
+@pytest.mark.parametrize("count", [0, 11])
+def test_a_short_history_needs_no_model_set_up(tmp_path, count):
+    deps, _ = runway_deps(tmp_path, kpis(falling(count=count)))
+    deps.load_forecaster = None
+    content = call(deps, "forecast_runway", company_id="acme", horizon=24).structured_content
+    assert (content["status"], content["reason"]) == (
+        "missing_evidence",
+        "Market-only forecast (insufficient KPI history).",
+    )
+
+
+def test_the_tool_takes_no_run_handles(tmp_path):
+    async def body(client):
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        return set(tools["forecast_runway"].input_schema["properties"])
+
+    assert session(tmp_path, body) == {"company_id", "horizon"}
+
+
+@pytest.mark.parametrize("count", [12, 11])
+def test_a_forecast_leaves_nothing_under_the_runs_folder(tmp_path, count):
     filing = FilingWithFakeModel(tmp_path, {"one times": ONE_X_REPLY}, ONE_X)
     filing.run()
     filing.deps.load_forecaster = Loader(TrendModel())
     put_company_data(filing.deps.store, kpis(falling(count=count)), file_name="k", content=b"k")
-    ask = {"company_id": "acme", "horizon": 3, "document_id": "d", "run_id": "r1"}
-    result = call(filing.deps, "forecast_runway", **ask)
-    record = traces.read("r1", filing.runs)[-1]
-    assert (record.step, record.status, record.input) == ("forecast_runway", status, ask)
-    assert record.output == result.structured_content
+    before = {path: path.read_bytes() for path in filing.runs.rglob("*") if path.is_file()}
+    call(filing.deps, "forecast_runway", company_id="acme", horizon=3)
+    after = {path: path.read_bytes() for path in filing.runs.rglob("*") if path.is_file()}
+    assert after == before

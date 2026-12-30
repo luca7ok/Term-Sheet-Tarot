@@ -560,11 +560,11 @@ def _forecast_run(d: Deps, document_id: str | None, run_id: str | None) -> _Run 
 
 
 def _forecaster(d: Deps) -> Forecaster:
-    if d.load_forecaster is None:
-        raise ToolError("no forecasting model is set up")
     load = d.load_forecaster
 
     def model(values: Sequence[float], steps: int) -> list[list[float]]:
+        if load is None:
+            raise ToolError("no forecasting model is set up")
         try:
             return load()(values, steps)
         except (ImportError, OSError, RuntimeError) as error:
@@ -1128,43 +1128,21 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         return result
 
     @mcp.tool(name="forecast_runway", annotations=ToolAnnotations(read_only_hint=True))
-    async def forecast_runway_tool(
-        company_id: str, horizon: int, document_id: str | None = None, run_id: str | None = None
-    ) -> RunwayForecastResult:
+    async def forecast_runway_tool(company_id: str, horizon: int) -> RunwayForecastResult:
         """Forecast the cash and revenue of a company from its stored KPI sheet for the next
         months: 21 quantiles per month, and the months of runway until the median cash is 0 or
         below, or "beyond_horizon". The Future card uses a horizon of 24. Under 12 months of KPIs
-        it gives no forecast, and the reading uses the market forecast only. With the document_id
-        and run_id of an existing run, the call is traced."""
+        it gives no forecast, and the reading uses the market forecast only."""
         d = deps()
-        run = _forecast_run(d, document_id, run_id)
-        model = _forecaster(d)
         try:
-            forecast = forecast_runway(company_id, horizon, model, d.store)
+            forecast = forecast_runway(company_id, horizon, _forecaster(d), d.store)
         except (UnknownCompany, ValueError) as error:
             raise ToolError(str(error)) from error
         found = forecast is not None
-        result = RunwayForecastResult(
+        return RunwayForecastResult(
             status=Status.ok if found else Status.missing_evidence,
             reason=None if found else MARKET_ONLY,
             forecast=forecast,
         )
-        if run is not None and document_id is not None and run_id is not None:
-            _trace(
-                d,
-                "forecast_runway",
-                {
-                    "company_id": company_id,
-                    "horizon": horizon,
-                    "document_id": document_id,
-                    "run_id": run_id,
-                },
-                result,
-                run_id=run_id,
-                document_id=document_id,
-                text_sha256=run.text_sha256,
-                status=result.status,
-            )
-        return result
 
     return mcp

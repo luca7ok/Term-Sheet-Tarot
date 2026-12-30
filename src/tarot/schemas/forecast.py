@@ -67,7 +67,9 @@ class RunwayForecast(TarotModel):
     history: tuple[KpiMonth, ...] = Field(min_length=MIN_KPI_MONTHS)
     months: tuple[MonthForecast, ...] = Field(min_length=1)
     runway_months: Runway = Field(
-        description="Months until the median cash is 0 or below. 0 when the last known cash is"
+        description=(
+            "Months until the median cash is 0 or below. 0 when the last known cash is 0 or below."
+        )
     )
     model: str
     model_revision: str
