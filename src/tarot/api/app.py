@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import anyio
 from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from mcp.client.client import Client
@@ -20,10 +22,21 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tarot import traces
-from tarot.api.models import Problem, RunState, StepDone, UploadAccepted, UploadResult
+from tarot.api.models import (
+    PayoutContext,
+    PayoutRequest,
+    PayoutResponse,
+    Problem,
+    RunState,
+    StepDone,
+    UploadAccepted,
+    UploadResult,
+)
+from tarot.api.payout import build_payout_context, compute_payout, parse_exit_value
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import (
     POLICY_DOWN_REFUSAL,
+    DealResult,
     Deps,
     IngestResult,
     build_server,
@@ -94,6 +107,17 @@ async def _call_ingest(deps: Deps, path: Path, run_id: str) -> IngestResult:
     raise _Refused(reason or _NOT_PROCESSED)
 
 
+async def _call_extract_deal(deps: Deps, document_id: str, run_id: str) -> DealResult:
+    async with Client(build_server(lambda: deps)) as client:
+        arguments = {"document_id": document_id, "run_id": run_id}
+        result = await client.call_tool("extract_deal_terms", arguments)
+    if not result.is_error:
+        return DealResult.model_validate(result.structured_content)
+    text = "".join(c.text for c in result.content if isinstance(c, TextContent))
+    reason = text.removeprefix("Error executing tool extract_deal_terms").removeprefix(": ")
+    raise _Refused(reason or _NOT_PROCESSED)
+
+
 def _message(error: BaseException) -> str:
     match error:
         case _Refused():
@@ -159,6 +183,13 @@ def create_app(
     app.add_middleware(_Guard, max_bytes=max_bytes)
     # against DNS rebinding, which would let another site read the answers
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=_LOCAL_HOSTS)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: object, exc: RequestValidationError) -> JSONResponse:
+        # Python's json.loads accepts bare NaN/Infinity; encoding them back would raise 500
+        errors = jsonable_encoder(exc.errors(), custom_encoder={float: lambda v: str(v)})
+        return JSONResponse({"detail": errors}, status_code=422)
+
     deps = cache(deps_factory)
     # one thread, because sqlite stays on the thread that opened it
     worker = ThreadPoolExecutor(max_workers=1)
@@ -237,6 +268,98 @@ def create_app(
             jobs.pop(run_id, None)
             raise HTTPException(404, _GONE)
         return RunState(run_id=run_id, state="done", steps=job.steps, result=result)
+
+    def finished_job(run_id: RunId) -> tuple[_Job, UploadResult, list[TraceRecord]]:
+        job = jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
+        future = job.future
+        if future is None or not future.done() or future.exception() is not None:
+            raise HTTPException(409, "The run has no finished reading")
+        result = future.result()
+        if result.status != "ok":
+            raise HTTPException(409, "The upload was quarantined, so it has no deal numbers")
+        records: list[TraceRecord] = []
+        if job.runs is not None:
+            try:
+                records = traces.read(run_id, job.runs)
+            except FileNotFoundError:
+                records = []
+            except ValueError as error:
+                raise HTTPException(409, "The run trace could not be read") from error
+        has_file = job.upload is not None and job.upload.is_file()
+        if not records or not has_file:
+            jobs.pop(run_id, None)
+            raise HTTPException(404, _GONE)
+        return job, result, records
+
+    def document_text_loader(document_id: str) -> Callable[[], str]:
+        def load() -> str:
+            def read_on_worker() -> str:
+                parsed = deps().store.get(document_id)
+                if parsed is None:
+                    raise _Refused(_GONE)
+                return parsed.text
+
+            return worker.submit(read_on_worker).result()
+
+        return load
+
+    @app.post(
+        "/api/runs/{run_id}/deal",
+        responses={code: {"model": Problem} for code in (404, 409, 502)},
+    )
+    def extract_deal(run_id: RunId) -> DealResult:
+        _, result, _ = finished_job(run_id)
+
+        def run_on_worker() -> DealResult:
+            d = deps()
+            return anyio.run(_call_extract_deal, d, result.document_id, run_id)
+
+        try:
+            return worker.submit(run_on_worker).result()
+        except (_Refused, LlmError, ApiException, sqlite3.Error) as error:
+            raise HTTPException(502, _message(error)) from error
+
+    @app.get(
+        "/api/runs/{run_id}/payout",
+        responses={code: {"model": Problem} for code in (404, 409)},
+    )
+    def payout_context(run_id: RunId, clause_id: str) -> PayoutContext:
+        _, result, records = finished_job(run_id)
+        try:
+            context = build_payout_context(
+                run_id, clause_id, records, document_text_loader(result.document_id)
+            )
+        except _Refused as error:
+            raise HTTPException(404, str(error)) from error
+        if context is None:
+            raise HTTPException(404, "Unknown clause in this run")
+        return context
+
+    @app.post(
+        "/api/runs/{run_id}/payout",
+        responses={code: {"model": Problem} for code in (404, 409, 422)},
+    )
+    def simulate_clause_payout(run_id: RunId, payload: PayoutRequest) -> PayoutResponse:
+        _, result, records = finished_job(run_id)
+        try:
+            exit_value = parse_exit_value(payload.exit_value)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        try:
+            payout = compute_payout(
+                run_id,
+                payload.clause_id,
+                exit_value,
+                records,
+                document_text_loader(result.document_id),
+            )
+        except _Refused as error:
+            raise HTTPException(404, str(error)) from error
+        if payout is None:
+            raise HTTPException(404, "Unknown clause in this run")
+        return payout
 
     return app
 
