@@ -421,3 +421,18 @@ def test_the_tool_adds_the_forecast_to_an_existing_run(tmp_path):
 
 def test_the_real_file_is_the_default():
     assert Path("data/market/sources.csv") == SOURCES
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        {"series_id": "nope", "horizon": 2},
+        {"series_id": "down_round_share", "horizon": 0},
+        {"series_id": "down_round_share", "horizon": 2},
+    ],
+)
+def test_the_tool_without_a_model_set_up_says_so_first(tmp_path, ask):
+    deps = forecasting_deps(tmp_path)
+    deps.load_forecaster = None
+    deps.market_data = tmp_path / "none.csv"
+    assert refusal(deps, "forecast_market", **ask).endswith("no forecasting model is set up")

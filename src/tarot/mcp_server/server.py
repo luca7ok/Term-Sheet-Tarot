@@ -551,15 +551,7 @@ def _trace_clause(
     )
 
 
-def _forecast_run(d: Deps, document_id: str | None, run_id: str | None) -> _Run | None:
-    if (document_id is None) != (run_id is None):
-        raise ToolError("give document_id and run_id together, or neither")
-    if document_id is not None and run_id is not None:
-        return _open_run(d, document_id, run_id)
-    return None
-
-
-def _forecaster(d: Deps) -> Forecaster:
+def _forecaster(d: Deps, series: str) -> Forecaster:
     load = d.load_forecaster
 
     def model(values: Sequence[float], steps: int) -> list[list[float]]:
@@ -568,7 +560,7 @@ def _forecaster(d: Deps) -> Forecaster:
         try:
             return load()(values, steps)
         except (ImportError, OSError, RuntimeError) as error:
-            log.error("forecast failed: %s", error)
+            log.error("%s forecast failed: %s", series, error)
             raise ToolError("the forecasting model is not available") from error
 
     return model
@@ -1097,8 +1089,14 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         quantiles per quarter, beside a seasonal naive baseline. It describes the market, not this
         company. With the document_id and run_id of an existing run, the call is traced."""
         d = deps()
-        run = _forecast_run(d, document_id, run_id)
-        model = _forecaster(d)
+        if (document_id is None) != (run_id is None):
+            raise ToolError("give document_id and run_id together, or neither")
+        run = None
+        if document_id is not None and run_id is not None:
+            run = _open_run(d, document_id, run_id)
+        if d.load_forecaster is None:
+            raise ToolError("no forecasting model is set up")
+        model = _forecaster(d, "market")
         try:
             forecast = forecast_market(series_id, horizon, model, d.market_data)
         except (FileNotFoundError, MarketDataError, ValueError) as error:
@@ -1135,7 +1133,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         it gives no forecast, and the reading uses the market forecast only."""
         d = deps()
         try:
-            forecast = forecast_runway(company_id, horizon, _forecaster(d), d.store)
+            forecast = forecast_runway(company_id, horizon, _forecaster(d, "runway"), d.store)
         except (UnknownCompany, ValueError) as error:
             raise ToolError(str(error)) from error
         found = forecast is not None
