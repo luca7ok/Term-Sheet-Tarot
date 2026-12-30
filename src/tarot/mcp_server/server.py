@@ -343,19 +343,34 @@ def _open_run(d: Deps, document_id: str, run_id: str) -> _Run:
     return _Run(records, text_sha256, parsed.text)
 
 
-def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
-    newest: dict[str, TraceRecord] = {}
-    for record in run.records:
+class _Extraction(NamedTuple):
+    clauses: dict[str, TraceRecord]
+    last: int
+
+
+def _extractions(records: Sequence[TraceRecord]) -> list[_Extraction]:
+    found: list[_Extraction] = []
+    for index, record in enumerate(records):
         if record.step == "extract" and record.clause_id is not None:
-            if record.clause_id in newest:
-                newest = {}
-            newest[record.clause_id] = record
-    expected = [record.input.get("clauses") for record in newest.values()][-1:]
-    if expected != [len(newest)]:
+            if not found or record.clause_id in found[-1].clauses:
+                found.append(_Extraction({}, index))
+            found[-1].clauses[record.clause_id] = record
+            found[-1] = found[-1]._replace(last=index)
+    return found
+
+
+def _is_complete(extraction: _Extraction) -> bool:
+    expected = [record.input.get("clauses") for record in extraction.clauses.values()][-1:]
+    return expected == [len(extraction.clauses)]
+
+
+def _newest_extraction(run: _Run) -> dict[str, TraceRecord]:
+    newest = _extractions(run.records)[-1:]
+    if not (newest and _is_complete(newest[0])):
         raise ToolError(
             f"run {run.records[0].run_id!r} has no complete extraction: extract the clauses again"
         )
-    return newest
+    return newest[0].clauses
 
 
 def _extracted_clause(run: _Run, clause_id: str) -> ExtractedClause:
@@ -507,20 +522,20 @@ def _read_deal(run: _Run) -> DealTerms | None:
 
 
 def _choices_given_so_far(records: list[TraceRecord]) -> tuple[DroppedChoice, ...]:
-    extracted: set[str] = set()
+    complete = [extraction.last for extraction in _extractions(records) if _is_complete(extraction)]
     given: dict[tuple[str, str], DroppedChoice] = {}
-    for record in records:
-        if record.step == "extract" and record.clause_id is not None:
-            if record.clause_id in extracted:
-                extracted = set()
-            extracted.add(record.clause_id)
-            if record.input.get("clauses") == len(extracted):
-                given = {}
-        elif record.step == "confirm_value":
-            choice = DroppedChoice.model_validate(
-                {key: record.input[key] for key in DroppedChoice.model_fields}
-            )
-            given[choice.clause_id, choice.attribute] = choice
+    try:
+        for record in records[complete[-1] + 1 if complete else 0 :]:
+            if record.step == "confirm_value":
+                choice = DroppedChoice.model_validate(
+                    {key: record.input[key] for key in DroppedChoice.model_fields}
+                )
+                given[choice.clause_id, choice.attribute] = choice
+    except (KeyError, ValidationError) as error:
+        run_id = records[0].run_id
+        raise ToolError(
+            f"the confirmed values in run {run_id!r} are not valid: start a new run"
+        ) from error
     return tuple(given.values())
 
 
@@ -1036,6 +1051,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         An unknown run_id starts a new run."""
         d = deps()
         records, parsed, client = _document_for_model(d, document_id, run_id)
+        dropped = _choices_given_so_far(records)
         try:
             read = _extract_every_type(d, parsed, client)
         except LlmError as error:
@@ -1087,7 +1103,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 )
                 for clause, notes, _ in read
             ),
-            dropped=_choices_given_so_far(records),
+            dropped=dropped,
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))

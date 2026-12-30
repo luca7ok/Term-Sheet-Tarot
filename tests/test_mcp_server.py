@@ -1286,3 +1286,27 @@ def test_a_confirmed_value_is_listed_as_dropped_after_an_interrupted_extraction(
     assert "has no complete extraction" in interrupted
     assert after["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
     assert again["dropped"] == []
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"document_id": "d", "run_id": "r1", "clause_id": LP1, "attribute": "multiple"},
+        {"document_id": "d", "run_id": "r1", "clause_id": LP1, "attribute": 3, "value": 1},
+    ],
+)
+def test_a_corrupt_confirmed_value_is_refused_before_anything_is_extracted(tmp_path, stored):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    asked = with_model(filing, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY})
+    call(filing.deps, "extract_clauses", **RUN)
+    record = traces.read("r1", filing.runs)[0]
+    traces.append(
+        record.model_copy(update={"step": "confirm_value", "input": stored, "output": {}}),
+        filing.runs,
+    )
+    before, calls = trace_bytes(filing), len(asked)
+
+    text = refusal(filing.deps, "extract_clauses", **RUN)
+
+    assert text.endswith("the confirmed values in run 'r1' are not valid: start a new run")
+    assert (trace_bytes(filing), len(asked)) == (before, calls)
