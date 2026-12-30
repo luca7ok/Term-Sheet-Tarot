@@ -2,10 +2,10 @@ import math
 from collections.abc import Iterable
 from fractions import Fraction
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated
 
 import yaml
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from tarot.ontology.clauses import ClauseType
 from tarot.schemas.base import TarotModel
@@ -39,17 +39,8 @@ class FutureRules(TarotModel):
     version: NonEmpty
     series_id: NonEmpty
     forecast_quarters: Count
-    min_kpi_months: Count
     runway_horizon_months: Count
     compare_decimals: Annotated[int, Field(ge=0, strict=True)]
-
-    @model_validator(mode="after")
-    def _kpi_threshold_matches_the_kpi_sheet(self) -> Self:
-        if self.min_kpi_months != MIN_KPI_MONTHS:
-            raise ValueError(
-                f"min_kpi_months must be {MIN_KPI_MONTHS}, the threshold of a KPI sheet"
-            )
-        return self
 
 
 def load_future_rules(path: Path) -> FutureRules:
@@ -96,7 +87,7 @@ def _future(
     market_only = None
     if runway is None and kpi_months is None:
         market_only = "Market-only forecast (no KPI sheet)."
-    elif runway is None and kpi_months is not None and kpi_months < FUTURE.min_kpi_months:
+    elif runway is None and kpi_months is not None and kpi_months < MIN_KPI_MONTHS:
         market_only = "Market-only forecast (insufficient KPI history)."
     elif runway is None:
         market_only = "Market-only forecast (no runway forecast)."
@@ -148,11 +139,9 @@ def draw_spread(
     runway_months: RunwayMonths | None = None,
     not_checked: Iterable[str] = (),
 ) -> Spread:
-    if runway_months is not None and (kpi_months is None or kpi_months < FUTURE.min_kpi_months):
+    if runway_months is not None and (kpi_months is None or kpi_months < MIN_KPI_MONTHS):
         had = "no KPI sheet" if kpi_months is None else f"{kpi_months} months"
-        raise ValueError(
-            f"a runway needs {FUTURE.min_kpi_months} or more months of KPIs, not {had}"
-        )
+        raise ValueError(f"a runway needs {MIN_KPI_MONTHS} or more months of KPIs, not {had}")
     scored = list(clauses)
     return Spread(
         economics=_clause_card(Domain.economics, scored),

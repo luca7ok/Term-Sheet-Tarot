@@ -320,7 +320,6 @@ def test_the_future_constants_are_a_draft_in_their_own_file():
         "version": "0.1-draft",
         "series_id": "down_round_share",
         "forecast_quarters": 4,
-        "min_kpi_months": 12,
         "runway_horizon_months": 24,
         "compare_decimals": 4,
     }
@@ -330,7 +329,6 @@ def test_the_future_constants_are_a_draft_in_their_own_file():
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"min_kpi_months": 6}, "min_kpi_months must be 12, the threshold of a KPI sheet"),
         ({"forecast_quarters": 0}, "greater than or equal to 1"),
         ({"runway_horizon_months": "24"}, "valid integer"),
         ({"compare_decimals": -1}, "greater than or equal to 0"),

@@ -1,6 +1,5 @@
 version: "0.1-draft"
 series_id: down_round_share
 forecast_quarters: 4
-min_kpi_months: 12
 runway_horizon_months: 24
 compare_decimals: 4
