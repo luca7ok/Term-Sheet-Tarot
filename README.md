@@ -12,7 +12,7 @@ uv sync --extra embed --extra documents
 uv run python -m tarot.api        # API on http://127.0.0.1:8010
 ```
 
-In a second terminal (Node 22 or newer):
+In a second terminal (Node 22.22.2+ on 22.x, 24.15.0+ on 24.x, or 26+):
 
 ```bash
 cd web

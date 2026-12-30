@@ -1,4 +1,13 @@
-from tarot.ingest.parse import Store, find_headings, parse_and_store, parse_file
+import pytest
+
+from tarot.ingest.parse import (
+    DocumentRejected,
+    Store,
+    find_headings,
+    load_or_parse,
+    parse_and_store,
+    parse_file,
+)
 from tarot.schemas import DocumentSource
 
 HTML = (
@@ -77,3 +86,32 @@ def test_table_heading_stays_on_one_line_and_rows_stay_separate(tmp_path):
         == parsed.text[heading.span.start : heading.span.end]
         == "Section 1.5 Liquidation."
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("blank.txt", " \n\t\n"),
+        ("empty.html", "<html><body><p>&nbsp;</p></body></html>"),
+    ],
+)
+def test_cached_blank_upload_is_rejected(tmp_path, name, content):
+    path = tmp_path / name
+    path.write_text(content)
+    store = Store(tmp_path / "t.db")
+    # Simulate an entry cached before blank uploads were rejected.
+    store.put(parse_file(path, "d1", DocumentSource.SYNTHETIC))
+
+    with pytest.raises(DocumentRejected, match="^contains no text$"):
+        load_or_parse(store, path, "d1", DocumentSource.UPLOAD)
+
+    assert load_or_parse(store, path, "d1", DocumentSource.SYNTHETIC)[1] is True
+
+
+def test_cached_zero_byte_txt_upload_is_still_accepted(tmp_path):
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+    store = Store(tmp_path / "t.db")
+    store.put(parse_file(path, "d1", DocumentSource.UPLOAD))
+
+    assert load_or_parse(store, path, "d1", DocumentSource.UPLOAD)[1] is True

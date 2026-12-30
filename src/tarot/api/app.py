@@ -108,19 +108,22 @@ def _message(error: BaseException) -> str:
             return _NOT_PROCESSED
 
 
-def _log_failure(run_id: str, future: Future[UploadResult]) -> None:
-    if (error := future.exception()) is not None:
-        # types only for the rest: their text can quote the document
-        detail = error if isinstance(error, _Refused | LlmError) else type(error).__name__
-        log.error("run %s failed: %s (cause: %r)", run_id, detail, type(error.__cause__))
-
-
 class _Job:
     def __init__(self) -> None:
         self.runs: Path | None = None
         self.upload: Path | None = None
         self.steps: tuple[StepDone, ...] = ()
-        self.future: Future[UploadResult]
+        self.error: str | None = None
+        self.future: Future[UploadResult] | None = None
+
+
+def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
+    if (error := future.exception()) is not None:
+        # types only for the rest: their text can quote the document
+        detail = str(error) if isinstance(error, _Refused | LlmError) else type(error).__name__
+        log.error("run %s failed: %s (cause: %r)", run_id, detail, type(error.__cause__))
+        job.error = _message(error)
+        job.future = None
 
 
 def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadResult:
@@ -189,9 +192,11 @@ def create_app(
         if len(content) > max_bytes:
             raise HTTPException(413, _too_large(max_bytes))
         run_id = uuid4().hex
-        jobs[run_id] = job = _Job()
-        job.future = worker.submit(work, job, content, suffix, run_id)
-        job.future.add_done_callback(partial(_log_failure, run_id))
+        job = _Job()
+        future = worker.submit(work, job, content, suffix, run_id)
+        job.future = future
+        jobs[run_id] = job
+        future.add_done_callback(partial(_finish, run_id, job))
         return UploadAccepted(run_id=run_id)
 
     @app.get("/api/runs/{run_id}", responses={404: {"model": Problem}})
@@ -200,7 +205,8 @@ def create_app(
         if job is None:
             raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
         # read before the trace, so that a finished run never shows fewer steps than it ran
-        done = job.future.done()
+        future = job.future
+        done = future is None or future.done()
         records: list[TraceRecord] | None = None
         if job.runs is not None:
             try:
@@ -216,9 +222,14 @@ def create_app(
                 )
         if not done:
             return RunState(run_id=run_id, state="running", steps=job.steps)
-        if (error := job.future.exception()) is not None:
-            return RunState(run_id=run_id, state="failed", steps=job.steps, error=_message(error))
-        result = job.future.result()
+        if future is None:
+            return RunState(run_id=run_id, state="failed", steps=job.steps, error=job.error)
+        if (error := future.exception()) is not None:
+            message = _message(error)
+            job.error = message
+            job.future = None
+            return RunState(run_id=run_id, state="failed", steps=job.steps, error=message)
+        result = future.result()
         # no sqlite here: a deletion removes the run's trace and the file, and polls must not wait
         # behind another upload. A quarantined upload has no quotes, and its file has moved
         has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())

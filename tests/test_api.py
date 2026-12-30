@@ -1,11 +1,15 @@
+import gc
+import json
 import re
 import runpy
 import shutil
 import sqlite3
 import threading
 import time
+import types
 from datetime import UTC, datetime, timedelta
 
+import anyio
 import httpx
 import pytest
 import uvicorn
@@ -115,23 +119,50 @@ def test_a_refused_upload_says_why_and_stores_nothing(tmp_path, name, content, c
 
 
 def test_an_oversized_body_without_a_length_is_cut_off_while_it_is_read(tmp_path):
-    client = make_client(tmp_path, max_bytes=10)
+    app = create_app(fake_deps(tmp_path / "data", {"one times": ONE_X_REPLY}), max_bytes=10)
     head = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n\r\n'
-    sent = 0
+    chunks_read = 0
+    index = 0
+    status = None
+    body = bytearray()
 
-    def body():
-        nonlocal sent
-        yield head
-        for _ in range(1000):
-            sent += 1
-            yield b"x" * 1024
-        yield b"\r\n--b--\r\n"
+    async def receive():
+        nonlocal chunks_read, index
+        if index == 0:
+            index += 1
+            return {"type": "http.request", "body": head, "more_body": True}
+        if index <= 1000:
+            index += 1
+            chunks_read += 1
+            return {"type": "http.request", "body": b"x" * 1024, "more_body": True}
+        return {"type": "http.request", "body": b"\r\n--b--\r\n", "more_body": False}
 
-    headers = {"content-type": "multipart/form-data; boundary=b"}
-    response = client.post("/api/uploads", content=body(), headers=headers)
+    async def send(message):
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+        elif message["type"] == "http.response.body":
+            body.extend(message.get("body", b""))
 
-    assert response.status_code == 413
-    assert "larger than" in response.json()["detail"]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/uploads",
+        "raw_path": b"/api/uploads",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"content-type", b"multipart/form-data; boundary=b"),
+        ],
+    }
+    anyio.run(app, scope, receive, send)
+
+    assert status == 413
+    assert "larger than" in json.loads(body)["detail"]
+    assert chunks_read < 1000
 
 
 def test_a_name_with_a_path_is_stored_under_a_new_name_in_the_upload_folder(tmp_path):
@@ -315,6 +346,62 @@ def test_a_model_that_is_down_ends_the_run_with_an_error(tmp_path):
     assert (state["state"], state["result"]) == ("failed", None)
     assert state["error"] == "The model service is unavailable, so the term sheet was not read"
     assert [step["step"] for step in state["steps"]] == ["ingest_document"]
+
+
+def _retains_bytes(root, length, prefix, suffix):
+    seen = set()
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        obj_id = id(obj)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if type(obj) is bytes:
+            if len(obj) == length and obj.startswith(prefix) and obj.endswith(suffix):
+                return True
+            continue
+        if isinstance(obj, type | types.ModuleType):
+            continue
+        if isinstance(obj, types.FrameType):
+            stack.extend(obj.f_locals.values())
+            continue
+        if isinstance(obj, types.TracebackType):
+            stack.extend((obj.tb_frame, obj.tb_next))
+            continue
+        stack.extend(gc.get_referents(obj))
+    return False
+
+
+def _startup_failure():
+    raise RuntimeError("no GPU at /private/models")
+
+
+@pytest.mark.parametrize(
+    ("name", "factory", "expected_error"),
+    [
+        ("sheet.pdf", None, "The file is not a PDF file"),
+        (
+            "sheet.txt",
+            _startup_failure,
+            "The server could not start: a required service or file is not available",
+        ),
+    ],
+)
+def test_a_failed_job_does_not_retain_the_upload_bytes(tmp_path, name, factory, expected_error):
+    client = make_client(tmp_path, factory=factory)
+    prefix = b"TAROT-FAIL-PREFIX-"
+    suffix = b"-TAROT-FAIL-SUFFIX"
+    length = len(prefix) + 4096 + len(suffix)
+
+    state = read(client, prefix + b"q" * 4096 + suffix, name)
+    # Flush the single-threaded worker so the failed future's done callback has returned.
+    read(client, ONE_X)
+    gc.collect()
+
+    assert (state["state"], state["error"]) == ("failed", expected_error)
+    assert client.get(f"/api/runs/{state['run_id']}").json() == state
+    assert not _retains_bytes(client.app, length, prefix, suffix)
 
 
 def test_a_server_that_cannot_start_ends_the_run_with_an_error(tmp_path):

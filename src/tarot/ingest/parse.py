@@ -607,6 +607,13 @@ def page_image_name(content_hash: str, number: int) -> str:
     return f"{content_hash}-page-{number}.png"
 
 
+def _reject_blank_upload(source: DocumentSource, raw: bytes, text: str) -> None:
+    # filings are left alone: one blank filing must not stop a corpus run. So is a 0-byte .txt,
+    # which the ingest tool accepts and the API refuses before it gets here
+    if source is DocumentSource.UPLOAD and raw and not text.strip():
+        raise DocumentRejected("contains no text")
+
+
 def parse_file(
     path: Path,
     document_id: str,
@@ -632,10 +639,7 @@ def parse_file(
         stripper.feed(text)
         text = unescape("".join(stripper.parts))
     text = _normalize(text)
-    # filings are left alone: one blank filing must not stop a corpus run. So is a 0-byte .txt,
-    # which the ingest tool accepts and the API refuses before it gets here
-    if source is DocumentSource.UPLOAD and raw and not text.strip():
-        raise DocumentRejected("contains no text")
+    _reject_blank_upload(source, raw, text)
     content_hash = sha256_hex(raw)
     spans = page_spans([page for _, page in read], text)
     pages = tuple(
@@ -733,13 +737,11 @@ def load_or_parse(
     ocr: OcrReader | None = None,
 ) -> tuple[ParsedDocument, bool]:
     cached = store.get(document_id)
-    if (
-        cached
-        and cached.document.kind == kind
-        and cached.document.file_type == _file_type(path)
-        and cached.document.content_hash == sha256_hex(Path(path).read_bytes())
-    ):
-        return cached, True
+    if cached and cached.document.kind == kind and cached.document.file_type == _file_type(path):
+        raw = Path(path).read_bytes()
+        if cached.document.content_hash == sha256_hex(raw):
+            _reject_blank_upload(source, raw, cached.text)
+            return cached, True
     return parse_file(path, document_id, source, edgar, kind=kind, ocr=ocr), False
 
 
