@@ -1137,7 +1137,7 @@ def test_a_classification_in_doubt_is_traced_as_needs_review(tmp_path):
     assert traces.read("r1", filing.runs)[-1].status == "needs_review"
 
 
-SAFE_TEXT = f"{ONE_X} This SAFE converts at the next financing."
+SAFE_TEXT = f"{ONE_X} This SAFE converts at the next financing. The Convertible Note is repaid."
 NOT_SCORED = {
     "safe": "the document is classified as safe: its clauses are listed, not scored",
     "unsupported": "the document is classified as unsupported: its clauses are listed, not scored",
@@ -1149,7 +1149,10 @@ NOT_SCORED = {
     ("classified", "reason"),
     [
         (SAFE_REPLY, NOT_SCORED["safe"]),
-        (SAFE_REPLY | {"instrument": "unsupported"}, NOT_SCORED["unsupported"]),
+        (
+            {"instrument": "unsupported", "confidence": 0.6, "quote": "Convertible Note"},
+            NOT_SCORED["unsupported"],
+        ),
         (SAFE_REPLY | {"quote": "SAFE Converts"}, NOT_SCORED["doubt"]),
     ],
 )

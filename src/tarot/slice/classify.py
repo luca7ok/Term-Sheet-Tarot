@@ -37,10 +37,10 @@ _NOTE = r"(?i:\bnotes?\b)"
 _OTHER_INSTRUMENT = r"(?i:\bwarrants?\b|\bdebentures?\b|\bconvertible\s+loans?\b)"
 _NAMES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.priced_round: re.compile(
-        r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES) (?:Seed|SEED|[A-Z]{1,2}\d*)\b"
+        r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES)\s+(?:Seed|SEED|[A-Z]{1,2}\d*)\b"
     ),
     InstrumentType.safe: re.compile(_SAFE),
-    InstrumentType.unsupported: re.compile(r"\S"),
+    InstrumentType.unsupported: re.compile(f"{_NOTE}|{_OTHER_INSTRUMENT}"),
 }
 _OTHER_TYPES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.priced_round: re.compile(f"{_SAFE}|{_NOTE}|{_OTHER_INSTRUMENT}"),
@@ -57,6 +57,10 @@ _NEW_BLOCK = re.compile(
     r"[ \t]*(?:$|[-*\u2022\u00b7][ \t]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,4})[.)][ \t]"
     r"|(?:Section|SECTION|Article|ARTICLE)[ \t]+[\dIVXLC]+(?:\.\d+)*\.?(?:[ \t]+[A-Z]|[ \t]*$)"
     r"|(?!(?i:notes?:))[A-Z][\w'&/,-]*(?:[ \t]+[\w'&/,()-]+){0,3}:(?:\s|$))"
+)
+_NOTE_LABEL = re.compile(r"[ \t]*(?i:notes?):")
+_FORMS_A_NOTE = re.compile(
+    r"(?i:\b(?:convertible|promissory|secured|subordinated|senior|demand))[ \t]*$"
 )
 _ENDS_A_BLOCK = re.compile(r"[.!?:;][ \t]*$")
 _HEADING = re.compile(r"[^a-z]*[A-Z][^a-z]*")
@@ -77,7 +81,8 @@ def _segmented(block: str) -> str:
     joined = lines[0]
     for line, after in zip(lines, lines[1:], strict=False):
         is_heading = _HEADING.fullmatch(line) is not None and re.search(r"[a-z]", after)
-        ends = _ENDS_A_BLOCK.search(line) or is_heading or _NEW_BLOCK.match(after)
+        drafting_note = _NOTE_LABEL.match(after) and not _FORMS_A_NOTE.search(line)
+        ends = _ENDS_A_BLOCK.search(line) or is_heading or drafting_note or _NEW_BLOCK.match(after)
         joined += (_BREAK if ends else " ") + after
     return joined
 
@@ -99,7 +104,7 @@ def _check(raw: str, document_text: str, window: Span) -> Classification | str:
     starts = [m.start() for m in re.finditer(f"(?={re.escape(reply.quote)})", block)]
     if not starts or not reply.quote.strip():
         return "quote is not an exact substring of the block"
-    if not _NAMES[reply.instrument].search(reply.quote):
+    if not _NAMES[reply.instrument].search(_DRAFTING_LABEL.sub("", reply.quote)):
         return "the quote does not name this type"
     other_types = _OTHER_TYPES[reply.instrument]
     shown = [s for s in starts if not other_types.search(_sentence(block, s, s + len(reply.quote)))]

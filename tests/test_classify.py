@@ -547,9 +547,6 @@ def test_the_safe_name_may_wrap_over_lines():
     assert (found.status, found.instrument) == (Status.ok, InstrumentType.safe)
 
 
-NOT_NAMED = "the quote does not name this type"
-
-
 @pytest.mark.parametrize("quote", ["Safe Harbor", "SAFE HARBOR", "Safe Harbour"])
 def test_a_safe_harbor_does_not_name_a_safe(quote):
     text = f"Sale of {A}.\n{quote}. Forward-looking statements.\n"
@@ -562,3 +559,75 @@ def test_a_safe_harbor_does_not_name_a_safe(quote):
         "the quote does not name this type",
     )
     assert priced.status is Status.ok
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        (NOTE, "CONVERTIBLE PROMISSORY NOTE"),
+        (NOTE, "This Note"),
+        (f"This Warrant entitles the holder to purchase {A}.\n", "This Warrant"),
+        ("The Convertible Debenture is due in 2030.\n", "Convertible Debenture"),
+        ("The convertible loan is repaid in 2030.\n", "convertible loan"),
+    ],
+)
+def test_an_unsupported_quote_names_another_instrument(text, quote):
+    found, _ = run(text, reply("unsupported", quote))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.unsupported)
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        (SAFE, "This SAFE"),
+        (PRICED, A),
+        (PRICED, "."),
+        (PRICED, "TERM SHEET"),
+        ("Series A Preferred Stock (Note: the price is set at closing).\n", "Note:"),
+        ("The bank loan stays outstanding.\n", "bank loan"),
+    ],
+)
+def test_an_unsupported_quote_that_names_no_other_instrument_needs_review(text, quote):
+    found, requests = run(text, reply("unsupported", quote))
+
+    assert (found.status, found.reason, len(requests)) == (
+        Status.needs_review,
+        "the quote does not name this type",
+        2,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Securities: {A}\nNote: price set at closing.\n",
+        f"Securities: {A}\n  Notes: price set at closing.\n",
+        f"Securities: {A}\nNOTE: price set at closing.\n",
+    ],
+)
+def test_a_line_that_starts_with_a_note_label_starts_a_new_block(text):
+    found, _ = run(text, reply("priced_round", A))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
+
+
+@pytest.mark.parametrize(
+    "word", ["Convertible", "Promissory", "Secured", "Subordinated", "Senior", "Demand", "secured"]
+)
+def test_a_note_label_after_a_word_that_forms_an_instrument_is_still_a_note(word):
+    text = f"The {word}\nNote: converts into {A}.\n"
+
+    found, _ = run(text, reply("priced_round", A))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the sentence that holds the quote names another type",
+    )
+
+
+@pytest.mark.parametrize("quote", ["Series\nA", "Series  B-1", "SERIES\n  Seed"])
+def test_a_series_name_may_wrap_over_lines(quote):
+    found, _ = run(f"Sale of {quote} shares at $1.25 each.\n", reply("priced_round", quote))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
