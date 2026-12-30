@@ -1236,3 +1236,21 @@ def test_only_a_liquidation_preference_has_a_payout(tmp_path, replies, sections)
         "clause 'd/drag_along/1' is drag_along: only a liquidation preference has a payout"
     )
     assert trace_bytes(filing) == before
+
+
+def test_extracting_again_lists_the_confirmed_values_that_no_longer_count(tmp_path):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    first = call(filing.deps, "extract_clauses", **RUN).structured_content
+    confirmed = call(
+        filing.deps, "confirm_value", **RUN, clause_id=LP1, attribute="multiple", value=1
+    ).structured_content
+
+    again = call(filing.deps, "extract_clauses", **RUN).structured_content
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+    third = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert first["dropped"] == []
+    assert (confirmed["status"], confirmed["result"]["score"]) == ("ok", 20)
+    assert again["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
+    assert scored["status"] == "needs_review"
+    assert third["dropped"] == []

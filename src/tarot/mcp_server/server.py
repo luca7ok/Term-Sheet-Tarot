@@ -207,11 +207,21 @@ class ClauseEntry(TarotModel):
     reason: str | None = Field(default=None, description="Why the clause is not ok")
 
 
+class DroppedChoice(TarotModel):
+    clause_id: str
+    attribute: str
+    value: JsonValue
+
+
 class ClausesResult(TarotModel):
     document_id: str
     run_id: str
     clauses: tuple[ClauseEntry, ...] = Field(
         description="At least one entry for each clause type, also when the document lacks it"
+    )
+    dropped: tuple[DroppedChoice, ...] = Field(
+        default=(),
+        description="What the user had confirmed before this new extraction and no longer counts",
     )
 
 
@@ -491,6 +501,22 @@ def _read_deal(run: _Run) -> DealTerms | None:
         return supply(extracted, choices) if extracted is not None else None
     except DealRejected as error:
         raise _stale_deal(run, error) from error
+
+
+def _choices_given_so_far(records: list[TraceRecord]) -> tuple[DroppedChoice, ...]:
+    extracted: set[str] = set()
+    given: dict[tuple[str, str], DroppedChoice] = {}
+    for record in records:
+        if record.step == "extract" and record.clause_id is not None:
+            if record.clause_id in extracted:
+                extracted, given = set(), {}
+            extracted.add(record.clause_id)
+        elif record.step == "confirm_value":
+            choice = DroppedChoice.model_validate(
+                {key: record.input[key] for key in DroppedChoice.model_fields}
+            )
+            given[choice.clause_id, choice.attribute] = choice
+    return tuple(given.values())
 
 
 def _values_given_so_far(records: list[TraceRecord]) -> tuple[SuppliedDealValue, ...]:
@@ -1000,9 +1026,10 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         protective provisions, each attribute with its quote. Every clause type has an entry:
         missing_evidence means the document does not state it. A clause in conflict_detected or
         needs_review is not scored until confirm_value settles it. Nothing is scored here. A new
-        extraction replaces the clauses that the run had. An unknown run_id starts a new run."""
+        extraction starts fresh: dropped lists what the user had confirmed and must confirm again.
+        An unknown run_id starts a new run."""
         d = deps()
-        _, parsed, client = _document_for_model(d, document_id, run_id)
+        records, parsed, client = _document_for_model(d, document_id, run_id)
         try:
             read = _extract_every_type(d, parsed, client)
         except LlmError as error:
@@ -1054,6 +1081,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 )
                 for clause, notes, _ in read
             ),
+            dropped=_choices_given_so_far(records),
         )
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
