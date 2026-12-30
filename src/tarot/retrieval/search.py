@@ -56,19 +56,22 @@ def qwen_reranker(
     transformers = importlib.import_module("transformers")
 
     if torch.backends.mps.is_available():
-        device = "mps"
+        device, dtype = "mps", torch.float16
     elif torch.cuda.is_available():
-        device = "cuda"
+        device, dtype = "cuda", torch.bfloat16
     elif allow_cpu:
-        device = "cpu"
+        device, dtype = "cpu", None
     else:
         raise RuntimeError("no MPS or CUDA device, CPU is ~30x slower, pass allow_cpu=True")
 
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         RERANKER_MODEL.name, padding_side="left", revision=revision
     )
+    model_kwargs = {"revision": revision}
+    if dtype is not None:
+        model_kwargs["dtype"] = dtype
     model = (
-        transformers.AutoModelForCausalLM.from_pretrained(RERANKER_MODEL.name, revision=revision)
+        transformers.AutoModelForCausalLM.from_pretrained(RERANKER_MODEL.name, **model_kwargs)
         .to(device)
         .eval()
     )
@@ -105,11 +108,13 @@ def qwen_reranker(
             encoded["input_ids"] = [
                 prefix_tokens + ids + suffix_tokens for ids in encoded["input_ids"]
             ]
-            batch = tokenizer.pad(encoded, padding=True, return_tensors="pt", max_length=max_length)
+            batch = tokenizer.pad(encoded, padding=True, return_tensors="pt")
             batch = {key: value.to(device) for key, value in batch.items()}
             with torch.no_grad():
                 logits = model(**batch).logits[:, -1, :]
-                stacked = torch.stack([logits[:, token_false_id], logits[:, token_true_id]], dim=1)
+                stacked = torch.stack(
+                    [logits[:, token_false_id], logits[:, token_true_id]], dim=1
+                ).float()
                 probs = torch.nn.functional.log_softmax(stacked, dim=1)[:, 1].exp().tolist()
             scores.extend(float(p) for p in probs)
         return scores

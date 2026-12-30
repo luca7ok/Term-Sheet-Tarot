@@ -579,20 +579,28 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
         "model_kwargs": None,
         "moved_to": [],
         "eval_called": False,
+        "float_casts": 0,
         "batches": [],
         "pad_calls": [],
         "pairs_seen": [],
     }
 
     class FakeTensor:
-        def __init__(self, data):
+        def __init__(self, data, *, is_float: bool = False):
             self.data = data
+            self.is_float = is_float
 
         def to(self, device: str):
             cast_list = calls["moved_to"]
             assert isinstance(cast_list, list)
             cast_list.append(device)
             return self
+
+        def float(self):
+            count = calls["float_casts"]
+            assert isinstance(count, int)
+            calls["float_casts"] = count + 1
+            return FakeTensor(self.data, is_float=True)
 
         def __getitem__(self, item):
             if isinstance(item, tuple) and len(item) == 3:
@@ -606,7 +614,7 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
             raise TypeError(f"unsupported index {item!r}")
 
         def exp(self):
-            return FakeTensor([math.exp(x) for x in self.data])
+            return FakeTensor([math.exp(x) for x in self.data], is_float=self.is_float)
 
         def tolist(self):
             return list(self.data)
@@ -617,14 +625,17 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
 
     def fake_log_softmax(tensor: FakeTensor, dim: int):
         assert dim == 1
+        assert tensor.is_float is True
         out = []
         for row in tensor.data:
             m = max(row)
             lse = m + math.log(sum(math.exp(v - m) for v in row))
             out.append([v - lse for v in row])
-        return FakeTensor(out)
+        return FakeTensor(out, is_float=True)
 
     fake_torch = SimpleNamespace(
+        float16="float16",
+        bfloat16="bfloat16",
         backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
         cuda=SimpleNamespace(is_available=lambda: cuda),
         no_grad=lambda: nullcontext(),
@@ -676,11 +687,9 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
             *,
             padding: bool,
             return_tensors: str,
-            max_length: int,
         ) -> dict[str, FakeTensor]:
             assert padding is True
             assert return_tensors == "pt"
-            assert max_length == 8192
             pad_calls = calls["pad_calls"]
             assert isinstance(pad_calls, list)
             pad_calls.append([list(row) for row in encoded["input_ids"]])
@@ -746,15 +755,20 @@ def test_qwen_reranker_requires_gpu_unless_allow_cpu(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mps", "cuda", "allow_cpu", "expected_device"),
+    ("mps", "cuda", "allow_cpu", "expected_device", "expected_dtype"),
     [
-        (True, False, False, "mps"),
-        (False, True, False, "cuda"),
-        (False, False, True, "cpu"),
+        (True, False, False, "mps", "float16"),
+        (False, True, False, "cuda", "bfloat16"),
+        (False, False, True, "cpu", None),
     ],
 )
 def test_qwen_reranker_device_pinning_batching_and_scoring(
-    monkeypatch, mps: bool, cuda: bool, allow_cpu: bool, expected_device: str
+    monkeypatch,
+    mps: bool,
+    cuda: bool,
+    allow_cpu: bool,
+    expected_device: str,
+    expected_dtype: str | None,
 ):
     fake_torch, fake_transformers, calls = _fake_ml_modules(mps=mps, cuda=cuda)
     monkeypatch.setattr(
@@ -770,7 +784,10 @@ def test_qwen_reranker_device_pinning_batching_and_scoring(
         "revision": RERANKER_MODEL.version,
     }
     assert calls["model_name"] == RERANKER_MODEL.name
-    assert calls["model_kwargs"] == {"revision": RERANKER_MODEL.version}
+    expected_model_kwargs: dict[str, object] = {"revision": RERANKER_MODEL.version}
+    if expected_dtype is not None:
+        expected_model_kwargs["dtype"] = expected_dtype
+    assert calls["model_kwargs"] == expected_model_kwargs
     assert calls["model_device"] == expected_device
     assert calls["eval_called"] is True
 
@@ -785,6 +802,7 @@ def test_qwen_reranker_device_pinning_batching_and_scoring(
     assert len(calls["batches"]) == 2
     assert [len(b) for b in calls["batches"]] == [2, 1]
     assert calls["moved_to"] == [expected_device, expected_device]
+    assert calls["float_casts"] == 2
 
     # Verify prompt formatting and prefix/suffix wrapping + left-padding.
     assert calls["pairs_seen"] == [
