@@ -154,6 +154,19 @@ def record_upload(store: Store, upload: Upload) -> None:
         )
 
 
+def has_upload_record(store: Store, file_name: str) -> bool:
+    return _exists(_tables(store), "SELECT 1 FROM uploads WHERE file_name = ?", file_name)
+
+
+def discard_upload(store: Store, file_name: str) -> None:
+    """Forgets one upload that was never accepted. The caller then removes its file."""
+    with store.writing() as db:
+        db.execute(
+            "DELETE FROM uploads WHERE kind = ? AND file_name = ? AND NOT accepted",
+            (UploadKind.document, file_name),
+        )
+
+
 def _has_uploads(db: sqlite3.Connection, kind: UploadKind, owner_id: str) -> bool:
     return _exists(db, "SELECT 1 FROM uploads WHERE kind = ? AND owner_id = ?", kind, owner_id)
 
