@@ -136,6 +136,9 @@ class InsufficientData(TarotModel):
     kind: Literal["insufficient_data"] = "insufficient_data"
     label: Literal["Insufficient data"] = "Insufficient data"
     reason: NonEmpty
+    held: tuple[NonEmpty, ...] = Field(
+        default=(), description="Clauses of this domain not drawn because their status is not ok"
+    )
 
 
 class ClauseCard(TarotModel):
@@ -145,6 +148,9 @@ class ClauseCard(TarotModel):
     clause_id: NonEmpty
     clause_type: ClauseType
     worse_than_benchmark: StrictBool
+    held: tuple[NonEmpty, ...] = Field(
+        default=(), description="Clauses of this domain not drawn because their status is not ok"
+    )
 
 
 class FutureCard(TarotModel):
@@ -177,4 +183,7 @@ class Spread(TarotModel):
     control: Annotated[ClauseCard | InsufficientData, Field(discriminator="kind")]
     future: Annotated[FutureCard | InsufficientData, Field(discriminator="kind")]
     patterns: tuple[NonEmpty, ...] = Field(description="Matched risk patterns. Not in any score")
+    not_checked: tuple[NonEmpty, ...] = Field(
+        description="Clauses that no pattern was tested on, so their risk is unknown"
+    )
     future_rules_version: NonEmpty

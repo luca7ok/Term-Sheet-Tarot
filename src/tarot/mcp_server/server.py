@@ -800,19 +800,24 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         runway_months: RunwayMonths | None = None,
     ) -> SpreadResult:
         """Draw the Economics, Control and Future cards from the clauses, patterns and
-        down_round_share forecast of the run. A position without a scored clause or a forecast
-        is "Insufficient data". The Future card adds runway_months, from forecast_runway, only
-        when company_id has 12 or more months of KPIs; otherwise it says it is market-only."""
+        down_round_share forecast of the run. Call forecast_market for down_round_share with a
+        horizon of 4 or more in this run first. A position without a scored clause or a forecast
+        is "Insufficient data", and each position lists in held the clauses of its domain that
+        were not drawn because their status is not ok. The Future card adds runway_months, from
+        forecast_runway, only when company_id has 12 or more months of KPIs; otherwise it says it
+        is market-only."""
         d = deps()
         run = _open_run(d, document_id, run_id)
         kpi = get_kpi_series(d.store, company_id) if company_id is not None else None
+        graph = _graph(run)
         try:
             spread = draw_spread(
                 [_scored_clause(run, clause_id) for clause_id in _newest_extraction(run)],
-                [pattern.id for pattern in _graph(run).patterns],
+                [pattern.id for pattern in graph.patterns],
                 _run_forecast(run),
                 kpi_months=None if kpi is None else len(kpi.months),
                 runway_months=runway_months,
+                not_checked=graph.not_checked,
             )
         except ValueError as error:
             raise ToolError(str(error)) from error

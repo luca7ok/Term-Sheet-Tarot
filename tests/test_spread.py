@@ -178,6 +178,7 @@ def test_a_position_with_no_scored_clause_is_insufficient_data_without_a_card():
         "kind": "insufficient_data",
         "label": "Insufficient data",
         "reason": "no scored economics clause: d/liquidation_preference/1 is missing_evidence",
+        "held": ("d/liquidation_preference/1",),
     }
     assert result.control.clause_id == "d/board_composition/1"
 
@@ -203,6 +204,39 @@ def test_conflicting_and_unreviewed_clauses_are_never_drawn():
         " d/liquidation_preference/1 is conflict_detected"
     )
     assert (result.control.clause_id, result.control.score) == ("d/drag_along/1", 0)
+
+
+def test_a_card_lists_the_clauses_of_its_domain_that_were_held_back():
+    clauses = [
+        scored(LP, status=Status.conflict_detected),
+        scored(AD, 10),
+        scored(LP, status=Status.needs_review, number=2),
+        scored(BC, 40),
+        scored(DA, 90, status=Status.missing_evidence),
+        scored(PP, 30),
+    ]
+    spreads = {spread(*order).model_dump_json() for order in permutations(clauses)}
+    assert len(spreads) == 1
+    result = spread(*clauses)
+    assert (result.economics.clause_id, result.economics.held) == (
+        "d/anti_dilution/1",
+        ("d/liquidation_preference/1", "d/liquidation_preference/2"),
+    )
+    assert (result.control.clause_id, result.control.held) == (
+        "d/board_composition/1",
+        ("d/drag_along/1",),
+    )
+
+
+def test_a_card_without_held_clauses_lists_none_and_never_the_drawn_one():
+    result = spread(scored(LP, 70), scored(AD, 20), scored(BC, 40))
+    assert result.economics.held == result.control.held == ()
+
+
+def test_clauses_that_no_pattern_was_tested_on_are_listed_beside_the_patterns():
+    result = draw_spread([], ["high_multiple"], None, not_checked=["c3", "c1"])
+    assert (result.patterns, result.not_checked) == (("high_multiple",), ("c1", "c3"))
+    assert draw_spread([], [], None).not_checked == ()
 
 
 @pytest.mark.parametrize(

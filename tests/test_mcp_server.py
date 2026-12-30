@@ -954,6 +954,7 @@ def test_draw_spread_draws_three_cards_from_the_run(tmp_path):
         "clause_id": "c1",
         "clause_type": "liquidation_preference",
         "worse_than_benchmark": True,
+        "held": [],
     }
     assert (spread["control"]["clause_id"], spread["control"]["score"]) == ("c4", 50)
     assert spread["control"]["card"] == {"suit": "swords", "rank": 5, "orientation": "reversed"}
@@ -966,6 +967,7 @@ def test_draw_spread_draws_three_cards_from_the_run(tmp_path):
         "full_ratchet_no_pay_to_play",
         "investor_board_control",
     ]
+    assert spread["not_checked"] == ["c1"]
     record = traces.read("r1", deps.runs)[-1]
     assert (record.step, record.status, record.input) == (
         "draw_spread",
@@ -1053,6 +1055,7 @@ def test_without_a_4_quarter_down_round_forecast_the_future_is_insufficient_data
         "kind": "insufficient_data",
         "label": "Insufficient data",
         "reason": reason,
+        "held": [],
     }
     assert spread["economics"]["kind"] == spread["control"]["kind"] == "card"
 
@@ -1100,7 +1103,10 @@ def test_held_clauses_of_the_run_are_never_drawn(tmp_path):
     assert spread["economics"]["reason"] == (
         "no scored economics clause: c1 is needs_review; c2 is missing_evidence"
     )
+    assert spread["economics"]["held"] == ["c1", "c2"]
     assert (spread["control"]["clause_id"], spread["control"]["score"]) == ("c4", 5)
+    assert spread["control"]["held"] == ["c3"]
+    assert spread["not_checked"] == ["c1", "c2", "c3"]
 
 
 def test_drawing_calls_no_model_and_gives_the_same_spread_every_time(tmp_path):

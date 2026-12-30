@@ -114,11 +114,12 @@ def _clause_card(domain: Domain, clauses: list[ScoredClause]) -> ClauseCard | In
     order = POSITIONS[domain]
     own = [clause for clause in clauses if clause.clause_type in order]
     candidates = [(clause, clause.result) for clause in own if clause.result is not None]
+    held = tuple(sorted(clause.clause_id for clause in own if clause.result is None))
     if not own:
         return InsufficientData(reason=f"no {domain} clause was found")
     if not candidates:
-        held = "; ".join(sorted(f"{clause.clause_id} is {clause.status}" for clause in own))
-        return InsufficientData(reason=f"no scored {domain} clause: {held}")
+        statuses = "; ".join(sorted(f"{clause.clause_id} is {clause.status}" for clause in own))
+        return InsufficientData(reason=f"no scored {domain} clause: {statuses}", held=held)
     clause, result = min(
         candidates,
         key=lambda item: (-item[1].score, order.index(item[0].clause_type), item[0].clause_id),
@@ -129,6 +130,7 @@ def _clause_card(domain: Domain, clauses: list[ScoredClause]) -> ClauseCard | In
         clause_id=clause.clause_id,
         clause_type=clause.clause_type,
         worse_than_benchmark=result.worse_than_benchmark,
+        held=held,
     )
 
 
@@ -138,6 +140,7 @@ def draw_spread(
     forecast: QuantileForecast | None,
     kpi_months: int | None = None,
     runway_months: RunwayMonths | None = None,
+    not_checked: Iterable[str] = (),
 ) -> Spread:
     if runway_months is not None and (kpi_months is None or kpi_months < FUTURE.min_kpi_months):
         had = "no KPI sheet" if kpi_months is None else f"{kpi_months} months"
@@ -150,5 +153,6 @@ def draw_spread(
         control=_clause_card(Domain.control, scored),
         future=_future(forecast, kpi_months, runway_months),
         patterns=tuple(sorted(set(patterns))),
+        not_checked=tuple(sorted(set(not_checked))),
         future_rules_version=FUTURE.version,
     )
