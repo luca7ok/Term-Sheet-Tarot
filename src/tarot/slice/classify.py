@@ -29,8 +29,12 @@ _SCHEMA: dict[str, Any] = {
     "required": ["instrument", "confidence", "quote"],
     "additionalProperties": False,
 }
-_SAFE = r"\b(?:SAFE|Safe)s?\b|(?i:\bsimple agreement for future equity\b)"
-_NOTE = r"(?i:\b(?:convertible|promissory)\s+notes?\b|\bnotes?\b(?!\s*:))"
+_SAFE = (
+    r"\b(?:SAFE|Safe)s?\b(?!\s+(?i:harbou?rs?)\b)"
+    r"|(?i:\bsimple\s+agreement\s+for\s+future\s+equity\b)"
+)
+_NOTE = r"(?i:\bnotes?\b)"
+_OTHER_INSTRUMENT = r"(?i:\bwarrants?\b|\bdebentures?\b|\bconvertible\s+loans?\b)"
 _NAMES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.priced_round: re.compile(
         r"(?i:\bpreferred\b)|\b(?:[Ss]eries|SERIES) (?:Seed|SEED|[A-Z]{1,2}\d*)\b"
@@ -39,15 +43,26 @@ _NAMES: dict[InstrumentType, re.Pattern[str]] = {
     InstrumentType.unsupported: re.compile(r"\S"),
 }
 _OTHER_TYPES: dict[InstrumentType, re.Pattern[str]] = {
-    InstrumentType.priced_round: re.compile(f"{_SAFE}|{_NOTE}"),
-    InstrumentType.safe: re.compile(_NOTE),
+    InstrumentType.priced_round: re.compile(f"{_SAFE}|{_NOTE}|{_OTHER_INSTRUMENT}"),
+    InstrumentType.safe: re.compile(f"{_NOTE}|{_OTHER_INSTRUMENT}"),
     InstrumentType.unsupported: re.compile(r"(?!)"),
 }
+_DRAFTING_LABEL = re.compile(r"(?:\A\s*|(?<=\())Notes?:", re.IGNORECASE)
 _ABBREVIATION = re.compile(
-    r"\b(?:Inc|Corp|Co|Ltd|LLC|L\.L\.C|LP|L\.P|No|Nos|Sec|Art|U\.S|e\.g|i\.e|etc|vs)\."
+    r"\b(?:Inc|Corp|Co|Ltd|LLC|L\.L\.C|LP|L\.P|No|Nos|Sec|Art|U\.S|e\.g|i\.e|etc|vs"
+    r"|Dr|Mr|Mrs|Ms|Messrs|Jr|Sr|St)\.",
+    re.IGNORECASE,
 )
-_SENTENCE_START = re.compile(r".*(?:[.!?;]\s|\n)", re.DOTALL)
-_SENTENCE_END = re.compile(r"[.!?;](?:\s|$)|\n")
+_NEW_BLOCK = re.compile(
+    r"[ \t]*(?:$|[-*\u2022\u00b7][ \t]|\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,4})[.)][ \t]"
+    r"|(?:Section|SECTION|Article|ARTICLE)[ \t]+[\dIVXLC]+(?:\.\d+)*\.?(?:[ \t]+[A-Z]|[ \t]*$)"
+    r"|(?!(?i:notes?:))[A-Z][\w'&/,-]*(?:[ \t]+[\w'&/,()-]+){0,3}:(?:\s|$))"
+)
+_ENDS_A_BLOCK = re.compile(r"[.!?:;][ \t]*$")
+_HEADING = re.compile(r"[^a-z]*[A-Z][^a-z]*")
+_BREAK = "\x00"
+_SENTENCE_START = re.compile(rf".*(?:[.!?;]\s|{_BREAK})", re.DOTALL)
+_SENTENCE_END = re.compile(rf"[.!?;](?:\s|$)|{_BREAK}")
 
 
 class _Reply(TarotModel):
@@ -56,11 +71,23 @@ class _Reply(TarotModel):
     quote: str
 
 
+def _segmented(block: str) -> str:
+    masked = _ABBREVIATION.sub(lambda m: m[0].replace(".", "_"), block.replace(_BREAK, " "))
+    lines = masked.split("\n")
+    joined = lines[0]
+    for line, after in zip(lines, lines[1:], strict=False):
+        is_heading = _HEADING.fullmatch(line) is not None and re.search(r"[a-z]", after)
+        ends = _ENDS_A_BLOCK.search(line) or is_heading or _NEW_BLOCK.match(after)
+        joined += (_BREAK if ends else " ") + after
+    return joined
+
+
 def _sentence(block: str, start: int, stop: int) -> str:
-    masked = _ABBREVIATION.sub(lambda m: m[0].replace(".", "_"), block)
-    opening = _SENTENCE_START.match(masked[:start])
-    closing = _SENTENCE_END.search(masked, stop)
-    return block[opening.end() if opening else 0 : closing.start() if closing else len(block)]
+    segmented = _segmented(block)
+    opening = _SENTENCE_START.match(segmented[:start])
+    closing = _SENTENCE_END.search(segmented, stop)
+    sentence = block[opening.end() if opening else 0 : closing.start() if closing else len(block)]
+    return _DRAFTING_LABEL.sub("", sentence)
 
 
 def _check(raw: str, document_text: str, window: Span) -> Classification | str:

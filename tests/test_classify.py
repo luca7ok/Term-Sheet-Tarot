@@ -4,7 +4,8 @@ import pytest
 from pydantic import ValidationError
 from test_deal import Chunk, model
 
-from tarot.schemas import Span, Status
+from tarot.ingest.parse import parse_file
+from tarot.schemas import DocumentSource, Span, Status
 from tarot.schemas.extraction import Evidence
 from tarot.schemas.instrument import Classification, InstrumentType
 from tarot.slice.classify import classify
@@ -356,8 +357,9 @@ def test_the_word_series_without_a_series_name_is_not_a_priced_round(quote):
     "text",
     [
         "Securities: Series A Preferred Stock (Note: the price is set at closing).\n",
-        "Securities: Series A Preferred Stock Amount Raised: $5,000,000 Conversion of "
-        "outstanding notes: none\n",
+        "Securities: Series A Preferred Stock. Note: the price is set at closing.\n",
+        "Securities: Series A Preferred Stock\nAmount Raised: $5,000,000\n"
+        "Conversion of outstanding notes: none\n",
     ],
 )
 def test_a_note_label_beside_a_priced_round_is_not_a_convertible_note(text):
@@ -373,9 +375,190 @@ def test_a_note_label_beside_a_priced_round_is_not_a_convertible_note(text):
         "Security: Promissory Notes: convert into Series A Preferred Stock.\n",
         "Securities: Series A Preferred Stock Amount Raised: $5,000,000, including $1,000,000 "
         "from the conversion of outstanding notes\n",
+        "Securities: Series A Preferred Stock Amount Raised: $5,000,000 Conversion of "
+        "outstanding notes: none\n",
+        "Secured Note: converts into Series A Preferred Stock.\n",
+        "Series A Preferred Stock (Secured Notes: convert at closing).\n",
     ],
 )
 def test_a_convertible_note_followed_by_a_colon_is_still_a_note(text):
     found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
 
     assert found.status is Status.needs_review
+
+
+A = "Series A Preferred Stock"
+WRAPPED_NOTE = (
+    "This Note, issued by the Company to the Holder, converts at the next financing into\n"
+    "shares of Series A Preferred Stock of the Company.\n"
+)
+WRAPPED_SAFE = (
+    "On the initial closing of such Equity Financing, this Safe will automatically convert into\n"
+    "the number of shares of Standard Preferred Stock equal to the Purchase Amount.\n"
+)
+WRAPPED_CAPS = "THIS NOTE IS ISSUED BY THE COMPANY AND CONVERTS INTO\nSERIES A PREFERRED STOCK.\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        (WRAPPED_NOTE, A),
+        (WRAPPED_SAFE, "Standard Preferred Stock"),
+        (WRAPPED_CAPS, "SERIES A PREFERRED STOCK"),
+        ("This Note converts into\n  Series A Preferred Stock.\n", A),
+        ("This Note converts, at closing,\nCompany Series A Preferred Stock.\n", A),
+        ("This Note converts as set out in\nSection 4.2 into Series A Preferred Stock.\n", A),
+        ("The Secured\nNote: converts into Series A Preferred Stock.\n", A),
+        ("This Note converts into\nSeries A Preferred Stock as follows: at closing.\n", A),
+        ("This Note\x00converts into Series A Preferred Stock.\n", A),
+    ],
+)
+def test_a_line_wrap_inside_a_paragraph_does_not_end_the_sentence(text, quote):
+    found, _ = run(text, reply("priced_round", quote))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the sentence that holds the quote names another type",
+    )
+
+
+def test_a_parsed_html_safe_with_wrapped_lines_is_not_a_priced_round(tmp_path):
+    path = tmp_path / "safe.html"
+    path.write_text(
+        "<html><body><p>SAFE</p><p>If there is an Equity Financing before the termination of "
+        "this Safe, on the initial\nclosing of such Equity Financing, this Safe will "
+        "automatically convert into the\nnumber of shares of Standard Preferred Stock equal "
+        "to the Purchase Amount divided\nby the Conversion Price.</p></body></html>"
+    )
+    text = parse_file(path, "d", DocumentSource.UPLOAD).text
+    assert "convert into the\nnumber" in text
+
+    found, _ = run(text, reply("priced_round", "Standard Preferred Stock"))
+
+    assert found.status is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "\n\nThis Note converts at closing.",
+        "\nConversion of Notes: every note converts at closing.",
+        "\n- every convertible note converts at closing",
+        "\n\u2022 every convertible note converts at closing",
+        "\n(a) every convertible note converts at closing",
+        "\n2. every convertible note converts at closing",
+        "\nSection 2 Notes. Every note converts at closing.",
+        "\nARTICLE V CONVERTIBLE NOTES",
+    ],
+)
+def test_a_new_block_on_the_next_line_ends_the_sentence(other):
+    text = f"TERM SHEET\nSale of {A} at $1.25 per share{other}\n"
+
+    found, _ = run(text, reply("priced_round", A))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "Every convertible note converts at closing.\n",
+        "Conversion of notes:\n",
+        "CONVERTIBLE NOTE CONVERSION\n",
+        "Every convertible note converts at closing!\n",
+    ],
+)
+def test_a_line_that_ends_a_block_ends_the_sentence(before):
+    found, _ = run(f"{before}Sale of {A} at $1.25 per share.\n", reply("priced_round", A))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "ACME ROBOTICS, INC. AND",
+        "ACME CORP. AND",
+        "Dr. Jane Roe and",
+        "Mr. John Roe and",
+        "Mrs. Jane Roe and",
+        "Ms. Jane Roe and",
+        "Messrs. Roe and",
+        "John Roe Jr. and",
+        "John Roe Sr. and",
+        "St. Jude Holdings and",
+    ],
+)
+def test_an_abbreviation_in_any_case_does_not_end_the_sentence(words):
+    text = f"This Note is issued to {words} converts into {A}.\n"
+
+    found, _ = run(text, reply("priced_round", A))
+
+    assert found.status is Status.needs_review
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"This Warrant entitles the holder to purchase {A}.\n",
+        f"The warrants of the Company may be exercised for {A}.\n",
+        f"This Convertible Debenture converts into {A}.\n",
+        f"The debentures convert into {A}.\n",
+        f"The convertible loan converts into {A}.\n",
+        f"The Convertible Loans convert into {A}.\n",
+    ],
+)
+def test_a_warrant_debenture_or_convertible_loan_is_not_a_priced_round(text):
+    found, _ = run(text, reply("priced_round", A))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the sentence that holds the quote names another type",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This SAFE replaces the Warrant issued last year.\n",
+        "This SAFE replaces the convertible loan.\n",
+        "This SAFE replaces the Debenture.\n",
+    ],
+)
+def test_a_safe_that_names_another_instrument_needs_review(text):
+    found, _ = run(text, reply("safe", "This SAFE"))
+
+    assert found.status is Status.needs_review
+
+
+def test_a_loan_that_does_not_convert_is_not_another_instrument():
+    text = f"Sale of {A}, while the bank loan stays outstanding.\n"
+
+    found, _ = run(text, reply("priced_round", A))
+
+    assert found.status is Status.ok
+
+
+def test_the_safe_name_may_wrap_over_lines():
+    text = "THIS SIMPLE AGREEMENT FOR FUTURE\nEQUITY is made by the Company.\n"
+
+    found, _ = run(text, reply("safe", "SIMPLE AGREEMENT FOR FUTURE\nEQUITY"))
+
+    assert (found.status, found.instrument) == (Status.ok, InstrumentType.safe)
+
+
+NOT_NAMED = "the quote does not name this type"
+
+
+@pytest.mark.parametrize("quote", ["Safe Harbor", "SAFE HARBOR", "Safe Harbour"])
+def test_a_safe_harbor_does_not_name_a_safe(quote):
+    text = f"Sale of {A}.\n{quote}. Forward-looking statements.\n"
+
+    found, _ = run(text, reply("safe", quote))
+    priced, _ = run(f"Sale of {A} under the {quote} rule.\n", reply("priced_round", A))
+
+    assert (found.status, found.reason) == (
+        Status.needs_review,
+        "the quote does not name this type",
+    )
+    assert priced.status is Status.ok
