@@ -30,9 +30,9 @@ function baseClause(overrides: Partial<ClauseReading["clause"]> = {}): ClauseRea
     spans: [{ ...spanA, chunk_id: "c1" }],
     attributes: { multiple: 1, participating: false, seniority: "senior_to_common" },
     evidence: {
-      multiple: { quote: "one times", span: spanA },
-      participating: { quote: "non-part.", span: spanA },
-      seniority: { quote: "senior to", span: spanA },
+      multiple: { quote: "one times", span: { start: 0, end: 9 } },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
+      seniority: { quote: "senior to common stock", span: { start: 22, end: 44 } },
     },
     conflicts: [],
     user_supplied: [],
@@ -85,23 +85,50 @@ function emptyDeal(missing: DealTerms["missing"] = [], overrides: Partial<DealTe
     "shares_purchased",
     "fully_diluted_shares",
   ];
+  const statedByName: Record<
+    DealTerms["missing"][number],
+    { value: string; currency: string | null; quote: string }
+  > = {
+    company_name: { value: "Acme Inc.", currency: null, quote: "Acme Inc." },
+    round: { value: "Series A", currency: null, quote: "Series A financing" },
+    series: { value: "Series A Preferred", currency: null, quote: "Series A Preferred Stock" },
+    invested: { value: "2000000", currency: "USD", quote: "$2,000,000 invested" },
+    pre_money: { value: "8000000", currency: "USD", quote: "$8,000,000 pre-money" },
+    post_money: { value: "10000000", currency: "USD", quote: "$10,000,000 post-money" },
+    share_price: { value: "1.00", currency: "USD", quote: "$1.00 per share" },
+    shares_purchased: { value: "2000000", currency: null, quote: "2,000,000 shares purchased" },
+    fully_diluted_shares: {
+      value: "10000000",
+      currency: null,
+      quote: "10,000,000 fully diluted shares",
+    },
+  };
   const terms = Object.fromEntries(
-    names.map((name) => [
-      name,
-      missing.includes(name)
-        ? { status: "missing_evidence", stated: null, candidates: [], user_supplied: false, user_confirmed: false }
-        : {
-            status: "ok",
-            stated: {
-              value: name === "invested" ? "2000000" : "Acme",
-              currency: name === "invested" ? "USD" : null,
-              evidence: { quote: "Acme", span: { start: 0, end: 4 } },
+    names.map((name) => {
+      const sample = statedByName[name];
+      return [
+        name,
+        missing.includes(name)
+          ? {
+              status: "missing_evidence",
+              stated: null,
+              candidates: [],
+              user_supplied: false,
+              user_confirmed: false,
+            }
+          : {
+              status: "ok",
+              stated: {
+                value: sample.value,
+                currency: sample.currency,
+                evidence: { quote: sample.quote, span: { start: 0, end: sample.quote.length } },
+              },
+              candidates: [],
+              user_supplied: false,
+              user_confirmed: false,
             },
-            candidates: [],
-            user_supplied: false,
-            user_confirmed: false,
-          },
-    ]),
+      ];
+    }),
   ) as DealTerms["terms"];
   return {
     document_id: "d1",
@@ -119,7 +146,7 @@ function conflictResult(): UploadResult {
   const clause = baseClause({
     status: "conflict_detected",
     attributes: { multiple: null, participating: false },
-    evidence: { participating: { quote: "and no mo", span: spanA } },
+    evidence: { participating: { quote: "and no more", span: { start: 10, end: 21 } } },
     conflicts: [{ attribute: "multiple", pairs: [[1, spanA], [2, spanB]] }],
     to_review: [],
   });
@@ -191,7 +218,7 @@ test("OCR doubt shows both readings and the page image", () => {
     attributes: { multiple: 1, participating: false },
     evidence: {
       multiple: { quote: "one times", span: spanA },
-      participating: { quote: "non-part.", span: spanA },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
     },
     to_review: ["multiple"],
   });
@@ -230,7 +257,7 @@ test("no page image: the form still works and says the image is not available", 
     attributes: { multiple: 1, participating: false },
     evidence: {
       multiple: { quote: "one times", span: spanA },
-      participating: { quote: "non-part.", span: spanA },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
     },
     to_review: ["multiple"],
   });
@@ -270,7 +297,7 @@ test("image load failure falls back to saying the image is not available", () =>
     attributes: { multiple: 1, participating: false },
     evidence: {
       multiple: { quote: "one times", span: spanA },
-      participating: { quote: "non-part.", span: spanA },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
     },
     to_review: ["multiple"],
   });
@@ -312,6 +339,7 @@ test("skipping everything still gives a reading, with the gaps stated", async ()
 
 test.each([
   ["abc", "Enter a positive number"],
+  ["0x10", "Enter a positive number"],
   ["-2", "Enter a positive number"],
   ["0", "Enter a positive number"],
 ])("wrong clause number %s is refused beside its field and nothing is saved", async (bad, message) => {
@@ -457,8 +485,8 @@ test("after saving, Upload shows the new score and which values came from the us
     attributes: { multiple: 2, participating: false, seniority: "senior_to_common" },
     evidence: {
       multiple: { quote: "two times", span: spanB },
-      participating: { quote: "and no mo", span: spanA },
-      seniority: { quote: "senior to", span: spanA },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
+      seniority: { quote: "senior to common stock", span: { start: 22, end: 44 } },
     },
     user_confirmed: ["multiple"],
     user_supplied: ["series"],
@@ -501,7 +529,7 @@ test("after saving, Upload shows the new score and which values came from the us
         deal_terms: [],
       });
       return new Response(
-        JSON.stringify({ result: savedResult, deal: emptyDeal([]), warnings: [] }),
+        JSON.stringify({ result: savedResult, deal: emptyDeal([]), deal_doubts: [], warnings: [] }),
         { status: 200 },
       );
     }
@@ -530,7 +558,7 @@ test("after saving, Upload shows the new score and which values came from the us
 test("RiskTable marks user-supplied, user-confirmed, and user-left-out values", () => {
   const clause = baseClause({
     attributes: { multiple: 2, participating: false, seniority: null },
-    evidence: { participating: { quote: "non-part.", span: spanA } },
+    evidence: { participating: { quote: "and no more", span: { start: 10, end: 21 } } },
     user_supplied: ["multiple"],
     user_confirmed: ["participating"],
     user_left_out: ["seniority"],
@@ -543,4 +571,227 @@ test("RiskTable marks user-supplied, user-confirmed, and user-left-out values", 
   const row = screen.getByRole("row", { name: /liquidation preference/ });
   expect(row.textContent).toContain("multiple: 2 (supplied by you)");
   expect(row.textContent).toContain("participating: false (confirmed by you)");
+});
+
+test("list-valued conflict submits string[] and toggling checkboxes clears the radio", async () => {
+  const fetch = vi.fn(async () => new Response(JSON.stringify({ result: okResult(), deal: null, deal_doubts: [], warnings: [] }), { status: 200 }));
+  vi.stubGlobal("fetch", fetch);
+  const dragClause: ClauseReading["clause"] = {
+    document_id: "d1",
+    clause_id: "da-1",
+    clause_type: "drag_along",
+    series: "Series A",
+    status: "conflict_detected",
+    spans: [{ ...spanA, chunk_id: "c1" }],
+    attributes: { trigger_holders: null, founder_carve_outs: false },
+    evidence: { founder_carve_outs: { quote: "no founder carve-outs", span: { start: 0, end: 21 } } },
+    conflicts: [
+      {
+        attribute: "trigger_holders",
+        pairs: [
+          [["board"], { start: 22, end: 27 }],
+          [["board", "preferred_majority"], { start: 30, end: 60 }],
+        ],
+      },
+    ],
+    to_review: [],
+    user_supplied: [],
+    user_confirmed: [],
+    user_left_out: [],
+  };
+  const dragResult = okResult({
+    clause: dragClause,
+    status: "conflict_detected",
+    conflict_quotes: [
+      [{ start: 22, end: 27 }, "board"],
+      [{ start: 30, end: 60 }, "board and preferred majority"],
+    ],
+    sheet: null,
+    notes: [],
+  });
+
+  render(
+    <ConfirmForm
+      runId="r1"
+      result={dragResult}
+      deal={null}
+      ocrDoubts={[]}
+      onSaved={vi.fn()}
+      onSkip={vi.fn()}
+    />,
+  );
+
+  const group = screen.getByRole("group", { name: /trigger holders/i });
+  const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
+  await userEvent.click(radios[1]);
+  await userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+
+  const firstBody = JSON.parse(String((fetch.mock.calls as unknown as [[string, RequestInit]])[0][1].body));
+  expect(firstBody.clauses).toEqual([
+    { clause_id: "da-1", attribute: "trigger_holders", value: ["board", "preferred_majority"] },
+  ]);
+
+  // Toggling a checkbox unchecks the radio selection.
+  await userEvent.click(within(group).getByLabelText("common majority"));
+  expect(radios[1].checked).toBe(false);
+});
+
+test("clearing a selected conflict radio lets the user skip that field", async () => {
+  const onSkip = vi.fn();
+  render(
+    <ConfirmForm
+      runId="r1"
+      result={conflictResult()}
+      deal={null}
+      ocrDoubts={[]}
+      onSaved={vi.fn()}
+      onSkip={onSkip}
+    />,
+  );
+
+  const group = screen.getByRole("group", { name: /multiple/i });
+  const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
+  await userEvent.click(radios[0]);
+  expect(radios[0].checked).toBe(true);
+  await userEvent.click(within(group).getByRole("button", { name: "Clear choice (skip)" }));
+  expect(radios[0].checked).toBe(false);
+  await userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+  expect(onSkip).toHaveBeenCalledTimes(1);
+});
+
+test("deal valuation conflict renders side by side and single-candidate quote is shown", () => {
+  const base = emptyDeal(["pre_money", "invested", "post_money"]);
+  const deal: DealTerms = {
+    ...base,
+    conflict: {
+      pre_money: "8000000",
+      invested: "2000000",
+      stated_post_money: "12000000",
+      computed_post_money: "10000000",
+    },
+    terms: {
+      ...base.terms,
+      invested: {
+        status: "needs_review",
+        stated: null,
+        candidates: [
+          {
+            value: "2000000",
+            currency: "USD",
+            evidence: { quote: "invested $2,000,000", span: { start: 0, end: 19 } },
+          },
+        ],
+        user_supplied: false,
+        user_confirmed: false,
+      },
+    },
+  };
+
+  render(
+    <ConfirmForm
+      runId="r1"
+      result={okResult()}
+      deal={deal}
+      ocrDoubts={[]}
+      onSaved={vi.fn()}
+      onSkip={vi.fn()}
+    />,
+  );
+
+  const banner = screen.getByRole("alert").textContent;
+  expect(banner).toContain("8000000");
+  expect(banner).toContain("10000000");
+  expect(banner).toContain("12000000");
+  expect(screen.getByText(/invested \$2,000,000/)).toBeTruthy();
+});
+
+test("orphan deal OCR doubt for shares uses share validation and skip hint", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const doubt: OcrDoubt = {
+    scope: "deal",
+    clause_id: null,
+    attribute: "shares_purchased",
+    page: 1,
+    first: "100000",
+    second: "1000000",
+    comparison: "differ",
+    reason: null,
+    candidates: [],
+    image_url: null,
+  };
+
+  render(
+    <ConfirmForm
+      runId="r1"
+      result={okResult()}
+      deal={emptyDeal([])}
+      ocrDoubts={[doubt]}
+      onSaved={vi.fn()}
+      onSkip={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByText("If skipped, this value stays marked as not stated.")).toBeTruthy();
+  const input = screen.getByLabelText("Shares purchased");
+  await userEvent.type(input, "12.5");
+  await userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toMatch(/whole number of shares above zero/i);
+});
+
+test("Upload clears resolved deal OCR doubts, hides form, and displays warnings", async () => {
+  const dealDoubt: OcrDoubt = {
+    scope: "deal",
+    clause_id: null,
+    attribute: "invested",
+    page: 1,
+    first: "2000000",
+    second: "3000000",
+    comparison: "differ",
+    reason: null,
+    candidates: [],
+    image_url: null,
+  };
+  const fetch = vi.fn(async (url: RequestInfo | URL) => {
+    const path = String(url);
+    if (path === "/api/uploads") return new Response(JSON.stringify({ run_id: "r1" }), { status: 202 });
+    if (path === "/api/runs/r1") {
+      return new Response(
+        JSON.stringify({ run_id: "r1", state: "done", steps: [], result: okResult() }),
+        { status: 200 },
+      );
+    }
+    if (path === "/api/runs/r1/deal-terms") {
+      return new Response(
+        JSON.stringify({ deal: emptyDeal(["invested"]), ocr_doubts: [dealDoubt] }),
+        { status: 200 },
+      );
+    }
+    if (path === "/api/runs/r1/confirm") {
+      return new Response(
+        JSON.stringify({
+          result: okResult(),
+          deal: emptyDeal([]),
+          deal_doubts: [],
+          warnings: ["multiple contradicts clause 'lp-2'"],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("unexpected", { status: 500 });
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(<Upload />);
+  await userEvent.upload(screen.getByLabelText("Term sheet file"), new File(["text"], "sheet.txt"));
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+
+  const input = await screen.findByLabelText("Invested amount");
+  await userEvent.type(input, "2000000");
+  await userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+
+  await waitFor(() => expect(screen.queryByRole("form", { name: /Missing and doubtful/ })).toBeNull());
+  expect(screen.getByRole("alert").textContent).toContain("multiple contradicts clause 'lp-2'");
 });

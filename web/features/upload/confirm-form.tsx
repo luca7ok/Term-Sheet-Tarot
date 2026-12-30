@@ -35,7 +35,7 @@ interface ConflictOption {
   valueLabel: string;
   quote: string;
   span: Span | null;
-  rawValue: boolean | number | string;
+  rawValue: boolean | number | string | string[];
 }
 
 interface FieldItem {
@@ -50,6 +50,7 @@ interface FieldItem {
   inputType: "positive" | "int" | "boolean" | "text" | "enum" | "multi" | "money" | "shares";
   options?: readonly string[];
   conflictOptions?: readonly ConflictOption[];
+  singleQuote?: { valueLabel: string; quote: string; span: Span | null };
   ocrDoubt?: OcrDoubt;
 }
 
@@ -127,9 +128,39 @@ const words = (name: string) => name.replaceAll("_", " ");
 const cite = (quote: string, span: Span | null) =>
   span ? `“${quote}” [${span.start}–${span.end}]` : `“${quote}”`;
 
+const POSITIVE_DECIMAL_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
 const DEAL_MONEY_RE = /^(?:[A-Z]{3}\s*|[$€£¥]\s*)?\d[\d,]*(?:\.\d+)?(?:\s*(?:k|m|b|thousand|million|billion))?$/i;
 const DEAL_SHARES_RE = /^\d[\d,]*(?:\s*(?:k|m|b|thousand|million|billion))?$/i;
 
+function dealInputType(name: DealTermName): FieldItem["inputType"] {
+  if (MONEY_TERMS.has(name)) return "money";
+  if (SHARE_TERMS.has(name)) return "shares";
+  return "text";
+}
+
+function dealSkipCopy(name: DealTermName): { skipHint: string; gapText: string } {
+  const affectsOwnership = OWNERSHIP_TERMS.has(name);
+  return {
+    skipHint: affectsOwnership
+      ? "If skipped, ownership and payout simulation will be left out."
+      : "If skipped, this value stays marked as not stated.",
+    gapText: `${name}: ${affectsOwnership ? "ownership and payout skipped" : "not stated"}`,
+  };
+}
+
+function clauseSkipCopy(
+  clauseType: string | undefined,
+  attr: string,
+): { skipHint: string; gapText: string } {
+  const required = new Set(clauseType ? (CLAUSE_REQUIRED[clauseType] ?? []) : []);
+  const isReq = required.has(attr);
+  return {
+    skipHint: isReq
+      ? "If skipped, this clause will not be scored."
+      : "If skipped, this detail stays marked as not stated.",
+    gapText: `${words(attr)}: ${isReq ? "clause will not be scored" : "not stated"}`,
+  };
+}
 function clauseInputType(name: string): FieldItem["inputType"] {
   if (POSITIVE_FIELDS.has(name)) return "positive";
   if (INT_FIELDS.has(name)) return "int";
@@ -177,10 +208,10 @@ function buildItems(
         : "If skipped, this detail stays marked as not stated.";
       const options: ConflictOption[] = conflict.pairs.map(([raw, span], idx) => ({
         id: `${idx}`,
-        valueLabel: String(raw),
+        valueLabel: Array.isArray(raw) ? raw.map(words).join(", ") : String(raw),
         quote: quoteFor(reading, span),
         span,
-        rawValue: Array.isArray(raw) ? raw.join(", ") : raw,
+        rawValue: Array.isArray(raw) ? [...raw] : raw,
       }));
       const ocrDoubt = doubtsByKey.get(key);
       if (ocrDoubt) usedDoubts.add(key);
@@ -239,10 +270,7 @@ function buildItems(
     const term = deal?.terms[name];
     const key = `deal:${name}`;
     const label = DEAL_LABELS[name];
-    const affectsOwnership = OWNERSHIP_TERMS.has(name);
-    const skipHint = affectsOwnership
-      ? "If skipped, ownership and payout simulation will be left out."
-      : "If skipped, this value stays marked as not stated.";
+    const { skipHint, gapText } = dealSkipCopy(name);
     const candidates = term?.candidates ?? [];
     const conflictOptions: ConflictOption[] | undefined =
       term && (term.status === "conflict_detected" || candidates.length >= 2)
@@ -254,35 +282,69 @@ function buildItems(
             rawValue: candidate.value,
           }))
         : undefined;
+    const singleCandidate = !conflictOptions && candidates.length === 1 ? candidates[0] : null;
+    const singleQuote =
+      singleCandidate && singleCandidate.evidence
+        ? {
+            valueLabel: singleCandidate.currency
+              ? `${singleCandidate.currency} ${singleCandidate.value}`
+              : singleCandidate.value,
+            quote: singleCandidate.evidence.quote,
+            span: singleCandidate.evidence.span,
+          }
+        : undefined;
     const ocrDoubt = doubtsByKey.get(key);
     if (ocrDoubt) usedDoubts.add(key);
     items.push({
       key,
       label,
       skipHint,
-      gapText: `${name}: ${affectsOwnership ? "ownership and payout skipped" : "not stated"}`,
+      gapText,
       kind: "deal",
       dealName: name,
-      inputType: MONEY_TERMS.has(name) ? "money" : SHARE_TERMS.has(name) ? "shares" : "text",
+      inputType: dealInputType(name),
       conflictOptions,
+      singleQuote,
       ocrDoubt,
     });
   }
 
+  const clauseTypes = new Map(
+    result.readings.map((reading) => [reading.clause.clause_id, reading.clause.clause_type]),
+  );
   for (const [key, doubt] of doubtsByKey) {
     if (usedDoubts.has(key)) continue;
-    items.push({
-      key,
-      label: words(doubt.attribute),
-      skipHint: "If skipped, this doubtful OCR value stays unresolved.",
-      gapText: `${words(doubt.attribute)}: OCR doubt left unresolved`,
-      kind: doubt.scope,
-      clauseId: doubt.clause_id ?? undefined,
-      attribute: doubt.scope === "clause" ? doubt.attribute : undefined,
-      dealName: doubt.scope === "deal" ? (doubt.attribute as DealTermName) : undefined,
-      inputType: doubt.scope === "deal" ? "money" : clauseInputType(doubt.attribute),
-      ocrDoubt: doubt,
-    });
+    if (doubt.scope === "deal") {
+      const name = doubt.attribute as DealTermName;
+      const { skipHint, gapText } = dealSkipCopy(name);
+      items.push({
+        key,
+        label: DEAL_LABELS[name] ?? words(doubt.attribute),
+        skipHint,
+        gapText,
+        kind: "deal",
+        dealName: name,
+        inputType: dealInputType(name),
+        ocrDoubt: doubt,
+      });
+    } else {
+      const { skipHint, gapText } = clauseSkipCopy(
+        doubt.clause_id ? clauseTypes.get(doubt.clause_id) : undefined,
+        doubt.attribute,
+      );
+      items.push({
+        key,
+        label: words(doubt.attribute),
+        skipHint,
+        gapText,
+        kind: "clause",
+        clauseId: doubt.clause_id ?? undefined,
+        attribute: doubt.attribute,
+        inputType: clauseInputType(doubt.attribute),
+        options: ENUM_OPTIONS[doubt.attribute],
+        ocrDoubt: doubt,
+      });
+    }
   }
 
   return items;
@@ -308,7 +370,7 @@ function validateAndParseClause(
   }
   if (item.inputType === "positive") {
     const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
+    if (!POSITIVE_DECIMAL_RE.test(trimmed) || !Number.isFinite(parsed) || parsed <= 0) {
       return { ok: false, error: "Enter a positive number" };
     }
     return { ok: true, value: parsed };
@@ -398,7 +460,7 @@ export function ConfirmForm({
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const items = buildItems(result, deal, ocrDoubts);
-  if (items.length === 0 && !columnMapping) return null;
+  if (items.length === 0 && !deal?.conflict && !columnMapping) return null;
 
   const gaps = items.map((item) => item.gapText);
 
@@ -412,9 +474,17 @@ export function ConfirmForm({
   function setRadioValue(key: string, optionId: string) {
     setSelected((prev) => ({ ...prev, [key]: optionId }));
     setTyped((prev) => ({ ...prev, [key]: "" }));
+    setMulti((prev) => ({ ...prev, [key]: [] }));
+  }
+
+  function clearChoice(key: string) {
+    setSelected((prev) => ({ ...prev, [key]: "" }));
+    setTyped((prev) => ({ ...prev, [key]: "" }));
+    setMulti((prev) => ({ ...prev, [key]: [] }));
   }
 
   function toggleMulti(key: string, option: string) {
+    setSelected((prev) => ({ ...prev, [key]: "" }));
     setMulti((prev) => {
       const current = prev[key] ?? [];
       const next = current.includes(option)
@@ -513,6 +583,24 @@ export function ConfirmForm({
     <form aria-label="Missing and doubtful values" onSubmit={handleSubmit} noValidate>
       <h2>Confirm missing and doubtful values</h2>
       {formError && <p role="alert">{formError}</p>}
+      {deal?.conflict && (
+        <div role="alert">
+          <strong>Valuation mismatch:</strong>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+              gap: "0.75rem",
+            }}
+          >
+            <p>
+              Pre-money ({deal.conflict.pre_money}) + invested ({deal.conflict.invested}) ={" "}
+              {deal.conflict.computed_post_money}
+            </p>
+            <p>Stated post-money: {deal.conflict.stated_post_money}</p>
+          </div>
+        </div>
+      )}
 
       {items.map((item) => {
         const error = fieldErrors[item.key];
@@ -530,31 +618,44 @@ export function ConfirmForm({
                 onBreak={() => setBrokenImages((prev) => ({ ...prev, [item.key]: true }))}
               />
             )}
+            {item.singleQuote && (
+              <p>
+                Document states <strong>{item.singleQuote.valueLabel}</strong>:{" "}
+                {cite(item.singleQuote.quote, item.singleQuote.span)}
+              </p>
+            )}
 
             {item.conflictOptions && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                  gap: "0.75rem",
-                }}
-              >
-                {item.conflictOptions.map((option) => (
-                  <label key={option.id}>
-                    <input
-                      type="radio"
-                      name={item.key}
-                      value={option.id}
-                      checked={(selected[item.key] ?? "") === option.id}
-                      onChange={() => setRadioValue(item.key, option.id)}
-                    />{" "}
-                    <span>
-                      <strong>{option.valueLabel}</strong>
-                      {option.quote && `: ${cite(option.quote, option.span)}`}
-                    </span>
-                  </label>
-                ))}
-              </div>
+              <>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                    gap: "0.75rem",
+                  }}
+                >
+                  {item.conflictOptions.map((option) => (
+                    <label key={option.id}>
+                      <input
+                        type="radio"
+                        name={item.key}
+                        value={option.id}
+                        checked={(selected[item.key] ?? "") === option.id}
+                        onChange={() => setRadioValue(item.key, option.id)}
+                      />{" "}
+                      <span>
+                        <strong>{option.valueLabel}</strong>
+                        {option.quote && `: ${cite(option.quote, option.span)}`}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                {(selected[item.key] ?? "") !== "" && (
+                  <button type="button" onClick={() => clearChoice(item.key)}>
+                    Clear choice (skip)
+                  </button>
+                )}
+              </>
             )}
 
             {item.inputType === "boolean" && !item.conflictOptions && (

@@ -790,3 +790,135 @@ def test_deal_terms_llm_outage_returns_503_without_paths(tmp_path):
     response = client.post(f"/api/runs/{state['run_id']}/deal-terms")
     assert response.status_code == 503
     assert "internal" not in response.json()["detail"]
+
+
+def test_resolved_deal_ocr_doubt_is_cleared_on_confirm(tmp_path):
+    def empty_deal(deps):
+        original = deps.llm.complete_json
+
+        def reply(messages, schema):
+            if "Extract the numbers of the deal" in messages[0]["content"]:
+                return "{}"
+            return original(messages, schema)
+
+        deps.llm.complete_json = reply
+
+    held = []
+    client = make_client(
+        tmp_path, factory=deps_with(tmp_path, lambda d: (empty_deal(d), held.append(d)))
+    )
+    state = read(client, ONE_X)
+    (deps,) = held
+    document_id = state["result"]["document_id"]
+    run_id = state["run_id"]
+    store = Store(tmp_path / "data" / "tarot.db")
+    parsed = store.get(document_id)
+    doubt = OcrReading(
+        attribute="invested",
+        page=1,
+        first="2000000",
+        second="3000000",
+        comparison=Comparison.differ,
+    )
+    traces.append(
+        TraceRecord(
+            run_id=run_id,
+            document_id=document_id,
+            clause_id=None,
+            step="extract_deal_terms",
+            status=Status.missing_evidence,
+            input={
+                "document_id": document_id,
+                "run_id": run_id,
+                "ocr_readings": [doubt.model_dump(mode="json")],
+            },
+            output={
+                "document_id": document_id,
+                "run_id": run_id,
+                "deal": {
+                    "document_id": document_id,
+                    "status": "missing_evidence",
+                    "terms": {
+                        name: {"status": "missing_evidence"}
+                        for name in (
+                            "company_name",
+                            "round",
+                            "series",
+                            "invested",
+                            "pre_money",
+                            "post_money",
+                            "share_price",
+                            "shares_purchased",
+                            "fully_diluted_shares",
+                        )
+                    },
+                    "missing": ["invested"],
+                    "ownership_reason": "the invested amount is not stated",
+                },
+            },
+            created_at=datetime.now(UTC),
+            text_sha256=sha256_hex(parsed.text),
+        ),
+        deps.runs,
+    )
+
+    before = client.post(f"/api/runs/{run_id}/deal-terms")
+    assert before.status_code == 200, before.text
+    assert [d["attribute"] for d in before.json()["ocr_doubts"]] == ["invested"]
+
+    saved = client.post(
+        f"/api/runs/{run_id}/confirm",
+        json={"deal_terms": [{"name": "invested", "value": "2000000", "currency": "USD"}]},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["deal_doubts"] == []
+
+    after = client.post(f"/api/runs/{run_id}/deal-terms")
+    assert after.status_code == 200
+    assert after.json()["ocr_doubts"] == []
+
+
+def test_page_image_rejects_traversal_and_symlink_escape(tmp_path):
+    held = []
+    client = make_client(
+        tmp_path, factory=deps_with(tmp_path, held.append, replies={"one times": BAD_QUOTE_REPLY})
+    )
+    first = read(client, ONE_X)
+    (deps,) = held
+    document_id = first["result"]["document_id"]
+    run_id = first["run_id"]
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"SECRET")
+    store = Store(tmp_path / "data" / "tarot.db")
+    parsed = store.get(document_id)
+    image_name = f"{parsed.document.content_hash}-page-1.png"
+    pages_dir = deps.upload_dir / PAGE_IMAGE_FOLDER
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    (pages_dir / image_name).symlink_to(secret)
+    page = Page(
+        number=1,
+        engine=PageEngine.paddleocr_vl,
+        span=Span(start=0, end=len(parsed.text)),
+        image=image_name,
+    )
+    updated_doc = parsed.document.model_copy(update={"file_type": FileType.PDF, "pages": (page,)})
+    store.db.execute(
+        "UPDATE documents SET document_json = ?, parser_version = ? WHERE document_id = ?",
+        (updated_doc.model_dump_json(), PDF_PARSER_VERSION, document_id),
+    )
+    store.db.commit()
+
+    symlink_resp = client.get(f"/api/runs/{run_id}/pages/1")
+    assert symlink_resp.status_code == 404
+    assert b"SECRET" not in symlink_resp.content
+
+    tampered = json.loads(updated_doc.model_dump_json())
+    tampered["pages"][0]["image"] = "../../secret.png"
+    store.db.execute(
+        "UPDATE documents SET document_json = ? WHERE document_id = ?",
+        (json.dumps(tampered), document_id),
+    )
+    store.db.commit()
+    traversal_resp = client.get(f"/api/runs/{run_id}/pages/1")
+    assert traversal_resp.status_code == 404
+    assert b"SECRET" not in traversal_resp.content

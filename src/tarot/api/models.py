@@ -67,6 +67,7 @@ class ConfirmRequest(TarotModel):
 class ConfirmResponse(TarotModel):
     result: UploadResult
     deal: DealTerms | None = None
+    deal_doubts: tuple[OcrDoubt, ...] = ()
     warnings: tuple[str, ...] = ()
 
 

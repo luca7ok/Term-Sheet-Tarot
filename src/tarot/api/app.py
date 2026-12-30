@@ -47,8 +47,9 @@ from tarot.mcp_server.server import (
     build_server,
     default_deps,
 )
+from tarot.policy import Policy, PolicyResult, PolicyServiceError
 from tarot.retention import DOCUMENT_SUFFIXES, discard_upload, has_upload_record
-from tarot.schemas import RunId, TarotModel, TraceRecord
+from tarot.schemas import RunId, Status, TarotModel, TraceRecord
 from tarot.schemas.deal import DealTermName, DealTerms
 from tarot.schemas.extraction import ExtractedClause, attributes_to_review
 from tarot.schemas.ocr import Comparison, OcrReading
@@ -57,6 +58,9 @@ from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, supply, typed_value
 from tarot.slice.explain import build_fact_sheet, render_template
 from tarot.slice.run import ClauseReading, run_slice
+from tarot.slice.verify import verify_paragraph
+
+_OUTPUT_POLICIES = (Policy.legal_advice, Policy.alarmism)
 
 MAX_UPLOAD_BYTES = 20_000_000
 # the multipart boundaries and headers around the file
@@ -170,7 +174,10 @@ def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
 
 
 def _page_image_path(deps: Deps, document_id: str, page_number: int) -> Path | None:
-    parsed = deps.store.get(document_id)
+    try:
+        parsed = deps.store.get(document_id)
+    except ValidationError:
+        return None
     if parsed is None:
         return None
     page = next((p for p in parsed.document.pages if p.number == page_number), None)
@@ -201,6 +208,7 @@ def _ocr_doubts(
     *,
     scope: Literal["clause", "deal"],
     unresolved: dict[str, set[str]] | None = None,
+    unresolved_deal: set[DealTermName] | None = None,
 ) -> tuple[OcrDoubt, ...]:
     items: list[tuple[str | None, object]] = []
     if scope == "clause":
@@ -224,9 +232,16 @@ def _ocr_doubts(
         if reading.comparison is Comparison.agree:
             continue
         if (
-            unresolved is not None
+            scope == "clause"
+            and unresolved is not None
             and item_clause_id is not None
             and reading.attribute not in unresolved.get(item_clause_id, set())
+        ):
+            continue
+        if (
+            scope == "deal"
+            and unresolved_deal is not None
+            and reading.attribute not in {name.value for name in unresolved_deal}
         ):
             continue
         has_image = _page_image_path(deps, document_id, reading.page) is not None
@@ -409,22 +424,54 @@ def _validate_confirm(
     return errors
 
 
-def _updated_reading(confirm: ConfirmResult, document_text: str) -> ClauseReading:
-    sheet = build_fact_sheet(confirm.clause, confirm.result, None) if confirm.result else None
-    paragraph = render_template(sheet) if sheet is not None else None
+def _updated_reading(
+    confirm: ConfirmResult,
+    document_text: str,
+    check_policy: Callable[[str, Policy], PolicyResult],
+) -> ClauseReading:
+    notes = [*([confirm.reason] if confirm.reason else []), *confirm.warnings]
+    status = confirm.status
+    sheet = None
+    paragraph = None
+    if confirm.result is not None:
+        try:
+            sheet = build_fact_sheet(confirm.clause, confirm.result, None)
+        except ValueError as error:
+            status = Status.needs_review
+            notes.append(f"Not scored: {error}")
+        else:
+
+            @cache
+            def one_verdict(text: str) -> str | None:
+                for policy in _OUTPUT_POLICIES:
+                    checked = check_policy(text, policy)
+                    if checked.flagged:
+                        return f"{policy} score {checked.score}, threshold {checked.threshold}"
+                return None
+
+            template = render_template(sheet)
+            try:
+                report = verify_paragraph(template, sheet, document_text, one_verdict)
+            except PolicyServiceError:
+                notes.append("Paragraph withheld: policy check unavailable")
+            else:
+                if report.passed:
+                    paragraph = template
+                else:
+                    check = report.failures[0].check
+                    notes.append(f"Paragraph withheld: the template failed the {check} check")
     conflict_quotes = tuple(
         (span, document_text[span.start : span.end])
         for conflict in confirm.clause.conflicts
         for _, span in conflict.pairs
     )
-    notes = tuple([*([confirm.reason] if confirm.reason else []), *confirm.warnings])
     return ClauseReading(
         clause=confirm.clause,
-        status=confirm.status,
+        status=status,
         conflict_quotes=conflict_quotes,
         sheet=sheet,
         paragraph=paragraph,
-        notes=notes,
+        notes=tuple(notes),
     )
 
 
@@ -436,7 +483,7 @@ async def _apply_confirm(
 ) -> tuple[dict[str, ConfirmResult], DealTerms | None]:
     clause_raw: list[tuple[str, CallToolResult]] = []
     deal_raw: list[CallToolResult] = []
-    failed: tuple[str, CallToolResult] | None = None
+    failed: tuple[str, CallToolResult, type[TarotModel]] | None = None
     async with Client(build_server(lambda: deps)) as client:
         for item in payload.clauses:
             result = await client.call_tool(
@@ -450,7 +497,7 @@ async def _apply_confirm(
                 },
             )
             if result.is_error:
-                failed = ("confirm_value", result)
+                failed = ("confirm_value", result, ConfirmResult)
                 break
             clause_raw.append((item.clause_id, result))
         if failed is None:
@@ -466,11 +513,11 @@ async def _apply_confirm(
                     },
                 )
                 if result.is_error:
-                    failed = ("supply_deal_term", result)
+                    failed = ("supply_deal_term", result, DealResult)
                     break
                 deal_raw.append(result)
     if failed is not None:
-        _unwrap_tool(failed[0], failed[1], ConfirmResult)
+        _unwrap_tool(failed[0], failed[1], failed[2])
     updated_clauses = {
         clause_id: _unwrap_tool("confirm_value", result, ConfirmResult)
         for clause_id, result in clause_raw
@@ -484,9 +531,11 @@ async def _apply_confirm(
 def _confirm_work(
     deps: Deps,
     run_id: str,
-    base_result: UploadResult,
+    job: _Job,
+    initial_result: UploadResult,
     payload: ConfirmRequest,
 ) -> ConfirmResponse | dict[str, str]:
+    base_result = job.latest_result if job.latest_result is not None else initial_result
     parsed = deps.store.get(base_result.document_id)
     if parsed is None:
         raise _Refused(_GONE)
@@ -500,7 +549,7 @@ def _confirm_work(
     if latest_deal is None:
         _, _, latest_deal = _prior_deal(records)
     readings = tuple(
-        _updated_reading(updated_clauses[r.clause.clause_id], parsed.text)
+        _updated_reading(updated_clauses[r.clause.clause_id], parsed.text, deps.check_policy)
         if r.clause.clause_id in updated_clauses
         else r
         for r in base_result.readings
@@ -515,8 +564,19 @@ def _confirm_work(
         scope="clause",
         unresolved=_unresolved_map(readings),
     )
+    deal_doubts = _ocr_doubts(
+        deps,
+        run_id,
+        base_result.document_id,
+        after_records,
+        scope="deal",
+        unresolved_deal=set(latest_deal.missing) if latest_deal is not None else set(),
+    )
     updated_result = base_result.model_copy(update={"readings": readings, "ocr_doubts": ocr_doubts})
-    return ConfirmResponse(result=updated_result, deal=latest_deal, warnings=warnings)
+    job.latest_result = updated_result
+    return ConfirmResponse(
+        result=updated_result, deal=latest_deal, deal_doubts=deal_doubts, warnings=warnings
+    )
 
 
 def _deal_terms_work(deps: Deps, run_id: str, document_id: str) -> DealReview:
@@ -535,7 +595,14 @@ def _deal_terms_work(deps: Deps, run_id: str, document_id: str) -> DealReview:
         records = traces.read(run_id, deps.runs)
     else:
         deal = existing
-    doubts = _ocr_doubts(deps, run_id, document_id, records, scope="deal")
+    doubts = _ocr_doubts(
+        deps,
+        run_id,
+        document_id,
+        records,
+        scope="deal",
+        unresolved_deal=set(deal.missing),
+    )
     return DealReview(deal=deal, ocr_doubts=doubts)
 
 
@@ -700,7 +767,9 @@ def create_app(
     def confirm(run_id: RunId, payload: ConfirmRequest) -> ConfirmResponse | JSONResponse:
         job, _, result = _live_run(run_id)
         try:
-            outcome = worker.submit(lambda: _confirm_work(deps(), run_id, result, payload)).result()
+            outcome = worker.submit(
+                lambda: _confirm_work(deps(), run_id, job, result, payload)
+            ).result()
         except _Refused as refusal:
             text = str(refusal)
             code = 404 if text == _GONE else 409
@@ -713,7 +782,6 @@ def create_app(
                 ).model_dump(mode="json"),
                 status_code=422,
             )
-        job.latest_result = outcome.result
         return outcome
 
     return app

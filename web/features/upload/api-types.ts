@@ -237,6 +237,11 @@ export interface components {
             result: components["schemas"]["UploadResult"];
             deal?: components["schemas"]["DealTerms"] | null;
             /**
+             * Deal Doubts
+             * @default []
+             */
+            deal_doubts: components["schemas"]["OcrDoubt"][];
+            /**
              * Warnings
              * @default []
              */

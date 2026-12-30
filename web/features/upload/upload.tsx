@@ -58,23 +58,37 @@ async function poll(runId: string) {
   }
 }
 
-function userEntries(result: Schemas["UploadResult"], deal: Schemas["DealTerms"] | null): string[] {
-  const entries: string[] = [];
+interface UserEntry {
+  key: string;
+  text: string;
+}
+
+function userEntries(
+  result: Schemas["UploadResult"],
+  deal: Schemas["DealTerms"] | null,
+): UserEntry[] {
+  const entries: UserEntry[] = [];
   for (const reading of result.readings) {
+    const cid = reading.clause.clause_id;
+    const prefix = result.readings.length > 1 ? `${cid}: ` : "";
     for (const name of reading.clause.user_supplied ?? []) {
-      entries.push(`${name.replaceAll("_", " ")} (supplied by you)`);
+      entries.push({ key: `${cid}:${name}:supplied`, text: `${prefix}${name.replaceAll("_", " ")} (supplied by you)` });
     }
     for (const name of reading.clause.user_confirmed ?? []) {
-      entries.push(`${name.replaceAll("_", " ")} (confirmed by you)`);
+      entries.push({ key: `${cid}:${name}:confirmed`, text: `${prefix}${name.replaceAll("_", " ")} (confirmed by you)` });
     }
     for (const name of reading.clause.user_left_out ?? []) {
-      entries.push(`${name.replaceAll("_", " ")} (left out by you)`);
+      entries.push({ key: `${cid}:${name}:left_out`, text: `${prefix}${name.replaceAll("_", " ")} (left out by you)` });
     }
   }
   if (deal) {
     for (const [name, term] of Object.entries(deal.terms)) {
-      if (term.user_supplied) entries.push(`${name.replaceAll("_", " ")} (supplied by you)`);
-      if (term.user_confirmed) entries.push(`${name.replaceAll("_", " ")} (confirmed by you)`);
+      if (term.user_supplied) {
+        entries.push({ key: `deal:${name}:supplied`, text: `${name.replaceAll("_", " ")} (supplied by you)` });
+      }
+      if (term.user_confirmed) {
+        entries.push({ key: `deal:${name}:confirmed`, text: `${name.replaceAll("_", " ")} (confirmed by you)` });
+      }
     }
   }
   return entries;
@@ -84,6 +98,7 @@ export function Upload() {
   const [run, setRun] = useState<Schemas["RunState"] | null>(null);
   const [deal, setDeal] = useState<Schemas["DealTerms"] | null>(null);
   const [dealDoubts, setDealDoubts] = useState<Schemas["OcrDoubt"][]>([]);
+  const [dealLoading, setDealLoading] = useState(false);
   const [savedNotice, setSavedNotice] = useState<Schemas["ConfirmResponse"] | null>(null);
   const [skippedGaps, setSkippedGaps] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -104,6 +119,7 @@ export function Upload() {
     setRun(null);
     setDeal(null);
     setDealDoubts([]);
+    setDealLoading(false);
     setSavedNotice(null);
     setSkippedGaps(null);
     try {
@@ -120,6 +136,7 @@ export function Upload() {
       }
       setError(state.error ?? "");
       if (state.state === "done" && state.result?.status === "ok") {
+        setDealLoading(true);
         try {
           const review = await call<Schemas["DealReview"]>(`/api/runs/${run_id}/deal-terms`, {
             method: "POST",
@@ -130,6 +147,8 @@ export function Upload() {
           }
         } catch (problem) {
           setError(problem instanceof Refused ? problem.message : "The server could not be reached");
+        } finally {
+          setDealLoading(false);
         }
       }
     } catch (problem) {
@@ -143,6 +162,7 @@ export function Upload() {
   function handleSaved(response: Schemas["ConfirmResponse"]) {
     setRun((prev) => (prev ? { ...prev, result: response.result } : prev));
     if (response.deal) setDeal(response.deal);
+    setDealDoubts(response.deal_doubts ?? []);
     setSavedNotice(response);
     setSkippedGaps(null);
   }
@@ -160,7 +180,9 @@ export function Upload() {
           Upload
         </button>
       </form>
-      <p role="status">{busy ? "Reading the term sheet…" : ""}</p>
+      <p role="status">
+        {busy ? (dealLoading ? "Checking missing deal numbers…" : "Reading the term sheet…") : ""}
+      </p>
       {error && <p role="alert">{error}</p>}
       {run && run.steps.length > 0 && (
         <ol aria-label="Steps that ran">
@@ -179,9 +201,19 @@ export function Upload() {
           {savedEntries.length > 0 && (
             <ul>
               {savedEntries.map((entry) => (
-                <li key={entry}>{entry}</li>
+                <li key={entry.key}>{entry.text}</li>
               ))}
             </ul>
+          )}
+          {savedNotice.warnings.length > 0 && (
+            <div role="alert">
+              <strong>Warnings:</strong>
+              <ul>
+                {savedNotice.warnings.map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+              </ul>
+            </div>
           )}
           {savedNotice.deal?.ownership && (
             <p>Computed ownership: {savedNotice.deal.ownership}</p>
@@ -198,7 +230,7 @@ export function Upload() {
           </ul>
         </section>
       )}
-      {run?.state === "done" && run.result?.status === "ok" && !skippedGaps && (
+      {run?.state === "done" && run.result?.status === "ok" && !dealLoading && !skippedGaps && (
         <ConfirmForm
           runId={run.run_id}
           result={run.result}
