@@ -106,7 +106,7 @@ def test_the_model_reads_cash_and_revenue_from_old_to_new(tmp_path):
     store = store_with(tmp_path, series)
     result = forecast_runway("acme", 2, model, store)
     cash = [float(value) for value in falling()]
-    assert sorted(model.calls) == sorted([(cash, 2), ([float(v) for v in revenue], 2)])
+    assert model.calls == [(cash, 2), ([float(v) for v in revenue], 2)]
     assert [month.revenue[MEDIAN] for month in result.months] == [13, 14]
     assert result.history == series.months
     assert (result.model, result.model_revision) == (MODEL, MODEL_REVISION)
