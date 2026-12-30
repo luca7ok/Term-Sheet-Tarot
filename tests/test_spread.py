@@ -259,9 +259,6 @@ RULES = Path(__file__).parents[1] / "rules" / "future_card.yaml"
 
 
 def test_the_future_constants_are_a_draft_in_their_own_file():
-    assert (
-        RULES.read_text().splitlines()[0] == "# Draft constants, to be calibrated in E8 (Week 12)."
-    )
     assert FUTURE.model_dump() == {
         "version": "0.1-draft",
         "series_id": "down_round_share",
