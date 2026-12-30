@@ -152,8 +152,6 @@ def _index_locked(
     edgar: dict[str, EdgarMetadata],
     model: ComponentVersion,
 ) -> int:
-    if client.collection_exists(name):
-        require_sparse_vector(client, name)
     have = _existing(client, name, documents)
     new = []
     current_ids = set()
@@ -164,6 +162,8 @@ def _index_locked(
         fingerprint = sha256_hex(json.dumps([model.name, model.version, body]))
         if have.get(point_id) != fingerprint:
             new.append((c, body, fingerprint))
+    if new and client.collection_exists(name):
+        require_sparse_vector(client, name)
     for i in range(0, len(new), SLICE):
         batch = new[i : i + SLICE]
         vectors = embed([body for _, body, _ in batch])

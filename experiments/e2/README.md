@@ -17,13 +17,13 @@ E2 compares three retrieval modes on G2 (`data/golden/g2_qa`) using the E1 defau
 - Because E2 has not yet run on G2 dev across all three arms, `DEFAULT_MODE` in `src/tarot/retrieval/search.py` remains `dense`, and the locked test split (`--split test`) has not been touched.
 - End-to-end indexing, Qdrant BM25 sparse vectors + `Modifier.IDF`, RRF top-50 pooling, reranking, legacy-collection `"re-index needed"` enforcement, and the `eval.run --exp-id E2` harness are verified in `tests/test_hybrid.py`.
 
-## Model card verification (`Qwen/Qwen3-Reranker-0.6B`)
+## Implementation notes
 
-Checked against the official HuggingFace `Qwen/Qwen3-Reranker-0.6B` model card:
-
-- Architecture: causal LM (`AutoModelForCausalLM`), not a sequence classifier.
-- Tokenization: `AutoTokenizer.from_pretrained("Qwen/Qwen3-Reranker-0.6B", padding_side="left")`, `max_length = 8192`.
-- Scoring: wrap `<Instruct>: ...\n<Query>: ...\n<Document>: ...` in the model's system/user/assistant `<think>\n\n</think>\n\n` template, extract final-token logits for `"no"` and `"yes"`, and take `log_softmax([no, yes], dim=1)[:, 1].exp()`.
+- **Sparse BM25:** The `"bm25"` sparse vector uses Qdrant's native `SparseVectorParams(modifier=Modifier.IDF)` paired with deterministic Okapi BM25 term-frequency weights (`k1 = 1.2`, `b = 0.75`, `avg_len = 256.0`) over lowercase word tokens, without `fastembed` stemming or stopword removal. This works identically in both local Qdrant (`:memory:` / on-disk) and Qdrant server with no additional dependency.
+- **Model card verification (`Qwen/Qwen3-Reranker-0.6B`):** Checked against the official HuggingFace `Qwen/Qwen3-Reranker-0.6B` model card and pinned to revision `6e9e69830b95c52b5fd889b7690dda3329508de3` (`RERANKER_MODEL` in `src/tarot/retrieval/search.py`):
+  - Architecture: causal LM (`AutoModelForCausalLM`), not a sequence classifier.
+  - Tokenization: `AutoTokenizer.from_pretrained("Qwen/Qwen3-Reranker-0.6B", padding_side="left", revision=...)`, `max_length = 8192`.
+  - Scoring: wrap `<Instruct>: ...\n<Query>: ...\n<Document>: ...` in the model's system/user/assistant `<think>\n\n</think>\n\n` template, extract final-token logits for `"no"` and `"yes"`, and take `log_softmax([no, yes], dim=1)[:, 1].exp()`.
 
 ## Reproduce on a GPU host
 

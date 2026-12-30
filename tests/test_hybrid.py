@@ -1,5 +1,8 @@
 import json
+import math
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -14,7 +17,15 @@ from tarot.ingest.index import (
     index_chunks,
 )
 from tarot.ingest.parse import parse_file
-from tarot.retrieval.search import DEFAULT_MODE, RRF_LIMIT, SearchMode, search
+from tarot.retrieval.search import (
+    DEFAULT_MODE,
+    RERANK_INSTRUCTION,
+    RERANKER_MODEL,
+    RRF_LIMIT,
+    SearchMode,
+    qwen_reranker,
+    search,
+)
 from tarot.schemas import Chunk, ChunkingVariant, DocumentSource, Span, sha256_hex
 
 DOC_TEXT = (
@@ -171,6 +182,13 @@ def test_collection_without_sparse_vectors_raises_reindex_needed(tmp_path: Path)
     with pytest.raises(ValueError, match="re-index needed"):
         index_chunks(qdrant, chunks, _simple_embed, {})
 
+    # Deleting a document from a legacy dense-only collection still succeeds.
+    assert (
+        index_chunks(qdrant, [], _simple_embed, {}, variant=ChunkingVariant.C2, document_ids=["d"])
+        == 0
+    )
+    assert qdrant.count("chunks_c2").count == 0
+
 
 def test_fewer_than_50_candidates_and_k_larger_than_chunks(tmp_path: Path):
     chunks = _chunk_text(tmp_path, "d", DOC_TEXT, ChunkingVariant.C1)
@@ -249,7 +267,27 @@ def test_rrf_caps_reranker_pool_at_50_and_reranks_to_k():
     assert len(hits) == 5
     assert [h.score for h in hits] == [49.0, 48.0, 47.0, 46.0, 45.0]
 
-    # k larger than RRF_LIMIT and total chunks still returns all 60 chunks cleanly.
+    # hybrid_rerank caps the RRF candidate pool at RRF_LIMIT=50 even when k > 50.
+    capped_sizes: list[int] = []
+
+    def count_and_score(_query: str, docs: list[str]) -> list[float]:
+        capped_sizes.append(len(docs))
+        return [float(idx) for idx in range(len(docs))]
+
+    capped_hits = search(
+        qdrant,
+        lambda texts: [[1.0, 0.0] for _ in texts],
+        ChunkingVariant.C2,
+        "big",
+        "governance",
+        100,
+        mode="hybrid_rerank",
+        rerank=count_and_score,
+    )
+    assert capped_sizes == [RRF_LIMIT]
+    assert len(capped_hits) == RRF_LIMIT
+
+    # k larger than RRF_LIMIT and total chunks still returns all 60 chunks cleanly in hybrid mode.
     all_hits = search(
         qdrant,
         lambda texts: [[1.0, 0.0] for _ in texts],
@@ -260,6 +298,78 @@ def test_rrf_caps_reranker_pool_at_50_and_reranks_to_k():
         mode="hybrid",
     )
     assert len(all_hits) == n_chunks
+
+
+def test_hybrid_prefetch_uses_50_not_default_10():
+    # Build 20 chunks so rank 15 is outside Qdrant's default prefetch limit (10)
+    # but inside RRF_LIMIT (50) on both dense and BM25 branches.
+    texts: list[str] = []
+    for i in range(14):
+        # Chunks 0..13: BM25 ranks 1..14 for "ratchet", low dense score.
+        texts.append(f"Filler {i}: " + " ".join(["ratchet"] * (20 - i)))
+    # Chunk 14 (target): BM25 rank 15 ("ratchet" once), dense rank 6.
+    texts.append("Target clause defines ratchet adjustment.")
+    # Chunk 15 (rival): absent from BM25, dense rank 5 (ahead of target on dense alone).
+    texts.append("Rival clause covers general board governance.")
+    # Chunks 16..19: absent from BM25, dense ranks 1..4.
+    for i in range(4):
+        texts.append(f"Header filler {i} on corporate bylaws.")
+
+    chunks = [
+        Chunk(
+            chunk_id=uuid5(NAMESPACE_URL, f"pf:{i}"),
+            document_id="pf",
+            variant=ChunkingVariant.C2,
+            section_path=[f"Section {i}"],
+            span=Span(start=i * 200, end=i * 200 + len(text)),
+            text=text,
+            header=f"Charter — Section {i}",
+            content_hash=sha256_hex(text),
+        )
+        for i, text in enumerate(texts)
+    ]
+
+    def rank_angle(rank: int) -> list[float]:
+        # Higher rank number -> larger angle from [1.0, 0.0] -> lower cosine similarity.
+        theta = rank * 0.06
+        return [math.cos(theta), math.sin(theta)]
+
+    def dense_by_role(batch: list[str]) -> list[list[float]]:
+        out = []
+        for t in batch:
+            if t.startswith("Instruct:"):
+                out.append([1.0, 0.0])
+            elif "Header filler " in t:
+                idx = int(t.split("Header filler ")[1].split()[0])
+                out.append(rank_angle(idx + 1))  # dense ranks 1..4
+            elif "Rival clause" in t:
+                out.append(rank_angle(5))  # dense rank 5
+            elif "Target clause" in t:
+                out.append(rank_angle(6))  # dense rank 6
+            else:
+                idx = int(t.split("Filler ")[1].split(":")[0])
+                out.append(rank_angle(7 + idx))  # dense ranks 7..20
+        return out
+
+    qdrant = QdrantClient(":memory:")
+    index_chunks(qdrant, chunks, dense_by_role, {})
+
+    # 1. Verify sparse prefetch retrieves past rank 10:
+    # With sparse limit=50: target RRF = 1/7 + 1/16 = 0.2054 > rival RRF = 1/6 = 0.1667.
+    # If sparse limit defaulted to 10: target would drop to 1/7 = 0.1429 < rival 0.1667.
+    hits = search(qdrant, dense_by_role, ChunkingVariant.C2, "pf", "ratchet", 20, mode="hybrid")
+    ids = [h.chunk_id for h in hits]
+    target_id = str(chunks[14].chunk_id)
+    rival_id = str(chunks[15].chunk_id)
+    assert ids.index(target_id) < ids.index(rival_id)
+
+    # 2. Verify dense prefetch retrieves past rank 10 when sparse returns 0 matches:
+    # With dense limit=50: all 20 chunks are returned; with limit=10 only 10 would be returned.
+    dense_only_hits = search(
+        qdrant, dense_by_role, ChunkingVariant.C2, "pf", "unmatchedtoken", 20, mode="hybrid"
+    )
+    assert len(dense_only_hits) == 20
+    assert str(chunks[13].chunk_id) in {h.chunk_id for h in dense_only_hits}
 
 
 def test_empty_result_and_empty_query_tokens(tmp_path: Path):
@@ -460,6 +570,243 @@ def test_reranker_receives_c2_contextual_header(tmp_path: Path):
     )
     assert len(hits) == 1
     assert any(c.header and c.header in doc for c in chunks for doc in received)
+
+
+def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
+    """Build lightweight pure-Python stand-ins for torch and transformers."""
+    calls: dict[str, object] = {
+        "tokenizer_kwargs": None,
+        "model_kwargs": None,
+        "moved_to": [],
+        "eval_called": False,
+        "batches": [],
+        "pad_calls": [],
+        "pairs_seen": [],
+    }
+
+    class FakeTensor:
+        def __init__(self, data):
+            self.data = data
+
+        def to(self, device: str):
+            cast_list = calls["moved_to"]
+            assert isinstance(cast_list, list)
+            cast_list.append(device)
+            return self
+
+        def __getitem__(self, item):
+            if isinstance(item, tuple) and len(item) == 3:
+                rows, seq_idx, vocab_idx = item
+                assert rows == slice(None) and seq_idx == -1 and vocab_idx == slice(None)
+                return FakeTensor([seq[-1] for seq in self.data])
+            if isinstance(item, tuple) and len(item) == 2:
+                rows, col = item
+                assert rows == slice(None)
+                return FakeTensor([row[col] for row in self.data])
+            raise TypeError(f"unsupported index {item!r}")
+
+        def exp(self):
+            return FakeTensor([math.exp(x) for x in self.data])
+
+        def tolist(self):
+            return list(self.data)
+
+    def fake_stack(tensors, dim: int):
+        assert dim == 1
+        return FakeTensor([[a, b] for a, b in zip(tensors[0].data, tensors[1].data, strict=True)])
+
+    def fake_log_softmax(tensor: FakeTensor, dim: int):
+        assert dim == 1
+        out = []
+        for row in tensor.data:
+            m = max(row)
+            lse = m + math.log(sum(math.exp(v - m) for v in row))
+            out.append([v - lse for v in row])
+        return FakeTensor(out)
+
+    fake_torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
+        cuda=SimpleNamespace(is_available=lambda: cuda),
+        no_grad=lambda: nullcontext(),
+        stack=fake_stack,
+        nn=SimpleNamespace(functional=SimpleNamespace(log_softmax=fake_log_softmax)),
+    )
+
+    class FakeTokenizer:
+        def __init__(self):
+            self.vocab = {"no": 0, "yes": 1}
+
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return self.vocab[token]
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            assert add_special_tokens is False
+            return [101, 102] if "system" in text else [201, 202]
+
+        def __call__(
+            self,
+            pairs: list[str],
+            *,
+            padding: bool,
+            truncation: str,
+            return_attention_mask: bool,
+            max_length: int,
+        ) -> dict[str, list[list[int]]]:
+            assert padding is False
+            assert truncation == "longest_first"
+            assert return_attention_mask is False
+            assert max_length == 8192 - 4
+            pairs_seen = calls["pairs_seen"]
+            assert isinstance(pairs_seen, list)
+            pairs_seen.extend(pairs)
+            # Encode a signal token: 99 if "STRONG" in doc, 50 if "MID", 10 otherwise.
+            ids = []
+            for p in pairs:
+                if "STRONG" in p:
+                    ids.append([99, 99])
+                elif "MID" in p:
+                    ids.append([50])
+                else:
+                    ids.append([10])
+            return {"input_ids": ids}
+
+        def pad(
+            self,
+            encoded: dict[str, list[list[int]]],
+            *,
+            padding: bool,
+            return_tensors: str,
+            max_length: int,
+        ) -> dict[str, FakeTensor]:
+            assert padding is True
+            assert return_tensors == "pt"
+            assert max_length == 8192
+            pad_calls = calls["pad_calls"]
+            assert isinstance(pad_calls, list)
+            pad_calls.append([list(row) for row in encoded["input_ids"]])
+            width = max(len(row) for row in encoded["input_ids"])
+            # Left-pad with 0s.
+            padded = [[0] * (width - len(row)) + row for row in encoded["input_ids"]]
+            return {"input_ids": FakeTensor(padded)}
+
+    class FakeModel:
+        def to(self, device: str):
+            calls["model_device"] = device
+            return self
+
+        def eval(self):
+            calls["eval_called"] = True
+            return self
+
+        def __call__(self, *, input_ids: FakeTensor):
+            batches = calls["batches"]
+            assert isinstance(batches, list)
+            batches.append(input_ids.data)
+            # Produce [batch, seq=2, vocab=2] logits where last-token [no, yes] reflects signal.
+            logits = []
+            for row in input_ids.data:
+                if 99 in row:
+                    pair = [-1.0, 2.0]  # high P(yes)
+                elif 50 in row:
+                    pair = [0.0, 0.0]  # 0.5
+                else:
+                    pair = [2.0, -1.0]  # low P(yes)
+                logits.append([[0.0, 0.0], pair])
+            return SimpleNamespace(logits=FakeTensor(logits))
+
+    class FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(name: str, **kwargs):
+            calls["tokenizer_name"] = name
+            calls["tokenizer_kwargs"] = kwargs
+            return FakeTokenizer()
+
+    class FakeAutoModelForCausalLM:
+        @staticmethod
+        def from_pretrained(name: str, **kwargs):
+            calls["model_name"] = name
+            calls["model_kwargs"] = kwargs
+            return FakeModel()
+
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=FakeAutoTokenizer,
+        AutoModelForCausalLM=FakeAutoModelForCausalLM,
+    )
+    return fake_torch, fake_transformers, calls
+
+
+def test_qwen_reranker_requires_gpu_unless_allow_cpu(monkeypatch):
+    fake_torch, fake_transformers, _ = _fake_ml_modules(mps=False, cuda=False)
+    monkeypatch.setattr(
+        "tarot.retrieval.search.importlib.import_module",
+        lambda name: {"torch": fake_torch, "transformers": fake_transformers}[name],
+    )
+    with pytest.raises(RuntimeError, match="no MPS or CUDA device"):
+        qwen_reranker()
+
+
+@pytest.mark.parametrize(
+    ("mps", "cuda", "allow_cpu", "expected_device"),
+    [
+        (True, False, False, "mps"),
+        (False, True, False, "cuda"),
+        (False, False, True, "cpu"),
+    ],
+)
+def test_qwen_reranker_device_pinning_batching_and_scoring(
+    monkeypatch, mps: bool, cuda: bool, allow_cpu: bool, expected_device: str
+):
+    fake_torch, fake_transformers, calls = _fake_ml_modules(mps=mps, cuda=cuda)
+    monkeypatch.setattr(
+        "tarot.retrieval.search.importlib.import_module",
+        lambda name: {"torch": fake_torch, "transformers": fake_transformers}[name],
+    )
+
+    rerank = qwen_reranker(batch_size=2, allow_cpu=allow_cpu)
+
+    assert calls["tokenizer_name"] == RERANKER_MODEL.name
+    assert calls["tokenizer_kwargs"] == {
+        "padding_side": "left",
+        "revision": RERANKER_MODEL.version,
+    }
+    assert calls["model_name"] == RERANKER_MODEL.name
+    assert calls["model_kwargs"] == {"revision": RERANKER_MODEL.version}
+    assert calls["model_device"] == expected_device
+    assert calls["eval_called"] is True
+
+    # Empty list short-circuits without touching the model.
+    assert rerank("Qualified IPO", []) == []
+    assert calls["batches"] == []
+
+    # Three docs with batch_size=2 splits into 2 forward passes (sizes 2 and 1).
+    docs = ["WEAK doc", "STRONG doc", "MID doc"]
+    scores = rerank("Qualified IPO", docs)
+
+    assert len(calls["batches"]) == 2
+    assert [len(b) for b in calls["batches"]] == [2, 1]
+    assert calls["moved_to"] == [expected_device, expected_device]
+
+    # Verify prompt formatting and prefix/suffix wrapping + left-padding.
+    assert calls["pairs_seen"] == [
+        f"<Instruct>: {RERANK_INSTRUCTION}\n<Query>: Qualified IPO\n<Document>: {doc}"
+        for doc in docs
+    ]
+    assert calls["pad_calls"][0] == [
+        [101, 102, 10, 201, 202],
+        [101, 102, 99, 99, 201, 202],
+    ]
+    # Left-padding pads the shorter sequence on the left with 0.
+    assert calls["batches"][0][0] == [0, 101, 102, 10, 201, 202]
+    assert calls["batches"][0][1] == [101, 102, 99, 99, 201, 202]
+
+    # Exact log_softmax([no, yes])[:, 1].exp() == sigmoid(yes - no).
+    expected_scores = [
+        1.0 / (1.0 + math.exp(3.0)),  # WEAK: no=2, yes=-1
+        1.0 / (1.0 + math.exp(-3.0)),  # STRONG: no=-1, yes=2
+        0.5,  # MID: no=0, yes=0
+    ]
+    assert scores == pytest.approx(expected_scores)
+    assert scores[1] > scores[2] > scores[0]
 
 
 def test_eval_run_e2_fails_fast_on_collection_without_sparse_vectors(tmp_path: Path, monkeypatch):

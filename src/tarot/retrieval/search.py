@@ -10,7 +10,7 @@ from tarot.ingest.index import (
     bm25_query_vector,
     require_sparse_vector,
 )
-from tarot.schemas import ChunkingVariant, TarotModel
+from tarot.schemas import ChunkingVariant, ComponentVersion, TarotModel
 
 QUERY_PREFIX = (
     "Instruct: Given a question about a legal contract, retrieve the clause that answers it\n"
@@ -18,6 +18,10 @@ QUERY_PREFIX = (
 )
 RERANK_INSTRUCTION = "Given a question about a legal contract, retrieve the clause that answers it"
 RERANKER_MODEL_NAME = "Qwen/Qwen3-Reranker-0.6B"
+RERANKER_MODEL = ComponentVersion(
+    name=RERANKER_MODEL_NAME,
+    version="6e9e69830b95c52b5fd889b7690dda3329508de3",
+)
 RRF_LIMIT = 50
 
 Reranker = Callable[[str, list[str]], list[float]]
@@ -41,7 +45,12 @@ class Hit(TarotModel):
     text: str
 
 
-def qwen_reranker(batch_size: int = 8, allow_cpu: bool = False) -> Reranker:
+def qwen_reranker(
+    batch_size: int = 8,
+    allow_cpu: bool = False,
+    *,
+    revision: str = RERANKER_MODEL.version,
+) -> Reranker:
     """Load Qwen/Qwen3-Reranker-0.6B using its causal-LM yes/no logit scoring format."""
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
@@ -55,8 +64,14 @@ def qwen_reranker(batch_size: int = 8, allow_cpu: bool = False) -> Reranker:
     else:
         raise RuntimeError("no MPS or CUDA device, CPU is ~30x slower, pass allow_cpu=True")
 
-    tokenizer = transformers.AutoTokenizer.from_pretrained(RERANKER_MODEL_NAME, padding_side="left")
-    model = transformers.AutoModelForCausalLM.from_pretrained(RERANKER_MODEL_NAME).to(device).eval()
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        RERANKER_MODEL.name, padding_side="left", revision=revision
+    )
+    model = (
+        transformers.AutoModelForCausalLM.from_pretrained(RERANKER_MODEL.name, revision=revision)
+        .to(device)
+        .eval()
+    )
     token_false_id = tokenizer.convert_tokens_to_ids("no")
     token_true_id = tokenizer.convert_tokens_to_ids("yes")
     max_length = 8192
@@ -150,7 +165,7 @@ def search(
     if k <= 0:
         return []
 
-    candidate_limit = max(RRF_LIMIT, k)
+    pool_limit = RRF_LIMIT if search_mode is SearchMode.HYBRID_RERANK else max(RRF_LIMIT, k)
     found = qdrant.query_points(
         collection,
         prefetch=[
@@ -158,17 +173,17 @@ def search(
                 query=embed([QUERY_PREFIX + query])[0],
                 using="dense",
                 filter=scope,
-                limit=candidate_limit,
+                limit=pool_limit,
             ),
             models.Prefetch(
                 query=bm25_query_vector(query),
                 using=SPARSE_VECTOR_NAME,
                 filter=scope,
-                limit=candidate_limit,
+                limit=pool_limit,
             ),
         ],
         query=models.FusionQuery(fusion=models.Fusion.RRF),
-        limit=k if search_mode is SearchMode.HYBRID else candidate_limit,
+        limit=k if search_mode is SearchMode.HYBRID else RRF_LIMIT,
     )
     if search_mode is SearchMode.HYBRID or not found.points:
         return [_to_hit(h) for h in found.points]
