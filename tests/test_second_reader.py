@@ -4,6 +4,7 @@ import json
 
 import pytest
 from pydantic import ValidationError
+from test_mcp_server import call
 from test_ocr_pages import (
     HASH,
     MIXED,
@@ -413,6 +414,53 @@ def test_two_readings_that_differ_block_the_score_and_are_both_traced(tmp_path):
             "candidates": [],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("second", "status", "reason"),
+    [
+        (PARTICIPATING_PAGE, Status.ok, None),
+        (
+            PARTICIPATING_PAGE.replace("two times", "ten times"),
+            Status.needs_review,
+            'Check by hand: multiple on page 2 was read as "two times" and as "ten times"',
+        ),
+        (
+            None,
+            Status.needs_review,
+            "Check by hand: multiple read from a scanned page by one OCR reader only",
+        ),
+    ],
+)
+def test_extract_clauses_checks_numbers_from_a_scanned_page(tmp_path, second, status, reason):
+    deps = dataclasses.replace(
+        deps_with(tmp_path, FakeOcr(PARTICIPATING_PAGE)),
+        second_ocr=None if second is None else FakeOcr(second),
+        llm=fake_model(REPLIES),
+    )
+    ingest(tmp_path, deps, "mixed.pdf", MIXED)
+
+    result = call(deps, "extract_clauses", document_id="mine", run_id="r1").structured_content
+
+    preferences = [
+        e for e in result["clauses"] if e["clause"]["clause_type"] == "liquidation_preference"
+    ]
+    series_a, series_b = preferences
+    assert (series_a["clause"]["status"], series_a["reason"]) == ("ok", None)
+    assert (series_b["clause"]["status"], series_b["reason"]) == (status, reason)
+    records = traces.read("r1", deps.runs)
+    checks = [r for r in records if r.step == "ocr_check"]
+    assert [(r.clause_id, r.status) for r in checks] == (
+        [] if second is None else [(series_b["clause"]["clause_id"], status)]
+    )
+    scored = call(
+        deps,
+        "score_clause",
+        document_id="mine",
+        run_id="r1",
+        clause_id=series_b["clause"]["clause_id"],
+    ).structured_content
+    assert (scored["status"], scored["reason"]) == (status, reason)
 
 
 VETO = "Without the consent of holders of more than 50% of the Preferred Stock, it may not merge."
