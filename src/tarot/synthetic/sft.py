@@ -18,7 +18,7 @@ from tarot.ontology.clauses import (
     LiquidationPreference,
     ProtectiveProvisions,
 )
-from tarot.schemas.extraction import ClauseSpan
+from tarot.schemas.extraction import ClauseSpan, StatedSeniority
 from tarot.schemas.status import Status
 from tarot.slice.extract import extract_span
 from tarot.synthetic.seeds import require_train_seed
@@ -30,16 +30,19 @@ _MULTIPLE_WORDINGS: dict[float, tuple[str, str]] = {
     2: ("2x the original purchase price", "two times the original purchase price"),
     3: ("3x the original purchase price", "three times the original purchase price"),
 }
-_SENIORITY = (
-    "The Series A ranks pari passu.",
-    "Ranking is pari passu with other preferred.",
-)
+_SENIORITY_WORDINGS = {
+    StatedSeniority.senior_to_common: "ranks senior to the Common Stock.",
+    StatedSeniority.senior_to_prior_preferred: "ranks senior to the prior preferred stock.",
+    StatedSeniority.pari_passu_with_preferred: "ranks pari passu with the other preferred stock.",
+    StatedSeniority.junior_to_prior_preferred: "ranks junior to the prior preferred stock.",
+}
 _OIP_PRICES = (0.5, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)
 _ANTI_TAILS = (
     "Pay-to-play applies: non-participating holders lose the protection.",
     "Holders must buy their pro rata share of new rounds on a pay-to-play basis "
     "to keep this right.",
 )
+_SERIES_NAMES = ("Seed", "Series A", "Series B", "Series A-1")
 
 
 class _Recorder(LlmClient):
@@ -52,6 +55,17 @@ class _Recorder(LlmClient):
         self.calls += 1
         self.messages = messages
         return self._reply
+
+
+def _series_for(index: int) -> str | None:
+    if index % 2 == 0:
+        return None
+    return _SERIES_NAMES[(index // 2) % len(_SERIES_NAMES)]
+
+
+def _seniority_sentence(value: StatedSeniority, series: str | None) -> str:
+    subject = f"The {series} Preferred Stock" if series is not None else "The Preferred Stock"
+    return f"{subject} {_SENIORITY_WORDINGS[value]}"
 
 
 def _directors(count: int) -> str:
@@ -71,14 +85,27 @@ def _liquidation(
     include_seniority = variant != 3
     include_dividends = variant != 4
     include_oip = variant != 5
+    series = _series_for(index)
     target: dict[str, Any] = {}
 
     def finish(sentence: str) -> str:
         sentences = [sentence]
         if include_seniority:
-            seniority = rng.choice(_SENIORITY)
-            sentences.append(seniority)
-            target["seniority"] = {"value": "pari_passu_with_preferred", "quote": seniority}
+            if variant == 0:
+                seniority = StatedSeniority.senior_to_common
+            elif variant == 1:
+                seniority = StatedSeniority.senior_to_prior_preferred
+            elif variant == 2:
+                seniority = StatedSeniority.pari_passu_with_preferred
+            elif variant == 4:
+                seniority = StatedSeniority.junior_to_prior_preferred
+            else:
+                seniority = rng.choice(list(StatedSeniority))
+            sentence = _seniority_sentence(seniority, series)
+            sentences.append(sentence)
+            target["seniority"] = {"value": seniority.value, "quote": sentence}
+            if series is not None:
+                target["series"] = series
         if include_dividends:
             kind = index % 4
             if kind == 0:
@@ -105,10 +132,7 @@ def _liquidation(
             text = f"The Original Issue Price per share is ${price:.2f}."
             sentences.append(text)
             target["original_issue_price"] = {"value": float(price), "quote": text}
-        body = " ".join(sentences)
-        if "Series A" in body:
-            target["series"] = "Series A"
-        return body
+        return " ".join(sentences)
 
     phrase = rng.choice(_MULTIPLE_WORDINGS[clause.multiple]) if include_multiple else ""
     if include_multiple:
@@ -165,42 +189,49 @@ def _anti_dilution(
     rng: random.Random, clause: AntiDilution, index: int
 ) -> tuple[str, dict[str, Any]]:
     variant = index % 3
+    series = _series_for(index)
     if clause.method is AntiDilutionMethod.none:
         method = rng.choice(
             (
-                "The Series A has no anti-dilution protection.",
                 "No anti-dilution protection applies.",
+                "The preferred stock has no anti-dilution protection.",
             )
         )
     else:
         method = rng.choice(METHOD[clause.method])
     tail = rng.choice(_ANTI_TAILS) if clause.pay_to_play else "Pay-to-play does not apply."
+    target: dict[str, Any] = {}
     if variant == 1:
-        return tail, {"pay_to_play": {"value": clause.pay_to_play, "quote": tail}}
-    target: dict[str, Any] = {"method": {"value": clause.method.value, "quote": method}}
-    if variant == 2:
-        body = method
-    elif clause.pay_to_play:
-        body = f"{method} {tail}"
-        target["pay_to_play"] = {"value": True, "quote": tail}
+        body = tail
+        target["pay_to_play"] = {"value": clause.pay_to_play, "quote": tail}
     else:
-        body = method
-    if "Series A" in body:
-        target["series"] = "Series A"
+        target["method"] = {"value": clause.method.value, "quote": method}
+        if variant == 2:
+            body = method
+        else:
+            body = f"{method} {tail}"
+            target["pay_to_play"] = {"value": clause.pay_to_play, "quote": tail}
+    if series is not None:
+        body = f"{body} This protection applies to the {series} Preferred Stock."
+        target["series"] = series
     return body, target
 
 
 def _board(clause: BoardComposition, index: int) -> tuple[str, dict[str, Any]]:
     variant = index % 4
+    series = _series_for(index)
     parts: list[str] = []
     target: dict[str, Any] = {}
     if variant != 1:
+        holder = f"the {series} Preferred Stock" if series is not None else "Preferred"
         phrase = (
             f"{clause.investor_seats} {_directors(clause.investor_seats)} "
-            "elected by the holders of Preferred"
+            f"elected by the holders of {holder}"
         )
         parts.append(phrase)
         target["investor_seats"] = {"value": clause.investor_seats, "quote": phrase}
+        if series is not None:
+            target["series"] = series
     if variant != 2:
         phrase = (
             f"{clause.common_seats} {_directors(clause.common_seats)} "
@@ -250,6 +281,10 @@ def _drag_along(rng: random.Random, clause: DragAlong, index: int) -> tuple[str,
         body = carve_quote
     else:
         body = full
+    series = _series_for(index)
+    if series is not None:
+        body = f"{body} This drag-along right applies to the {series} Preferred Stock."
+        target["series"] = series
     return body, target
 
 
@@ -257,20 +292,26 @@ def _protective(
     rng: random.Random, clause: ProtectiveProvisions, index: int
 ) -> tuple[str, dict[str, Any]]:
     variant = index % 3
+    series = _series_for(index)
     matters = _and_list([rng.choice(VETO[matter]) for matter in sorted(clause.veto_matters)])
     vote = rng.choice(THRESHOLD[clause.voting_threshold])
+    consent = (
+        f"the holders of the {series} Preferred Stock" if series is not None else "the Preferred"
+    )
     target: dict[str, Any] = {}
+    if series is not None:
+        target["series"] = series
     if variant == 1:
-        body = f"Consent of the Preferred is required for {matters}."
+        body = f"Consent of {consent} is required for {matters}."
         target["veto_matters"] = {
             "value": sorted(matter.value for matter in clause.veto_matters),
             "quote": body,
         }
     elif variant == 2:
-        body = f"Consent of {vote} of the Preferred is required."
+        body = f"Consent of {vote} of {consent} is required."
         target["voting_threshold"] = {"value": clause.voting_threshold.value, "quote": body}
     else:
-        body = f"Consent of {vote} of the Preferred is required for {matters}."
+        body = f"Consent of {vote} of {consent} is required for {matters}."
         target["veto_matters"] = {
             "value": sorted(matter.value for matter in clause.veto_matters),
             "quote": body,
@@ -294,7 +335,9 @@ def _clause_example(rng: random.Random, clause: Clause, index: int) -> tuple[str
     raise TypeError(f"unsupported clause: {type(clause).__name__}")
 
 
-def _doc_rows(seed: int, index: int) -> list[dict[str, Any]]:
+def _doc_clauses(
+    seed: int, index: int
+) -> tuple[str, str, list[tuple[ClauseType, ClauseSpan, dict[str, Any]]]]:
     doc_id, text, labels = make_doc(seed, index)
     rng = random.Random(f"{seed}-{index}-sft")
     pieces: list[str] = []
@@ -314,33 +357,38 @@ def _doc_rows(seed: int, index: int) -> list[dict[str, Any]]:
         )
         cursor = old_end
     pieces.append(text[cursor:])
-    document = "".join(pieces)
-    rows: list[dict[str, Any]] = []
-    for clause_type, span, target in spans:
-        recorder = _Recorder(target)
-        extracted = extract_span(
-            document,
-            span,
-            document_id=doc_id,
-            clause_id=f"{doc_id}-{clause_type.value}",
-            client=recorder,
-            clause_type=clause_type,
+    return doc_id, "".join(pieces), spans
+
+
+def _checked_row(
+    seed: int,
+    doc_id: str,
+    document: str,
+    clause_type: ClauseType,
+    span: ClauseSpan,
+    target: dict[str, Any],
+) -> dict[str, Any]:
+    recorder = _Recorder(target)
+    extracted = extract_span(
+        document,
+        span,
+        document_id=doc_id,
+        clause_id=f"{doc_id}-{clause_type.value}",
+        client=recorder,
+        clause_type=clause_type,
+    )
+    if recorder.calls != 1 or recorder.messages is None or extracted.status is not Status.ok:
+        raise ValueError(
+            f"{doc_id} {clause_type.value}: expected one ok extraction, got "
+            f"{recorder.calls} calls and status {extracted.status.value}"
         )
-        if recorder.calls != 1 or recorder.messages is None or extracted.status is not Status.ok:
-            raise ValueError(
-                f"{doc_id} {clause_type.value}: expected one ok extraction, got "
-                f"{recorder.calls} calls and status {extracted.status.value}"
-            )
-        rows.append(
-            {
-                "prompt": recorder.messages,
-                "target": target,
-                "seed": seed,
-                "document_id": doc_id,
-                "clause_type": clause_type.value,
-            }
-        )
-    return rows
+    return {
+        "prompt": recorder.messages,
+        "target": target,
+        "seed": seed,
+        "document_id": doc_id,
+        "clause_type": clause_type.value,
+    }
 
 
 def _write_atomic(path: Path, data: str) -> None:
@@ -354,9 +402,26 @@ def _write_atomic(path: Path, data: str) -> None:
         raise
 
 
-def export_sft(n: int, seed: int, out: str | Path) -> int:
+def export_sft(n: int, seed: int, out: str | Path) -> tuple[int, int]:
     require_train_seed(seed)
-    rows = [row for index in range(n) for row in _doc_rows(seed, index)]
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    duplicates = 0
+    for index in range(n):
+        doc_id, document, clauses = _doc_clauses(seed, index)
+        for clause_type, span, target in clauses:
+            body = document[span.start : span.end]
+            # W1-03 builds the prompt from the clause type and this body text.
+            key = (clause_type.value, body)
+            if key in seen:
+                if seen[key] != target:
+                    raise ValueError(
+                        f"duplicate prompt for {clause_type.value} has two different targets"
+                    )
+                duplicates += 1
+                continue
+            seen[key] = target
+            rows.append(_checked_row(seed, doc_id, document, clause_type, span, target))
     data = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
     _write_atomic(Path(out), data)
-    return len(rows)
+    return len(rows), duplicates

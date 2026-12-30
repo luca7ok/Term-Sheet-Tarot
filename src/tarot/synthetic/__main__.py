@@ -13,7 +13,8 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--seed", type=int, default=0)
         p.add_argument("--out", default="data/synthetic/sft.jsonl")
         a = p.parse_args(args[1:])
-        print(f"wrote {export_sft(a.n, a.seed, a.out)} examples to {a.out}")
+        written, skipped = export_sft(a.n, a.seed, a.out)
+        print(f"wrote {written} rows, skipped {skipped} duplicate prompts to {a.out}")
         return
     p = argparse.ArgumentParser(prog="python -m tarot.synthetic")
     p.add_argument("--n", type=int, default=50)
