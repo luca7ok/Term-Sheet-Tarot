@@ -309,6 +309,27 @@ test("keyboard Home requests exit value 0 even from the initial unselected state
   );
 });
 
+test("clicking the slider at 0 from the initial unselected state requests exit value 0", async () => {
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (!init || init.method !== "POST") return jsonResponse(OK_CONTEXT);
+    return jsonResponse(payoutBody("0", "0", "0", "0", "0", "0", "0"));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+  const slider = await screen.findByLabelText(/choose an exit value/i);
+  await userEvent.click(slider);
+
+  expect(await screen.findByRole("table", { name: /payout at \$0/i })).toBeTruthy();
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/api/runs/r1/payout",
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ clause_id: "lp-1", exit_value: "0" }),
+    }),
+  );
+});
+
 test("renders dynamic holder rows for multi-holder responses", async () => {
   vi.stubGlobal(
     "fetch",

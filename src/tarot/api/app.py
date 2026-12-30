@@ -10,13 +10,14 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import anyio
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from mcp.client.client import Client
 from mcp.types import TextContent
+from pydantic import ValidationError
 from qdrant_client.http.exceptions import ApiException
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -32,7 +33,7 @@ from tarot.api.models import (
     UploadAccepted,
     UploadResult,
 )
-from tarot.api.payout import build_payout_context, compute_payout, parse_exit_value
+from tarot.api.payout import build_payout_context, compute_payout
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import (
     POLICY_DOWN_REFUSAL,
@@ -43,7 +44,7 @@ from tarot.mcp_server.server import (
     default_deps,
 )
 from tarot.retention import DOCUMENT_SUFFIXES, discard_upload, has_upload_record
-from tarot.schemas import RunId, TraceRecord
+from tarot.schemas import RunId, TraceRecord, sha256_hex
 from tarot.slice.run import ClauseReading, run_slice
 
 MAX_UPLOAD_BYTES = 20_000_000
@@ -58,6 +59,10 @@ log = logging.getLogger(__name__)
 
 class _Refused(Exception):
     """The message is written for the user and names no server path."""
+
+
+class _DocumentChanged(Exception):
+    """The stored document text no longer matches the run's recorded digest."""
 
 
 def _too_large(max_bytes: int) -> str:
@@ -293,17 +298,29 @@ def create_app(
             raise HTTPException(404, _GONE)
         return job, result, records
 
-    def document_text_loader(document_id: str) -> Callable[[], str]:
-        def load() -> str:
-            def read_on_worker() -> str:
-                parsed = deps().store.get(document_id)
-                if parsed is None:
-                    raise _Refused(_GONE)
-                return parsed.text
+    def open_document_text(document_id: str, run_id: str, records: list[TraceRecord]) -> str:
+        if any(r.step == "extract" and r.text_sha256 is None for r in records):
+            raise HTTPException(
+                409, "The run does not record which document text it read: upload again"
+            )
 
-            return worker.submit(read_on_worker).result()
+        def read_and_verify() -> str:
+            parsed = deps().store.get(document_id)
+            if parsed is None:
+                raise _Refused(_GONE)
+            digest = sha256_hex(parsed.text)
+            if any(r.text_sha256 not in (None, digest) for r in records):
+                raise _DocumentChanged(
+                    "The document has changed since this run started: upload again"
+                )
+            return parsed.text
 
-        return load
+        try:
+            return worker.submit(read_and_verify).result()
+        except _Refused as error:
+            raise HTTPException(404, str(error)) from error
+        except _DocumentChanged as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.post(
         "/api/runs/{run_id}/deal",
@@ -327,12 +344,8 @@ def create_app(
     )
     def payout_context(run_id: RunId, clause_id: str) -> PayoutContext:
         _, result, records = finished_job(run_id)
-        try:
-            context = build_payout_context(
-                run_id, clause_id, records, document_text_loader(result.document_id)
-            )
-        except _Refused as error:
-            raise HTTPException(404, str(error)) from error
+        document_text = open_document_text(result.document_id, run_id, records)
+        context = build_payout_context(run_id, clause_id, records, document_text)
         if context is None:
             raise HTTPException(404, "Unknown clause in this run")
         return context
@@ -340,23 +353,43 @@ def create_app(
     @app.post(
         "/api/runs/{run_id}/payout",
         responses={code: {"model": Problem} for code in (404, 409, 422)},
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["clause_id", "exit_value"],
+                            "additionalProperties": False,
+                            "properties": {
+                                "clause_id": {"type": "string", "minLength": 1, "pattern": r"\S"},
+                                "exit_value": {
+                                    "type": "string",
+                                    "pattern": r"^[0-9]+(\.[0-9]{1,6})?$",
+                                },
+                            },
+                        }
+                    }
+                },
+            }
+        },
     )
-    def simulate_clause_payout(run_id: RunId, payload: PayoutRequest) -> PayoutResponse:
+    async def simulate_clause_payout(run_id: RunId, request: Request) -> PayoutResponse:
         _, result, records = finished_job(run_id)
+        raw_body = await request.body()
         try:
-            exit_value = parse_exit_value(payload.exit_value)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
-        try:
-            payout = compute_payout(
-                run_id,
-                payload.clause_id,
-                exit_value,
-                records,
-                document_text_loader(result.document_id),
-            )
-        except _Refused as error:
-            raise HTTPException(404, str(error)) from error
+            payload = PayoutRequest.model_validate_json(raw_body)
+        except ValidationError as error:
+            raise RequestValidationError(error.errors()) from error
+        document_text = open_document_text(result.document_id, run_id, records)
+        payout = compute_payout(
+            run_id,
+            payload.clause_id,
+            payload.exit_value,
+            records,
+            document_text,
+        )
         if payout is None:
             raise HTTPException(404, "Unknown clause in this run")
         return payout

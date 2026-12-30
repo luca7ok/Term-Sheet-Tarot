@@ -158,6 +158,7 @@ export function PayoutSimulator({ runId, clauseId }: { runId: string; clauseId: 
   const minExit = context.min_exit ?? "0";
   const maxExit = context.max_exit ?? "0";
   const step = context.step ?? "1";
+  const conversionPoint = context.conversion_point ?? null;
   const sliderText =
     selectedExit === null ? "No exit value chosen" : formatAmount(selectedExit, currency);
 
@@ -176,17 +177,17 @@ export function PayoutSimulator({ runId, clauseId }: { runId: string; clauseId: 
           value={selectedExit ?? minExit}
           aria-valuetext={sliderText}
           onChange={(event) => void requestPayout(event.target.value)}
+          onClick={(event) => {
+            if (requestSeq.current === 0) void requestPayout(event.currentTarget.value);
+          }}
           onKeyDown={onSliderKeyDown}
         />{" "}
         <span>{sliderText}</span>
       </div>
-      {context.conversion_point != null && (
+      {conversionPoint !== null && (
         <p>
-          Conversion point: {formatAmount(context.conversion_point, currency)}{" "}
-          <button
-            type="button"
-            onClick={() => void requestPayout(context.conversion_point as string)}
-          >
+          Conversion point: {formatAmount(conversionPoint, currency)}{" "}
+          <button type="button" onClick={() => void requestPayout(conversionPoint)}>
             Jump to conversion point
           </button>
         </p>

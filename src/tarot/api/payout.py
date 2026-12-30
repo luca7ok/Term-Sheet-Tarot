@@ -1,24 +1,21 @@
 """Pure helpers that turn a run trace and W2-21 deal terms into payout context and results."""
 
 import json
-from collections.abc import Callable
-from decimal import ROUND_CEILING, ROUND_DOWN, Context, Decimal, InvalidOperation, localcontext
-from typing import Annotated, NamedTuple
+from decimal import ROUND_CEILING, ROUND_DOWN, Context, Decimal, localcontext
+from typing import NamedTuple
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from tarot.api.models import PayoutContext, PayoutResponse
 from tarot.ontology import ClauseType
 from tarot.schemas import Status, TraceRecord
 from tarot.schemas.deal import DealTermName, DealTerms
 from tarot.schemas.extraction import DividendsIncluded, ExtractedClause, StatedSeniority
-from tarot.schemas.scoring import Money
 from tarot.simulation.payout import MICRO, preferred_holder, simulate_payout
 from tarot.slice.confirm import Choice, ChoiceRejected, settle
 from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, other_series, supply, typed_value
 
-_EXIT_VALUE: TypeAdapter[Decimal] = TypeAdapter(Annotated[Money, Field(ge=0)])
 _CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 _MONEY_MAX = Decimal(10**15)
 _DEFAULT_MAX = Decimal(1_000_000)
@@ -38,18 +35,6 @@ class _Prepared(NamedTuple):
     currency: str | None = None
 
 
-def parse_exit_value(raw: str) -> Decimal:
-    """Parse an exact exit value string and reject negative, NaN/Inf, or out-of-range values."""
-    try:
-        value = Decimal(raw)
-    except InvalidOperation as error:
-        raise ValueError(f"exit_value: {raw!r} is not a number") from error
-    try:
-        return _EXIT_VALUE.validate_python(value)
-    except ValidationError as error:
-        raise ValueError(f"exit_value: {error.errors()[0]['msg']}") from error
-
-
 def _plain(value: Decimal) -> Decimal:
     zero_clean = +value
     if zero_clean.is_zero():
@@ -57,13 +42,16 @@ def _plain(value: Decimal) -> Decimal:
     return Decimal(format(zero_clean.normalize(), "f"))
 
 
-def _newest_extraction(records: list[TraceRecord]) -> dict[str, TraceRecord]:
+def _newest_extraction(records: list[TraceRecord], run_id: str) -> dict[str, TraceRecord]:
     newest: dict[str, TraceRecord] = {}
     for record in records:
         if record.step == "extract" and record.clause_id is not None:
             if record.clause_id in newest:
                 newest = {}
             newest[record.clause_id] = record
+    expected = [record.input.get("clauses") for record in newest.values()][-1:]
+    if expected != [len(newest)]:
+        raise ValueError(f"run {run_id!r} has no complete extraction: extract the clauses again")
     return newest
 
 
@@ -97,7 +85,7 @@ def _load_clause(
     records: list[TraceRecord],
     newest: dict[str, TraceRecord],
     clause_id: str,
-    load_text: Callable[[], str],
+    document_text: str,
 ) -> ExtractedClause:
     extraction = newest[clause_id]
     clause = ExtractedClause.model_validate_json(json.dumps(extraction.output))
@@ -117,7 +105,7 @@ def _load_clause(
         and record.output.get("clause_type") == clause_type
         and "attributes" in record.output
     ]
-    return settle(clause, choices, load_text(), others)
+    return settle(clause, choices, document_text, others)
 
 
 def _clause_block_reason(clause: ExtractedClause) -> str | None:
@@ -151,15 +139,19 @@ def _missing_for_payout(deal: DealTerms) -> tuple[DealTermName, ...]:
 
 
 def _prepare(
+    run_id: str,
     records: list[TraceRecord],
     clause_id: str,
-    load_text: Callable[[], str],
+    document_text: str,
 ) -> _Prepared | None:
-    newest = _newest_extraction(records)
+    try:
+        newest = _newest_extraction(records, run_id)
+    except ValueError as error:
+        return _Prepared(None, False, Status.needs_review, str(error))
     if clause_id not in newest:
         return None
     try:
-        clause = _load_clause(records, newest, clause_id, load_text)
+        clause = _load_clause(records, newest, clause_id, document_text)
     except (ChoiceRejected, KeyError, ValidationError, ValueError) as error:
         return _Prepared(None, False, Status.needs_review, str(error))
     try:
@@ -257,9 +249,9 @@ def build_payout_context(
     run_id: str,
     clause_id: str,
     records: list[TraceRecord],
-    load_text: Callable[[], str],
+    document_text: str,
 ) -> PayoutContext | None:
-    prepared = _prepare(records, clause_id, load_text)
+    prepared = _prepare(run_id, records, clause_id, document_text)
     if prepared is None:
         return None
     if prepared.status is not Status.ok or prepared.clause is None:
@@ -314,9 +306,9 @@ def compute_payout(
     clause_id: str,
     exit_value: Decimal,
     records: list[TraceRecord],
-    load_text: Callable[[], str],
+    document_text: str,
 ) -> PayoutResponse | None:
-    prepared = _prepare(records, clause_id, load_text)
+    prepared = _prepare(run_id, records, clause_id, document_text)
     if prepared is None:
         return None
     if prepared.status is not Status.ok or prepared.clause is None:

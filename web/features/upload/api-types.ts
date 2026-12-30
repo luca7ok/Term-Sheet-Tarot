@@ -415,13 +415,6 @@ export interface components {
             /** Benchmark Conversion Point */
             benchmark_conversion_point?: string | null;
         };
-        /** PayoutRequest */
-        PayoutRequest: {
-            /** Clause Id */
-            clause_id: string;
-            /** Exit Value */
-            exit_value: string;
-        };
         /** PayoutResponse */
         PayoutResponse: {
             /** Run Id */
@@ -889,7 +882,10 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PayoutRequest"];
+                "application/json": {
+                    clause_id: string;
+                    exit_value: string;
+                };
             };
         };
         responses: {

@@ -652,7 +652,12 @@ def test_payout_at_exit_zero_works_without_negative_zero(tmp_path):
     "payload",
     [
         {"exit_value": "-1"},
+        {"exit_value": "-0"},
         {"exit_value": "-0.000001"},
+        {"exit_value": "+100"},
+        {"exit_value": " 100 "},
+        {"exit_value": "100_000"},
+        {"exit_value": "1e6"},
         {"exit_value": "NaN"},
         {"exit_value": "Infinity"},
         {"exit_value": "-Infinity"},
@@ -791,7 +796,7 @@ def test_payout_honors_user_supplied_deal_term_and_foreign_currency(tmp_path):
     }
 
 
-def test_deal_endpoint_refuses_quarantined_run(tmp_path):
+def test_deal_and_payout_endpoints_refuse_quarantined_run(tmp_path):
     def flag(deps):
         deps.check_policy = lambda text, policy: PolicyResult(
             policy=policy, score=0.9, threshold=0.5
@@ -799,10 +804,51 @@ def test_deal_endpoint_refuses_quarantined_run(tmp_path):
 
     client = make_client(tmp_path, factory=deps_with(tmp_path, flag))
     state = read(client, ONE_X)
+    run_id = state["run_id"]
 
-    response = client.post(f"/api/runs/{state['run_id']}/deal")
+    assert client.post(f"/api/runs/{run_id}/deal").status_code == 409
+    assert client.get(f"/api/runs/{run_id}/payout", params={"clause_id": "lp-1"}).status_code == 409
+    assert (
+        client.post(
+            f"/api/runs/{run_id}/payout", json={"clause_id": "lp-1", "exit_value": "0"}
+        ).status_code
+        == 409
+    )
 
-    assert response.status_code == 409
+
+def test_payout_refuses_incomplete_extraction_trace(tmp_path):
+    client = payout_client(tmp_path)
+    run_id, clause_id, _ = upload_with_deal(client)
+    trace_path = tmp_path / "data" / "runs" / run_id / "trace.jsonl"
+    trace_path.write_text(trace_path.read_text().replace('"clauses": 1', '"clauses": 2'))
+    trace_path.write_text(trace_path.read_text().replace('"clauses":1', '"clauses":2'))
+
+    context = client.get(f"/api/runs/{run_id}/payout", params={"clause_id": clause_id})
+
+    assert context.status_code == 200
+    assert context.json()["status"] == "needs_review"
+    assert "no complete extraction" in context.json()["reason"]
+
+
+def test_payout_refuses_modified_document_or_missing_digest(tmp_path):
+    client = payout_client(tmp_path)
+    run_id, clause_id, _ = upload_with_deal(client)
+    trace_path = tmp_path / "data" / "runs" / run_id / "trace.jsonl"
+    lines = [json.loads(line) for line in trace_path.read_text().splitlines()]
+    lines[1]["text_sha256"] = "0" * 64
+    trace_path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+
+    changed = client.get(f"/api/runs/{run_id}/payout", params={"clause_id": clause_id})
+    assert changed.status_code == 409
+    assert "changed since this run started" in changed.json()["detail"]
+
+    lines[1]["text_sha256"] = None
+    trace_path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    missing_hash = client.post(
+        f"/api/runs/{run_id}/payout", json={"clause_id": clause_id, "exit_value": "0"}
+    )
+    assert missing_hash.status_code == 409
+    assert "does not record which document text it read" in missing_hash.json()["detail"]
 
 
 def test_payout_honors_confirm_value_on_clause(tmp_path):

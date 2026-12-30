@@ -1,13 +1,22 @@
+import re
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import StrictBool
+from pydantic import BeforeValidator, Field, StrictBool
 
 from tarot.policy import PolicyResult
 from tarot.schemas import RunId, Status, TarotModel
 from tarot.schemas.deal import DealTermName
-from tarot.schemas.scoring import NonEmpty, PayoutResult
+from tarot.schemas.scoring import Money, NonEmpty, PayoutResult
 from tarot.slice.run import ClauseReading
+
+_PLAIN_DECIMAL = re.compile(r"\A[0-9]+(?:\.[0-9]{1,6})?\Z")
+
+
+def _plain_non_negative_money(value: object) -> object:
+    if isinstance(value, str) and not _PLAIN_DECIMAL.fullmatch(value):
+        raise ValueError("must be plain non-negative decimal digits with up to 6 decimals")
+    return value
 
 
 class UploadAccepted(TarotModel):
@@ -39,7 +48,7 @@ class RunState(TarotModel):
 
 class PayoutRequest(TarotModel):
     clause_id: NonEmpty
-    exit_value: NonEmpty
+    exit_value: Annotated[Money, Field(ge=0), BeforeValidator(_plain_non_negative_money)]
 
 
 class PayoutContext(TarotModel):
