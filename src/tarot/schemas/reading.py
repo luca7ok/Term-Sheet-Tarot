@@ -184,6 +184,9 @@ class Spread(TarotModel):
     future: Annotated[FutureCard | InsufficientData, Field(discriminator="kind")]
     patterns: tuple[NonEmpty, ...] = Field(description="Matched risk patterns. Not in any score")
     not_checked: tuple[NonEmpty, ...] = Field(
-        description="Clauses that no pattern was tested on, so their risk is unknown"
+        description=(
+            "Clauses that no risk pattern was tested on; finding no pattern for them does not"
+            " mean they are safe"
+        )
     )
     future_rules_version: NonEmpty

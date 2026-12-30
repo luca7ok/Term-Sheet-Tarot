@@ -802,10 +802,11 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         """Draw the Economics, Control and Future cards from the clauses, patterns and
         down_round_share forecast of the run. Call forecast_market for down_round_share with a
         horizon of 4 or more in this run first. A position without a scored clause or a forecast
-        is "Insufficient data", and each position lists in held the clauses of its domain that
-        were not drawn because their status is not ok. The Future card adds runway_months, from
-        forecast_runway, only when company_id has 12 or more months of KPIs; otherwise it says it
-        is market-only."""
+        is "Insufficient data". The Economics and Control positions list in held the clauses of
+        their domain that were not drawn because their status is not ok. runway_months is the
+        runway the caller supplies. It counts only when company_id has 12 or more months of KPIs,
+        and it is refused otherwise. Without runway_months the Future card says it is
+        market-only."""
         d = deps()
         run = _open_run(d, document_id, run_id)
         kpi = get_kpi_series(d.store, company_id) if company_id is not None else None
