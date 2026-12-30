@@ -41,6 +41,7 @@ class FutureRules(TarotModel):
     forecast_quarters: Count
     min_kpi_months: Count
     runway_horizon_months: Count
+    compare_decimals: Annotated[int, Field(ge=0, strict=True)]
 
     @model_validator(mode="after")
     def _kpi_threshold_matches_the_kpi_sheet(self) -> Self:
@@ -60,6 +61,11 @@ FUTURE = load_future_rules(RULES_DIR / "future_card.yaml")
 
 def _half_up(value: Fraction) -> int:
     return math.floor(value + Fraction(1, 2))
+
+
+def _compared(value: float | Fraction) -> Fraction:
+    unit = 10**FUTURE.compare_decimals
+    return Fraction(_half_up(Fraction(value) * unit), unit)
 
 
 def _runway_score(months: RunwayMonths) -> Fraction:
@@ -82,8 +88,8 @@ def _future(
             f" {FUTURE.forecast_quarters} quarters needed"
         )
     median = forecast.levels.index(0.5)
-    expected = sum(Fraction(q.quantiles[median]) for q in ahead) / len(ahead)
-    past = [Fraction(point.value) for point in forecast.history]
+    expected = _compared(sum(Fraction(q.quantiles[median]) for q in ahead) / len(ahead))
+    past = [_compared(point.value) for point in forecast.history]
     below = sum(value < expected for value in past)
     market = Fraction(100 * below, len(past))
     runway = None if runway_months is None else _runway_score(runway_months)

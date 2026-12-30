@@ -1,5 +1,6 @@
 import hashlib
 import re
+import struct
 import subprocess
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -1124,3 +1125,19 @@ def test_drawing_calls_no_model_and_gives_the_same_spread_every_time(tmp_path):
 
     assert replayed == first == record.output
     assert deps.llm is None
+
+
+def test_a_forecast_from_a_float32_model_equal_to_every_past_quarter_counts_none_below(tmp_path):
+    deps = spread_run(tmp_path, *SPREAD_CLAUSES, horizon=0)
+    rows = [
+        f"down_round_share,{2020 + i // 4}-Q{i % 4 + 1},17.1,percent,https://example.com/synthetic"
+        for i in range(20)
+    ]
+    deps.market_data.write_text("series_id,quarter,value,unit,source_url\n" + "\n".join(rows))
+    float32 = struct.unpack("f", struct.pack("f", 17.1))[0]
+    deps.load_forecaster = lambda: lambda values, horizon: [[float32] * 21] * horizon
+    call(deps, "forecast_market", series_id="down_round_share", horizon=4, **HANDLES)
+
+    future = drawn(deps)["spread"]["future"]
+
+    assert (future["forecast"], future["quarters_below"], future["score"]) == (17.1, 0, 0)

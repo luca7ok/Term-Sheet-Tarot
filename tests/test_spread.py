@@ -1,3 +1,4 @@
+import struct
 from itertools import permutations
 
 import pytest
@@ -71,6 +72,32 @@ def test_a_past_quarter_equal_to_the_forecast_is_not_counted_as_below_it():
     drawn = future(forecast=forecast(history))
     assert drawn.forecast == 20.0
     assert (drawn.quarters_below, drawn.market_score, drawn.score) == (15, 75.0, 75)
+
+
+def as_float32(value):
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+@pytest.mark.parametrize(
+    ("medians", "value"),
+    [
+        ((15.0, 15.4, 15.0, 15.4), 15.2),
+        ((as_float32(17.1),) * 4, 17.1),
+        ((as_float32(99.9),) * 4, 99.9),
+    ],
+)
+def test_a_quarter_equal_to_the_forecast_in_the_data_is_not_below_it_after_float_noise(
+    medians, value
+):
+    drawn = future(forecast=forecast([value] * 20, medians=medians))
+    assert (drawn.forecast, drawn.quarters_below, drawn.score) == (value, 0, 0)
+
+
+def test_a_quarter_one_unit_of_the_compared_precision_below_the_forecast_is_counted():
+    drawn = future(
+        forecast=forecast([17.0999, 17.1, 17.1001, 17.0999], medians=(as_float32(17.1),) * 4)
+    )
+    assert (drawn.forecast, drawn.quarters_below, drawn.score) == (17.1, 2, 50)
 
 
 def test_the_forecast_is_the_mean_of_the_medians_of_the_next_4_quarters_only():
@@ -295,6 +322,7 @@ def test_the_future_constants_are_a_draft_in_their_own_file():
         "forecast_quarters": 4,
         "min_kpi_months": 12,
         "runway_horizon_months": 24,
+        "compare_decimals": 4,
     }
     assert draw_spread([], [], None).future_rules_version == "0.1-draft"
 
@@ -305,6 +333,7 @@ def test_the_future_constants_are_a_draft_in_their_own_file():
         ({"min_kpi_months": 6}, "min_kpi_months must be 12, the threshold of a KPI sheet"),
         ({"forecast_quarters": 0}, "greater than or equal to 1"),
         ({"runway_horizon_months": "24"}, "valid integer"),
+        ({"compare_decimals": -1}, "greater than or equal to 0"),
     ],
 )
 def test_bad_future_constants_are_refused(tmp_path, change, message):
