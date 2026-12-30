@@ -906,6 +906,7 @@ DRAG_REPLY = {
     "founder_carve_outs": quoted(False, "The Founders are also bound"),
 }
 PRICED_ROUND = {"instrument": "priced_round", "confidence": 0.9, "quote": "Series A Preferred"}
+SAFE_REPLY = {"instrument": "safe", "confidence": 0.6, "quote": "SAFE"}
 RUN = {"document_id": "d", "run_id": "r1"}
 LIQUIDATION = "Extract the liquidation preference"
 DRAG_ALONG = "Extract the drag-along right"
@@ -1132,6 +1133,58 @@ def test_a_classification_in_doubt_is_traced_as_needs_review(tmp_path):
         "reason": "quote is not an exact substring of the block",
     }
     assert traces.read("r1", filing.runs)[-1].status == "needs_review"
+
+
+SAFE_TEXT = f"{ONE_X} This SAFE converts at the next financing."
+NOT_SCORED = {
+    "safe": "the document is classified as safe: its clauses are listed, not scored",
+    "unsupported": "the document is classified as unsupported: its clauses are listed, not scored",
+    "doubt": "the instrument type is not settled: its clauses are listed, not scored",
+}
+
+
+@pytest.mark.parametrize(
+    ("classified", "reason"),
+    [
+        (SAFE_REPLY, NOT_SCORED["safe"]),
+        (SAFE_REPLY | {"instrument": "unsupported"}, NOT_SCORED["unsupported"]),
+        (SAFE_REPLY | {"quote": "SAFE Converts"}, NOT_SCORED["doubt"]),
+    ],
+)
+def test_the_clauses_of_a_document_that_is_not_a_priced_round_are_not_scored(
+    tmp_path, classified, reason
+):
+    replies = {(CLASSIFY, "SAFE"): classified, (LIQUIDATION, "one times"): ONE_X_REPLY}
+    filing = filing_with(tmp_path, replies, SAFE_TEXT)
+    call(filing.deps, "classify_instrument", **RUN)
+
+    listed = call(filing.deps, "extract_clauses", **RUN).structured_content
+    handles = RUN | {"clause_id": LP1}
+    scored = call(filing.deps, "score_clause", **handles).structured_content
+    paid = call(filing.deps, "simulate_payout", **handles, **DEAL).structured_content
+    replies[(LIQUIDATION, "one times")] = BAD_QUOTE_REPLY
+    with_model(filing, replies)
+    call(filing.deps, "extract_clauses", **RUN)
+    confirmed = call(filing.deps, "confirm_value", **handles, attribute="multiple", value=1)
+
+    assert entries(listed)["liquidation_preference"]["clause"]["status"] == "ok"
+    assert confirmed.structured_content["clause"]["status"] == "ok"
+    for result in (scored, paid, confirmed.structured_content):
+        assert (result["status"], result["reason"], result["result"]) == ("ok", reason, None)
+
+
+def test_a_priced_round_classified_again_is_scored_again(tmp_path):
+    replies = {(CLASSIFY, "SAFE"): SAFE_REPLY, (LIQUIDATION, "one times"): ONE_X_REPLY}
+    filing = filing_with(tmp_path, replies, SAFE_TEXT)
+    call(filing.deps, "classify_instrument", **RUN)
+    call(filing.deps, "extract_clauses", **RUN)
+    replies[(CLASSIFY, "SAFE")] = PRICED_ROUND
+    with_model(filing, replies)
+    call(filing.deps, "classify_instrument", **RUN)
+
+    scored = call(filing.deps, "score_clause", **RUN, clause_id=LP1).structured_content
+
+    assert (scored["status"], scored["reason"], scored["result"]["score"]) == ("ok", None, 20)
 
 
 def test_a_document_missing_from_the_search_index_is_refused_without_a_trace(tmp_path):

@@ -96,7 +96,7 @@ from tarot.schemas.extraction import (
     to_gold,
 )
 from tarot.schemas.forecast import QuantileForecast
-from tarot.schemas.instrument import Classification
+from tarot.schemas.instrument import Classification, InstrumentType
 from tarot.schemas.ocr import OcrReading
 from tarot.schemas.scoring import PayoutResult, RuleResult
 from tarot.schemas.status import RowError
@@ -397,11 +397,30 @@ def _stored_clause(run: _Run, clause_id: str) -> ExtractedClause:
         ) from error
 
 
+def _not_scored(run: _Run) -> str | None:
+    classified = [record for record in run.records if record.step == "classify_instrument"]
+    if not classified:
+        return None
+    try:
+        result = InstrumentResult.model_validate_json(json.dumps(classified[-1].output))
+    except ValidationError as error:
+        run_id = classified[-1].run_id
+        raise ToolError(f"the classification in run {run_id!r} is not valid") from error
+    instrument = result.classification.instrument
+    if instrument is InstrumentType.priced_round:
+        return None
+    if instrument is None:
+        return "the instrument type is not settled: its clauses are listed, not scored"
+    return f"the document is classified as {instrument}: its clauses are listed, not scored"
+
+
 def _score(
     run: _Run, clause_id: str, clause: ExtractedClause
 ) -> tuple[Status, str | None, RuleResult | None]:
     if clause.status is not Status.ok:
         return clause.status, _held_reason(run, clause_id, clause), None
+    if reason := _not_scored(run):
+        return clause.status, reason, None
     try:
         return clause.status, None, score_clause(clause, rules_for(clause.clause_type))
     except RuleError as error:
@@ -1147,6 +1166,8 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         sources: dict[str, Literal["caller", "deal_terms"]] = dict.fromkeys(amounts, "caller")
         if status is not Status.ok:
             reason = _held_reason(run, clause_id, clause)
+        elif not_scored := _not_scored(run):
+            reason = not_scored
         elif _shares_the_exit(run, clause):
             status, reason = Status.needs_review, _OTHER_PREFERRED
         else:
@@ -1157,7 +1178,7 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
                 amounts |= from_deal.amounts
                 sources |= dict.fromkeys(from_deal.amounts, "deal_terms")
                 currency = from_deal.currency
-        if status is Status.ok:
+        if status is Status.ok and reason is None:
             try:
                 payout = simulate_payout(clause, **amounts)
             except ValidationError as error:
