@@ -1,0 +1,212 @@
+"""A thin HTTP layer: it validates an upload and calls the ingest tool and the slice."""
+
+import logging
+import sqlite3
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cache, partial
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import anyio
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
+from mcp.client.client import Client
+from mcp.types import TextContent
+from qdrant_client.http.exceptions import ApiException
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from tarot import traces
+from tarot.api.models import Problem, RunState, StepDone, UploadAccepted, UploadResult
+from tarot.llm import LlmClient, LlmError
+from tarot.mcp_server.server import Deps, IngestResult, build_server, default_deps
+from tarot.retention import DOCUMENT_SUFFIXES, has_upload_record
+from tarot.schemas import RunId
+from tarot.slice.run import ClauseReading, run_slice
+
+MAX_UPLOAD_BYTES = 20_000_000
+# the multipart boundaries and headers around the file
+_FORM_BYTES = 16_384
+_LOCAL_HOSTS = ["127.0.0.1", "localhost"]
+_NOT_PROCESSED = "The upload could not be processed. The server log has the reason"
+
+log = logging.getLogger(__name__)
+
+
+class _Refused(Exception):
+    """The message is written for the user and names no server path."""
+
+
+def _too_large(max_bytes: int) -> str:
+    return f"The file is larger than the limit of {max_bytes} bytes"
+
+
+class _Guard:
+    """Refuses requests from other sites, and cuts an oversized body off while it arrives."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # there are no accounts, so any page the user visits could otherwise post to this API
+        origin = Headers(scope=scope).get("origin")
+        if origin is not None and urlsplit(origin).hostname not in _LOCAL_HOSTS:
+            refusal = JSONResponse({"detail": "Requests from other sites are refused"}, 403)
+            await refusal(scope, receive, send)
+            return
+        received = 0
+
+        async def limited() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > self.max_bytes + _FORM_BYTES:
+                raise HTTPException(413, _too_large(self.max_bytes))
+            return message
+
+        await self.app(scope, limited, send)
+
+
+async def _call_ingest(deps: Deps, path: Path, run_id: str) -> IngestResult:
+    async with Client(build_server(lambda: deps)) as client:
+        arguments = {"path": str(path), "run_id": run_id}
+        result = await client.call_tool("ingest_document", arguments)
+    if not result.is_error:
+        return IngestResult.model_validate(result.structured_content)
+    text = "".join(c.text for c in result.content if isinstance(c, TextContent))
+    reason = text.removeprefix("Error executing tool ingest_document").removeprefix(": ")
+    # the tool names the stored file or its path, and the user knows neither
+    reason = reason.replace(str(path), "The file").replace(path.name, "The file")
+    raise _Refused(reason or _NOT_PROCESSED)
+
+
+def _message(error: BaseException) -> str:
+    match error:
+        case _Refused():
+            return str(error)
+        case LlmError():
+            return "The model service is unavailable, so the term sheet was not read"
+        case ApiException():
+            return "The search index is unavailable"
+        case sqlite3.Error():
+            return "The database is unavailable"
+        case _:
+            return _NOT_PROCESSED
+
+
+def _log_failure(run_id: str, future: Future[UploadResult]) -> None:
+    if (error := future.exception()) is not None:
+        # types only for the rest: their text can quote the document
+        detail = error if isinstance(error, _Refused | LlmError) else type(error).__name__
+        log.error("run %s failed: %s (cause: %r)", run_id, detail, type(error.__cause__))
+
+
+class _Job:
+    def __init__(self) -> None:
+        self.runs: Path | None = None
+        self.steps: tuple[StepDone, ...] = ()
+        self.future: Future[UploadResult]
+
+
+def _read_upload(deps: Deps, content: bytes, suffix: str, run_id: str) -> UploadResult:
+    deps.upload_dir.mkdir(parents=True, exist_ok=True)
+    path = deps.upload_dir / f"{uuid4().hex}{suffix}"
+    path.write_bytes(content)
+    try:
+        ingested = anyio.run(_call_ingest, deps, path, run_id)
+    finally:
+        # a file with an upload record is left for retention to delete
+        if not has_upload_record(deps.store, path.name):
+            path.unlink(missing_ok=True)
+    readings: tuple[ClauseReading, ...] = ()
+    if ingested.status == "ok":
+        client = deps.llm or LlmClient()
+        readings = run_slice(ingested.document_id, run_id, deps, client, runs=deps.runs)
+    return UploadResult(
+        status=ingested.status,
+        document_id=ingested.document_id,
+        policy=ingested.policy,
+        readings=readings,
+    )
+
+
+def create_app(
+    deps_factory: Callable[[], Deps] = default_deps, *, max_bytes: int = MAX_UPLOAD_BYTES
+) -> FastAPI:
+    app = FastAPI(title="Term Sheet Tarot")
+    app.add_middleware(_Guard, max_bytes=max_bytes)
+    # against DNS rebinding, which would let another site read the answers
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=_LOCAL_HOSTS)
+    deps = cache(deps_factory)
+    # one thread, because sqlite stays on the thread that opened it
+    worker = ThreadPoolExecutor(max_workers=1)
+    # shortcut: jobs live in memory until restart, drop old ones when a server runs for long
+    jobs: dict[str, _Job] = {}
+
+    def work(job: _Job, content: bytes, suffix: str, run_id: str) -> UploadResult:
+        try:
+            d = deps()
+        except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            raise _Refused(
+                "The server could not start: a required service or file is not available"
+            ) from error
+        job.runs = d.runs
+        return _read_upload(d, content, suffix, run_id)
+
+    @app.post(
+        "/api/uploads",
+        status_code=202,
+        responses={code: {"model": Problem} for code in (400, 403, 413, 415)},
+    )
+    def upload(file: UploadFile) -> UploadAccepted:
+        suffix = PurePosixPath(file.filename or "").suffix.lower()
+        if suffix not in DOCUMENT_SUFFIXES:
+            accepted = ", ".join(sorted(DOCUMENT_SUFFIXES))
+            raise HTTPException(415, f"This file type is not accepted. Use one of: {accepted}")
+        content = file.file.read(max_bytes + 1)
+        if not content:
+            raise HTTPException(400, "The file is empty")
+        if len(content) > max_bytes:
+            raise HTTPException(413, _too_large(max_bytes))
+        run_id = uuid4().hex
+        jobs[run_id] = job = _Job()
+        job.future = worker.submit(work, job, content, suffix, run_id)
+        job.future.add_done_callback(partial(_log_failure, run_id))
+        return UploadAccepted(run_id=run_id)
+
+    @app.get("/api/runs/{run_id}", responses={404: {"model": Problem}})
+    def run_state(run_id: RunId) -> RunState:
+        job = jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
+        # read before the trace, so that a finished run never shows fewer steps than it ran
+        done = job.future.done()
+        if job.runs is not None:
+            try:
+                records = traces.read(run_id, job.runs)
+            except FileNotFoundError:
+                records = []
+            except ValueError:
+                # a line that is still being written: keep the steps of the last read
+                records = None
+            if records is not None:
+                job.steps = tuple(
+                    StepDone(step=r.step, clause_id=r.clause_id, status=r.status) for r in records
+                )
+        if not done:
+            return RunState(run_id=run_id, state="running", steps=job.steps)
+        if (error := job.future.exception()) is not None:
+            return RunState(run_id=run_id, state="failed", steps=job.steps, error=_message(error))
+        return RunState(run_id=run_id, state="done", steps=job.steps, result=job.future.result())
+
+    return app
+
+
+app = create_app()

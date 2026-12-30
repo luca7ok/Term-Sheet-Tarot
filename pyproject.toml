@@ -4,15 +4,18 @@ version = "0.1.0"
 description = "Turns a venture term sheet into a grounded risk table and a three-card tarot reading."
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "fastapi>=0.170.4",
     "httpx>=0.28.1",
     "mcp>=2.3",
     "networkx>=3.7",
     "openpyxl>=3.1.5",
     "pydantic>=2.14.3",
     "pydantic-ai>=2.84.0",
+    "python-multipart>=0.0.34",
     "pyyaml>=6.0.3",
     "qdrant-client>=1.20.0",
     "tokenizers>=0.23.3",
+    "uvicorn>=0.54.0",
 ]
 
 [project.optional-dependencies]
