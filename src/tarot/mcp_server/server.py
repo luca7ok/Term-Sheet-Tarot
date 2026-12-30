@@ -1161,6 +1161,11 @@ def build_server(deps_factory: Callable[[], Deps] = default_deps) -> MCPServer:
         amounts = {name: _number(name, text) for name, text in given.items() if text is not None}
         run = _open_run(d, document_id, run_id)
         clause = _stored_clause(run, clause_id)
+        if clause.clause_type is not ClauseType.liquidation_preference:
+            raise ToolError(
+                f"clause {clause_id!r} is {clause.clause_type}: "
+                "only a liquidation preference has a payout"
+            )
         status, reason, payout = clause.status, None, None
         currency = None
         sources: dict[str, Literal["caller", "deal_terms"]] = dict.fromkeys(amounts, "caller")

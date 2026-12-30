@@ -1206,3 +1206,33 @@ def test_a_document_missing_from_the_search_index_is_refused_without_a_trace(tmp
 
     assert "'d' has chunks but none are in the search index" in text
     assert not deps.runs.exists()
+
+
+@pytest.mark.parametrize(
+    ("replies", "sections"),
+    [
+        ({(LIQUIDATION, "one times"): ONE_X_REPLY}, (ONE_X, DRAG)),
+        (
+            {
+                (LIQUIDATION, "one times"): SERIES_B_REPLY,
+                (LIQUIDATION, "two times"): SENIOR_TO_COMMON,
+            },
+            (SERIES_B, TWO_X_SENIOR, DRAG),
+        ),
+    ],
+)
+def test_only_a_liquidation_preference_has_a_payout(tmp_path, replies, sections):
+    filing = filing_with(
+        tmp_path, replies | {(DRAG_ALONG, "Board approves"): DRAG_REPLY}, *sections
+    )
+    listed = call(filing.deps, "extract_clauses", **RUN).structured_content
+    drag = entries(listed)["drag_along"]["clause"]
+    before = trace_bytes(filing)
+
+    text = refusal(filing.deps, "simulate_payout", **RUN, clause_id=drag["clause_id"], **DEAL)
+
+    assert drag["status"] == "ok"
+    assert text.endswith(
+        "clause 'd/drag_along/1' is drag_along: only a liquidation preference has a payout"
+    )
+    assert trace_bytes(filing) == before
