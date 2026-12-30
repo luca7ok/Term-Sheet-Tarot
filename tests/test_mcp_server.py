@@ -27,9 +27,11 @@ from tarot.ingest.chunk import chunk
 from tarot.ingest.index import index_chunks
 from tarot.ingest.parse import PARSER_VERSION, Store, parse_and_store
 from tarot.llm import LlmClient
+from tarot.mcp_server import server
 from tarot.mcp_server.server import Deps, build_server
 from tarot.ontology.clauses import ClauseType
 from tarot.policy import Policy, PolicyResult, PolicyServiceError
+from tarot.retention import append_trace
 from tarot.schemas import (
     ChunkingVariant,
     DocumentSource,
@@ -1254,3 +1256,30 @@ def test_extracting_again_lists_the_confirmed_values_that_no_longer_count(tmp_pa
     assert again["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
     assert scored["status"] == "needs_review"
     assert third["dropped"] == []
+
+
+def test_a_confirmed_value_is_listed_as_dropped_after_an_interrupted_extraction(
+    tmp_path, monkeypatch
+):
+    filing = filing_with(tmp_path, {(LIQUIDATION, "one times"): BAD_QUOTE_REPLY}, ONE_X)
+    call(filing.deps, "extract_clauses", **RUN)
+    call(filing.deps, "confirm_value", **RUN, clause_id=LP1, attribute="multiple", value=1)
+    written = []
+
+    def disk_full_at_the_third_write(*arguments):
+        written.append(arguments)
+        if len(written) == 3:
+            raise OSError("No space left on device")
+        return append_trace(*arguments)
+
+    monkeypatch.setattr(server, "append_trace", disk_full_at_the_third_write)
+    assert call(filing.deps, "extract_clauses", **RUN).is_error
+    monkeypatch.setattr(server, "append_trace", append_trace)
+
+    interrupted = refusal(filing.deps, "score_clause", **RUN, clause_id=LP1)
+    after = call(filing.deps, "extract_clauses", **RUN).structured_content
+    again = call(filing.deps, "extract_clauses", **RUN).structured_content
+
+    assert "has no complete extraction" in interrupted
+    assert after["dropped"] == [{"clause_id": LP1, "attribute": "multiple", "value": 1}]
+    assert again["dropped"] == []

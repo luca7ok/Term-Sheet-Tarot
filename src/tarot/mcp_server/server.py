@@ -509,8 +509,10 @@ def _choices_given_so_far(records: list[TraceRecord]) -> tuple[DroppedChoice, ..
     for record in records:
         if record.step == "extract" and record.clause_id is not None:
             if record.clause_id in extracted:
-                extracted, given = set(), {}
+                extracted = set()
             extracted.add(record.clause_id)
+            if record.input.get("clauses") == len(extracted):
+                given = {}
         elif record.step == "confirm_value":
             choice = DroppedChoice.model_validate(
                 {key: record.input[key] for key in DroppedChoice.model_fields}
