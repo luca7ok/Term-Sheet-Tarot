@@ -1,10 +1,12 @@
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, StrictInt, model_validator
 
+from tarot.ontology.clauses import ClauseType
 from tarot.schemas.base import TarotModel
 from tarot.schemas.extraction import ExtractedClause
+from tarot.schemas.forecast import Quarter, Value
 from tarot.schemas.scoring import NonEmpty, PayoutResult, RuleResult
 from tarot.schemas.status import Status
 
@@ -111,3 +113,68 @@ class VerifierReport(TarotModel):
         if self.passed == bool(self.failures):
             raise ValueError("a report passes if and only if it has no failures")
         return self
+
+
+Score = Annotated[int, Field(ge=0, le=100, strict=True)]
+RunwayMonths = Annotated[StrictInt, Field(ge=0)] | Literal["beyond_horizon"]
+
+
+class ScoredClause(TarotModel):
+    clause_id: NonEmpty
+    clause_type: ClauseType
+    status: Status
+    result: RuleResult | None
+
+    @model_validator(mode="after")
+    def _only_an_ok_clause_has_a_score(self) -> Self:
+        if (self.status is Status.ok) != (self.result is not None):
+            raise ValueError("a clause has a rule result if and only if its status is ok")
+        return self
+
+
+class InsufficientData(TarotModel):
+    kind: Literal["insufficient_data"] = "insufficient_data"
+    label: Literal["Insufficient data"] = "Insufficient data"
+    reason: NonEmpty
+
+
+class ClauseCard(TarotModel):
+    kind: Literal["card"] = "card"
+    card: Card
+    score: Score
+    clause_id: NonEmpty
+    clause_type: ClauseType
+    worse_than_benchmark: StrictBool
+
+
+class FutureCard(TarotModel):
+    kind: Literal["card"] = "card"
+    card: Card
+    score: Score
+    series_id: NonEmpty
+    forecast: Value = Field(description="The mean of the medians of the next quarters")
+    forecast_quarters: tuple[Quarter, ...] = Field(min_length=1)
+    quarters_below: int = Field(ge=0, strict=True)
+    quarters_counted: int = Field(ge=1, strict=True)
+    market_score: Value
+    runway_months: RunwayMonths | None = Field(description="Given by the caller")
+    runway_score: Value | None
+    market_only: NonEmpty | None = Field(description="Why the runway is not in the score")
+
+    @model_validator(mode="after")
+    def _runway_is_scored_or_explained(self) -> Self:
+        if self.quarters_below > self.quarters_counted:
+            raise ValueError("more quarters below the forecast than quarters counted")
+        if (self.runway_score is None) == (self.market_only is None):
+            raise ValueError("a Future card has a runway score or says why it is market-only")
+        if self.runway_score is not None and self.runway_months is None:
+            raise ValueError("a runway score needs the runway months")
+        return self
+
+
+class Spread(TarotModel):
+    economics: Annotated[ClauseCard | InsufficientData, Field(discriminator="kind")]
+    control: Annotated[ClauseCard | InsufficientData, Field(discriminator="kind")]
+    future: Annotated[FutureCard | InsufficientData, Field(discriminator="kind")]
+    patterns: tuple[NonEmpty, ...] = Field(description="Matched risk patterns. Not in any score")
+    future_rules_version: NonEmpty
