@@ -1,11 +1,12 @@
 import re
 
 import pytest
+from pydantic import ValidationError
 from test_deal import Chunk, model
 
 from tarot.schemas import Span, Status
 from tarot.schemas.extraction import Evidence
-from tarot.schemas.instrument import InstrumentType
+from tarot.schemas.instrument import Classification, InstrumentType
 from tarot.slice.classify import classify
 
 PRICED = (
@@ -129,9 +130,19 @@ def test_a_quote_that_does_not_show_the_type_is_retried_then_needs_review(
     assert len(requests) == 2
 
 
-def test_a_priced_round_that_mentions_notes_elsewhere_is_still_a_priced_round():
-    text = f"{PRICED}Conversion: every outstanding convertible note converts at closing.\n"
+NOTES_CONVERT = "Conversion: every outstanding convertible note converts at closing."
 
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{PRICED}{NOTES_CONVERT}\n",
+        f"{NOTES_CONVERT}\n{PRICED}",
+        f"{NOTES_CONVERT} {PRICED}",
+        PRICED.replace("Inc.\n", f"Inc. {NOTES_CONVERT}\n"),
+    ],
+)
+def test_a_priced_round_that_mentions_notes_elsewhere_is_still_a_priced_round(text):
     found, _ = run(text, reply("priced_round", "Series A Preferred Stock"))
 
     assert (found.status, found.instrument) == (Status.ok, InstrumentType.priced_round)
@@ -207,3 +218,25 @@ def test_a_document_without_text_is_missing_evidence_and_asks_no_model():
     assert (found.status, found.instrument) == (Status.missing_evidence, None)
     assert found.reason == "the document has no text to classify"
     assert requests == []
+
+
+QUOTE = Evidence(quote="Series A", span=Span(start=0, end=8))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "ok", "instrument": "safe", "confidence": 0.5},
+        {"status": "ok", "instrument": "safe", "evidence": QUOTE},
+        {"status": "ok", "confidence": 0.5, "evidence": QUOTE},
+        {"status": "ok", "instrument": "safe", "confidence": 0.5, "evidence": QUOTE, "reason": "x"},
+        {"status": "ok", "instrument": "safe", "confidence": 1.5, "evidence": QUOTE},
+        {"status": "needs_review", "instrument": "safe", "reason": "x"},
+        {"status": "needs_review"},
+        {"status": "missing_evidence", "evidence": QUOTE, "reason": "x"},
+        {"status": "conflict_detected", "reason": "x"},
+    ],
+)
+def test_a_classification_holds_a_type_and_quote_only_when_ok(fields):
+    with pytest.raises(ValidationError):
+        Classification.model_validate(fields)
