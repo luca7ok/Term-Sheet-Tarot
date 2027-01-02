@@ -38,57 +38,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/runs/{run_id}/pages/{page_number}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Page Image */
-        get: operations["page_image_api_runs__run_id__pages__page_number__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/runs/{run_id}/deal-terms": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Deal Terms */
-        post: operations["deal_terms_api_runs__run_id__deal_terms_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/runs/{run_id}/confirm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Confirm */
-        post: operations["confirm_api_runs__run_id__confirm_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -174,15 +123,6 @@ export interface components {
             /** Source */
             source: components["schemas"]["AttributeSource"] | components["schemas"]["RuleSource"] | components["schemas"]["BenchmarkSource"] | components["schemas"]["PayoutSource"];
         };
-        /** ClauseChoiceInput */
-        ClauseChoiceInput: {
-            /** Clause Id */
-            clause_id: string;
-            /** Attribute */
-            attribute: string;
-            /** Value */
-            value: boolean | number | string | string[] | null;
-        };
         /** ClauseReading */
         ClauseReading: {
             clause: components["schemas"]["ExtractedClause"];
@@ -213,109 +153,6 @@ export interface components {
             chunk_id: string;
             /** Section */
             section?: string | null;
-        };
-        /**
-         * Comparison
-         * @enum {string}
-         */
-        Comparison: "agree" | "differ" | "not_compared";
-        /** ConfirmRequest */
-        ConfirmRequest: {
-            /**
-             * Clauses
-             * @default []
-             */
-            clauses: components["schemas"]["ClauseChoiceInput"][];
-            /**
-             * Deal Terms
-             * @default []
-             */
-            deal_terms: components["schemas"]["DealChoiceInput"][];
-        };
-        /** ConfirmResponse */
-        ConfirmResponse: {
-            result: components["schemas"]["UploadResult"];
-            deal?: components["schemas"]["DealTerms"] | null;
-            /**
-             * Deal Doubts
-             * @default []
-             */
-            deal_doubts: components["schemas"]["OcrDoubt"][];
-            /**
-             * Warnings
-             * @default []
-             */
-            warnings: string[];
-        };
-        /** DealChoiceInput */
-        DealChoiceInput: {
-            name: components["schemas"]["DealTermName"];
-            /** Value */
-            value: string;
-            /** Currency */
-            currency?: string | null;
-        };
-        /** DealReview */
-        DealReview: {
-            deal: components["schemas"]["DealTerms"];
-            /**
-             * Ocr Doubts
-             * @default []
-             */
-            ocr_doubts: components["schemas"]["OcrDoubt"][];
-        };
-        /** DealTerm */
-        DealTerm: {
-            status: components["schemas"]["Status"];
-            stated?: components["schemas"]["StatedValue"] | null;
-            /**
-             * Candidates
-             * @description Every value found, when the document does not settle on one
-             * @default []
-             */
-            candidates: components["schemas"]["StatedValue"][];
-            /**
-             * User Supplied
-             * @description The user typed this value
-             * @default false
-             */
-            user_supplied: boolean;
-            /**
-             * User Confirmed
-             * @description The user chose this value from those in the document
-             * @default false
-             */
-            user_confirmed: boolean;
-            /** Reason */
-            reason?: string | null;
-        };
-        /**
-         * DealTermName
-         * @enum {string}
-         */
-        DealTermName: "company_name" | "round" | "series" | "invested" | "pre_money" | "post_money" | "share_price" | "shares_purchased" | "fully_diluted_shares";
-        /** DealTerms */
-        DealTerms: {
-            /** Document Id */
-            document_id: string;
-            status: components["schemas"]["Status"];
-            /** Terms */
-            terms: {
-                [key: string]: components["schemas"]["DealTerm"];
-            };
-            /**
-             * Missing
-             * @description Every value that the user still has to give, choose or correct
-             */
-            missing: components["schemas"]["DealTermName"][];
-            conflict?: components["schemas"]["ValuationConflict"] | null;
-            /**
-             * Ownership
-             * @description Share of the company bought in this round, computed by code
-             */
-            ownership?: string | null;
-            /** Ownership Reason */
-            ownership_reason?: string | null;
         };
         /**
          * DividendsIncluded
@@ -430,34 +267,6 @@ export interface components {
             dividends_included?: components["schemas"]["DividendsIncluded"] | null;
             /** Original Issue Price */
             original_issue_price?: number | null;
-        };
-        /** OcrDoubt */
-        OcrDoubt: {
-            /**
-             * Scope
-             * @enum {string}
-             */
-            scope: "clause" | "deal";
-            /** Clause Id */
-            clause_id?: string | null;
-            /** Attribute */
-            attribute: string;
-            /** Page */
-            page: number;
-            /** First */
-            first: string;
-            /** Second */
-            second?: string | null;
-            comparison: components["schemas"]["Comparison"];
-            /** Reason */
-            reason?: string | null;
-            /**
-             * Candidates
-             * @default []
-             */
-            candidates: string[];
-            /** Image Url */
-            image_url?: string | null;
         };
         /**
          * Orientation
@@ -591,18 +400,6 @@ export interface components {
          * @enum {string}
          */
         StatedSeniority: "senior_to_common" | "senior_to_prior_preferred" | "pari_passu_with_preferred" | "junior_to_prior_preferred";
-        /** StatedValue */
-        StatedValue: {
-            /**
-             * Value
-             * @description Amounts are plain decimal digits
-             */
-            value: string;
-            /** Currency */
-            currency?: string | null;
-            /** @description Null only when the user typed the value */
-            evidence?: components["schemas"]["Evidence"] | null;
-        };
         /**
          * Status
          * @enum {string}
@@ -644,11 +441,6 @@ export interface components {
              * @default []
              */
             readings: components["schemas"]["ClauseReading"][];
-            /**
-             * Ocr Doubts
-             * @default []
-             */
-            ocr_doubts: components["schemas"]["OcrDoubt"][];
         };
         /** ValidationError */
         ValidationError: {
@@ -662,26 +454,6 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
-        };
-        /** ValidationProblem */
-        ValidationProblem: {
-            /** Detail */
-            detail: string;
-            /** Field Errors */
-            field_errors?: {
-                [key: string]: string;
-            };
-        };
-        /** ValuationConflict */
-        ValuationConflict: {
-            /** Pre Money */
-            pre_money: string;
-            /** Invested */
-            invested: string;
-            /** Stated Post Money */
-            stated_post_money: string;
-            /** Computed Post Money */
-            computed_post_money: string;
         };
         /**
          * VetoMatter
@@ -807,185 +579,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    page_image_api_runs__run_id__pages__page_number__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-                page_number: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    deal_terms_api_runs__run_id__deal_terms_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DealReview"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    confirm_api_runs__run_id__confirm_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConfirmRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ConfirmResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ValidationProblem"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
