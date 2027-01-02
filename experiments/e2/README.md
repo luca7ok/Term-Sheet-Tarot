@@ -19,11 +19,20 @@ E2 compares three retrieval modes on G2 (`data/golden/g2_qa`) using the E1 defau
 
 R1 does not beat R0 on G2 dev: both `recall@10` (`-0.0055`) and `ndcg@10` (`-0.0243`) are slightly lower than dense C2, with 95% intervals spanning zero.
 
-### R0 (dense) vs R2 (hybrid + rerank) — pending dedicated GPU host
+### R0 (dense) vs R2 (hybrid + rerank) — `results-r0-vs-r2-dev.json`
 
-- `R0` vs `R2` (`Qwen/Qwen3-Reranker-0.6B` over RRF top-50 candidates) hit Apple M4 MPS out-of-memory (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) on this laptop and remains pending on a dedicated GPU host.
-- Because R1 did not improve over R0 and R2 has not completed on dev, `DEFAULT_MODE` in `src/tarot/retrieval/search.py` stays `dense`, and the locked test split (`--split test`) remains untouched.
-- End-to-end indexing, Qdrant BM25 sparse vectors + `Modifier.IDF`, RRF top-50 pooling, reranking, legacy-collection `"re-index needed"` enforcement, and the `eval.run --exp-id E2` harness are verified in `tests/test_hybrid.py`.
+| Metric | R0 (`dense`) | R2 (`hybrid_rerank`) | Delta (`R2 − R0`) | 95% filing bootstrap CI |
+| --- | --- | --- | --- | --- |
+| `recall@10` | `0.8066` | `0.7649` | `-0.0417` | `[-0.1071, +0.0154]` |
+| `ndcg@10` | `0.6422` | `0.5595` | `-0.0826` | `[-0.1306, -0.0331]` |
+
+R2 does not beat R0 on G2 dev. `recall@10` is lower with an interval spanning zero; `ndcg@10` is lower and its whole interval is below zero.
+
+- Neither R1 nor R2 improves on dense, so the dev result suggests keeping `DEFAULT_MODE = dense`. The locked test split (`--split test`) has not been run.
+- Run on an Apple M4 with 16 GB (MPS) and a new C2 index (30 documents, 2185 chunks): 37 minutes for R0 and R2 together. An earlier attempt ran out of memory, before the reranker was limited to last-position logits with no KV cache.
+- Why R2 ranks worse was not investigated.
+- `tests/test_hybrid.py` covers indexing, sparse vectors, RRF pooling, re-index enforcement, rebuild and the `eval.run --exp-id E2` harness. Its reranker tests use fake `torch` and `transformers` modules and fake score functions, so they say nothing about the quality or memory use of the real model.
+- The R1 numbers above were measured before the BM25 scheme joined the chunk fingerprint. The vectors and weights did not change, but that index must be re-embedded before `eval.run` accepts it again.
 
 ## Implementation notes
 
@@ -34,7 +43,7 @@ R1 does not beat R0 on G2 dev: both `recall@10` (`-0.0055`) and `ndcg@10` (`-0.0
   - Precision: loaded in `float16` on MPS and `bfloat16` on CUDA (default FP32 on CPU), with `[no, yes]` logits cast to `.float()` before `log_softmax`.
   - Scoring: wrap `<Instruct>: ...\n<Query>: ...\n<Document>: ...` in the model's system/user/assistant `<think>\n\n</think>\n\n` template, extract final-token logits for `"no"` and `"yes"`, and take `log_softmax([no, yes], dim=1)[:, 1].exp()`.
 
-## Reproduce on a GPU host
+## Reproduce on a GPU or Apple Silicon host
 
 ```bash
 uv sync --extra embed
