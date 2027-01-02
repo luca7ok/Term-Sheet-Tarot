@@ -26,6 +26,19 @@ and the page bind to `127.0.0.1` only. Do not expose them to a network.
 After a change to the API or to a model it returns, run `npm run types` in `web/` and commit
 `web/features/upload/api-types.ts`.
 
+## Rebuild a search index
+
+A Qdrant collection built before hybrid search has no `bm25` vector. Dense search and ingestion
+keep working on it; `hybrid` and `hybrid_rerank` fail with "re-index needed". Rebuild it once,
+with the API and ingestion stopped:
+
+```bash
+uv run python -m tarot.ingest.index --variants c2 --qdrant-url http://localhost:6333
+```
+
+Use `--qdrant-path` for an on-disk index. The command re-embeds every stored chunk in place and
+deletes nothing. If it stops part way, run it again.
+
 ## Check
 
 ```bash
