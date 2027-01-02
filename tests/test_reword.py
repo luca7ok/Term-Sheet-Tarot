@@ -290,6 +290,14 @@ def test_reply_that_did_not_finish_is_a_problem_and_its_text_is_unused(tmp_path,
     assert (reply.text, reply.problem, reply.output_tokens) == (None, stop, 5)
 
 
+def test_errored_request_is_a_problem():
+    error = {"type": "error", "error": {"type": "api_error", "message": "x"}}
+    response = MessageBatchIndividualResponse.model_validate(
+        {"custom_id": "row-0", "result": {"type": "errored", "error": error}}
+    )
+    assert r._reply(response) == r.Reply(None, "errored")
+
+
 @pytest.mark.parametrize("kind", ["expired", "canceled"])
 def test_request_without_a_message_is_a_problem(tmp_path, kind):
     claude = FakeClaude(lambda params: lambda i: _failed(i, kind))
@@ -316,7 +324,7 @@ def test_second_run_reuses_the_batch_that_was_paid_for(tmp_path):
 # Permission
 
 
-@pytest.mark.parametrize("command", [["reword"], ["label-real", "filings"]])
+@pytest.mark.parametrize("command", [["reword"], ["label-real", "filings", "--g3-dir", "g3"]])
 def test_commands_do_not_call_claude_without_recorded_permission(tmp_path, monkeypatch, command):
     (tmp_path / "data" / "training").mkdir(parents=True)
     (tmp_path / r.README).write_text(README)
@@ -414,7 +422,72 @@ def test_clause_that_is_also_in_g1_is_dropped_and_counted(filings, golden):
     (golden / "g1_extraction" / "g1.json").write_text(json.dumps([{"data": data}]))
     clauses, dropped = _real(filings, golden)
     assert clauses == []
-    assert dropped == {"text_in_g1": 1}
+    assert dropped == {"text_in_reserved_filing": 1}
+
+
+LONG_CLAUSE = (
+    "On a liquidation the holders of preferred stock first receive one times the original "
+    "purchase price and then share what is left with the holders of common stock on an "
+    "as-converted basis until every holder has been paid in full under this certificate."
+)
+
+
+def _reserve_g3(golden, tmp_path, text):
+    folder = tmp_path / "g3"
+    folder.mkdir()
+    (folder / "edgar-g3.txt").write_text(text)
+    parsed = r._filings(folder)["edgar-g3"].text
+    row = {"document_id": "edgar-g3", "text_sha256": r.text_hash(parsed)}
+    (golden / r.G3_DOCUMENTS).write_text(json.dumps(row) + "\n")
+    return folder
+
+
+def _from(filings, reserved):
+    return r.real_clauses(filings, reserved, lambda s: len(s.split()), lambda text: False, 40, 0)
+
+
+def test_amended_copy_of_a_g3_filing_is_left_out_and_counted(filings, golden, tmp_path):
+    original = CHARTER.format(clause=LONG_CLAUSE)
+    folder = _reserve_g3(golden, tmp_path, original)
+    (filings / "edgar-new.txt").write_text(original.replace("2. Liq", "5. Liq") + "\nAmended.\n")
+    clauses, dropped = _from(filings, r.load_reserved(golden, folder))
+    assert clauses == []
+    assert dropped == {"amended_reserved_filing": 1}
+
+
+def test_renumbered_g3_clause_in_another_filing_is_dropped(filings, golden, tmp_path):
+    folder = _reserve_g3(golden, tmp_path, CHARTER.format(clause=LONG_CLAUSE))
+    other = " ".join(f"word{chr(97 + i % 26)}{chr(97 + i // 26)}" for i in range(200))
+    (filings / "edgar-new.txt").write_text(
+        f"1. Purpose. {other}.\n\n7. Liquidation Preference. {LONG_CLAUSE}\n"
+    )
+    clauses, dropped = _from(filings, r.load_reserved(golden, folder))
+    assert clauses == []
+    assert dropped == {"text_in_reserved_filing": 1}
+
+
+def test_shared_text_limit_is_exactly_70_percent():
+    shingles = frozenset(map(str, range(10)))
+    for shared, same in ((7, True), (6, False)):
+        text = frozenset(map(str, range(shared)))
+        assert r.Reserved(frozenset(), frozenset(), (text,)).shares_text(shingles) is same
+
+
+def test_clause_too_short_to_compare_is_dropped(filings, golden):
+    (filings / "edgar-new.txt").write_text(CHARTER.format(clause="Reserved."))
+    clauses, dropped = _real(filings, golden)
+    assert clauses == []
+    assert dropped == {"too_short": 1}
+
+
+def test_g3_folder_must_hold_the_reserved_texts(golden, tmp_path):
+    folder = _reserve_g3(golden, tmp_path, G3_TEXT)
+    (folder / "edgar-g3.txt").write_text("Another version.")
+    with pytest.raises(ValueError, match="does not hold the reserved text of edgar-g3"):
+        r.load_reserved(golden, folder)
+    (folder / "edgar-g3.txt").unlink()
+    with pytest.raises(ValueError, match="does not hold the reserved text of edgar-g3"):
+        r.load_reserved(golden, folder)
 
 
 def test_flagged_filing_is_left_out_and_counted(filings, golden):

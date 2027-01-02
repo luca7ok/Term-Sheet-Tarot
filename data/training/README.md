@@ -25,7 +25,7 @@ The question for Anthropic has two parts: training on clauses that Claude reword
 
 A reworded row keeps the values of its source clause. Claude supplies only the wording and the quotes. A row is dropped, never repaired, if a quote or value fails the extraction checks, or if a second reading finds an attribute that the source does not state.
 
-Real rows never come from a G1 or G3 filing. The export compares ids and the text of the whole filing, and stops on a match. A single clause whose exact text is also in a G1 filing is dropped. Filings that the injection screen flags are left out.
+Real rows never come from a G1 or G3 filing. The export compares ids and the text of the whole filing, and stops on a match. Two more checks run when the clauses are chosen, because a company can file an amended copy under a new id. They compare runs of 8 words, without numbers. A filing or a clause that shares 70% of them with one G1 or G3 filing is dropped and counted. Between different companies in G1, two filings share at most 55%. Filings that the injection screen flags are left out.
 
 ## Build
 
@@ -33,7 +33,7 @@ Real rows never come from a G1 or G3 filing. The export compares ids and the tex
 uv run python -m tarot.synthetic export-sft --n 3000
 uv run python -m tarot.synthetic reword --per-type 4 --out data/synthetic/trial.jsonl   # read these first
 uv run python -m tarot.synthetic reword
-uv run python -m tarot.synthetic label-real <folder of filings>
+uv run python -m tarot.synthetic label-real <folder of filings> --g3-dir <folder of G3 filings>
 uv run python -m tarot.synthetic export-mixed
 uv run python -m tarot.synthetic export-mixed --check
 ```

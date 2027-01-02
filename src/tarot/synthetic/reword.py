@@ -21,7 +21,7 @@ from anthropic.types.messages import MessageBatchIndividualResponse
 from anthropic.types.messages.batch_create_params import Request
 
 from tarot.ingest.chunk import chunk
-from tarot.ingest.parse import parse_file
+from tarot.ingest.parse import ParsedDocument, parse_file
 from tarot.ontology.clauses import ClauseType
 from tarot.schemas import ChunkingVariant, DocumentSource, sha256_hex
 from tarot.schemas.extraction import ATTRIBUTES, ClauseSpan
@@ -37,6 +37,10 @@ MAX_TOKENS = 16_000
 POLL_SECONDS = 60
 MAX_PER_FILING_AND_TYPE = 3
 SPOT_CHECK_ROWS = 50
+SHINGLE_WORDS = 8
+# Different companies' filings in G1 share at most 0.55 of their shingles. Amended copies share
+# nearly all of them.
+MAX_SHARED_TEXT = 0.7
 SOURCES = ("synthetic", "reworded", "real")
 README = Path("data/training/README.md")
 GOLDEN = Path("data/golden")
@@ -104,13 +108,18 @@ class Reserved:
 
     ids: frozenset[str]
     hashes: frozenset[str]
-    g1_texts: tuple[str, ...]
+    texts: tuple[frozenset[str], ...] = ()  # the word shingles of each filing
 
     def refuse(self, document_id: str, text_sha256: str) -> None:
         if document_id in self.ids:
             raise ValueError(f"{document_id} is a G1 or G3 filing, so it cannot be training data")
         if text_sha256 in self.hashes:
             raise ValueError(f"{document_id} has the same text as a G1 or G3 filing")
+
+    def shares_text(self, shingles: frozenset[str]) -> bool:
+        """Catches an amended filing, whose text differs only a little from a reserved one."""
+        needed = MAX_SHARED_TEXT * len(shingles)
+        return bool(shingles) and any(len(shingles & text) >= needed for text in self.texts)
 
 
 def normalised(text: str) -> str:
@@ -121,7 +130,31 @@ def text_hash(text: str) -> str:
     return sha256_hex(normalised(text))
 
 
-def load_reserved(golden: Path = GOLDEN) -> Reserved:
+def word_shingles(text: str) -> frozenset[str]:
+    """Every run of 8 words, without numbers, because an amendment often renumbers sections."""
+    words = re.findall(r"[a-z]+", text.lower())
+    starts = range(len(words) - SHINGLE_WORDS + 1)
+    return frozenset(" ".join(words[i : i + SHINGLE_WORDS]) for i in starts)
+
+
+def _filings(folder: Path) -> dict[str, ParsedDocument]:
+    files = sorted(f for f in folder.iterdir() if f.suffix in (".htm", ".html", ".txt"))
+    return {f.stem: parse_file(f, f.stem, DocumentSource.UPLOAD) for f in files}
+
+
+def _g3_texts(rows: list[dict[str, str]], folder: Path) -> list[str]:
+    filings = _filings(folder)
+    texts = []
+    for row in rows:
+        filing = filings.get(row["document_id"])
+        if filing is None or text_hash(filing.text) != row["text_sha256"]:
+            raise ValueError(f"{folder} does not hold the reserved text of {row['document_id']}")
+        texts.append(filing.text)
+    return texts
+
+
+def load_reserved(golden: Path = GOLDEN, g3_folder: Path | None = None) -> Reserved:
+    """Choosing real clauses needs the G3 texts. The export compares ids and text hashes only."""
     g1 = golden / "g1_extraction"
     listed = {i for name in ("pilot.txt", "main.txt") for i in (g1 / name).read_text().split()}
     tasks = [task["data"] for task in json.loads((g1 / "g1.json").read_text(encoding="utf-8"))]
@@ -138,7 +171,13 @@ def load_reserved(golden: Path = GOLDEN) -> Reserved:
         hashes=frozenset(
             {text_hash(task["text"]) for task in tasks} | {row["text_sha256"] for row in g3}
         ),
-        g1_texts=tuple(normalised(task["text"]) for task in tasks),
+        texts=tuple(
+            word_shingles(text)
+            for text in [
+                *(task["text"] for task in tasks),
+                *(_g3_texts(g3, g3_folder) if g3_folder else []),
+            ]
+        ),
     )
 
 
@@ -401,18 +440,19 @@ def real_clauses(
     seed: int,
 ) -> tuple[list[RealClause], Counter[str]]:
     """Clauses under a matching heading, cut as the app cuts them. Any reserved filing stops it."""
-    files = sorted(f for f in raw_dir.iterdir() if f.suffix in (".htm", ".html", ".txt"))
     documents = []
-    for file in files:
-        parsed = parse_file(file, file.stem, DocumentSource.UPLOAD)
+    for document_id, parsed in _filings(raw_dir).items():
         digest = text_hash(parsed.text)
-        reserved.refuse(file.stem, digest)
+        reserved.refuse(document_id, digest)
         documents.append((parsed, digest))
     dropped: Counter[str] = Counter()
     found: dict[ClauseType, list[RealClause]] = {t: [] for t in ClauseType}
     seen: set[tuple[ClauseType, str]] = set()
     rng = random.Random(f"{seed}-real")
     for parsed, digest in documents:
+        if reserved.shares_text(word_shingles(parsed.text)):
+            dropped["amended_reserved_filing"] += 1
+            continue
         if is_flagged(parsed.text):
             dropped["flagged_filing"] += 1
             continue
@@ -421,8 +461,11 @@ def real_clauses(
             usable = []
             for piece in _under_a_clause_heading(chunks, clause_type):
                 text = normalised(piece.text)
-                if any(text in g1 for g1 in reserved.g1_texts):
-                    dropped["text_in_g1"] += 1
+                shingles = word_shingles(text)
+                if not shingles:
+                    dropped["too_short"] += 1
+                elif reserved.shares_text(shingles):
+                    dropped["text_in_reserved_filing"] += 1
                 elif (clause_type, text) not in seen:
                     seen.add((clause_type, text))
                     usable.append(

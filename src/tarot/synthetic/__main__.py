@@ -26,6 +26,7 @@ def _reword(args: list[str]) -> None:
 def _label_real(args: list[str]) -> None:
     p = argparse.ArgumentParser(prog="python -m tarot.synthetic label-real")
     p.add_argument("raw_dir", type=Path, help="crawled filings, without the G1 and G3 ones")
+    p.add_argument("--g3-dir", type=Path, required=True, help="the reserved G3 filings")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--per-type", type=int, default=40)
     p.add_argument("--out", type=Path, default=Path("data/synthetic/real.jsonl"))
@@ -34,7 +35,7 @@ def _label_real(args: list[str]) -> None:
     dropped = reword.label_real(
         Anthropic(),
         a.raw_dir,
-        reword.load_reserved(),
+        reword.load_reserved(g3_folder=a.g3_dir),
         qwen_token_counter(),
         lambda text: check_policy(text, Policy.prompt_injection).flagged,
         a.per_type,
