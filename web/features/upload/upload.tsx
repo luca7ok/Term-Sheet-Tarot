@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 
+import { PayoutSimulator } from "../payout/payout-simulator";
 import type { components } from "./api-types";
 import { RiskTable } from "./risk-table";
 
@@ -119,6 +120,20 @@ export function Upload() {
         </ol>
       )}
       {run?.result && <RiskTable result={run.result} />}
+      {run?.state === "done" &&
+        run.result?.status === "ok" &&
+        run.result.readings
+          .filter(
+            (reading) =>
+              reading.status === "ok" && reading.clause.clause_type === "liquidation_preference",
+          )
+          .map((reading) => (
+            <PayoutSimulator
+              key={reading.clause.clause_id}
+              runId={run.run_id}
+              clauseId={reading.clause.clause_id}
+            />
+          ))}
     </>
   );
 }
