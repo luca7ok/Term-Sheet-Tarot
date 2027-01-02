@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -33,7 +33,7 @@ function reading(status: ClauseReading["status"], extra: Partial<ClauseReading> 
 }
 
 function result(...readings: ClauseReading[]): UploadResult {
-  return { status: "ok", document_id: "d", policy, readings };
+  return { status: "ok", document_id: "d", policy, readings, ocr_doubts: [] };
 }
 
 function scored(quote: string): ClauseReading {
@@ -251,4 +251,112 @@ test.each([
   expect(cells.getByRole("rowheader").textContent).toBe(`liquidation preference, ${series}`);
   const shown = within(cells.getAllByRole("list")[0]).getAllByRole("listitem");
   expect(shown.map((item) => item.textContent)).toEqual(terms);
+});
+
+const emptyTerm = { status: "missing_evidence", candidates: [], user_supplied: false, user_confirmed: false };
+const investedMissing = {
+  deal: { document_id: "d", status: "missing_evidence", terms: { invested: emptyTerm }, missing: ["invested"] },
+  ocr_doubts: [],
+};
+const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+async function chooseFile() {
+  await userEvent.upload(screen.getByLabelText("Term sheet file"), new File(["text"], "sheet.txt"));
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+}
+
+async function saveInvested() {
+  await userEvent.type(await screen.findByLabelText("Invested amount"), "2000000");
+  await userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+}
+
+test.each([
+  ["a saved answer", 200],
+  ["a failed save", 500],
+])("%s for an earlier upload does not change the newer one", async (_, status) => {
+  let answerA: ((answer: Response) => void) | undefined;
+  let uploads = 0;
+  const fetch = vi.fn(async (url: string) => {
+    if (url === "/api/uploads") return reply({ run_id: uploads++ ? "b" : "a" }, 202);
+    if (url === "/api/runs/a/confirm") return new Promise<Response>((done) => (answerA = done));
+    if (url.endsWith("/deal-terms")) return reply(investedMissing);
+    const run_id = url.slice(-1);
+    const other = reading("needs_review", { notes: [`notes of ${run_id}`] });
+    return reply({ run_id, state: "done", steps: [], result: result(other) });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(<Upload />);
+  await chooseFile();
+  await saveInvested();
+
+  await chooseFile();
+  await screen.findByText("notes of b");
+  await screen.findByLabelText("Invested amount");
+  const late = result(reading("ok", { notes: ["late answer of a"] }));
+  await act(async () => {
+    answerA?.(reply({ result: late, deal: null, deal_doubts: [], warnings: [] }, status));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  expect(screen.getByText("notes of b")).toBeTruthy();
+  expect(screen.queryByText("late answer of a")).toBeNull();
+  expect(screen.queryByText("notes of a")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Saved values" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("the deal numbers are asked for again after a failed answer", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  api(accepted, [200, done], [500, "Internal Server Error"], [0, null], [200, investedMissing]);
+
+  await uploadWithTheKeyboard();
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+
+  expect(screen.getByLabelText("Invested amount")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("after a failed save the run is read again, and what was not saved stays typed", async () => {
+  const calls: string[] = [];
+  const fetch = vi.fn(async (url: string) => {
+    calls.push(url);
+    const failed = calls.includes("/api/runs/r/confirm");
+    if (url === "/api/uploads") return reply({ run_id: "r" }, 202);
+    if (url.endsWith("/confirm")) return reply({ detail: "Saved: multiple. Not saved: invested." }, 409);
+    if (url.endsWith("/deal-terms")) return reply(investedMissing);
+    const notes = [failed ? "stored now" : "stored before"];
+    return reply({ ...done, result: result(reading("needs_review", { notes })) });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(<Upload />);
+  await chooseFile();
+  await saveInvested();
+
+  expect(await screen.findByText("stored now")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toBe("Saved: multiple. Not saved: invested.");
+  expect((screen.getByLabelText("Invested amount") as HTMLInputElement).value).toBe("2000000");
+  // the API answers the deal request after the save has ended, so the run is read last
+  expect(calls.slice(-2)).toEqual(["/api/runs/r/deal-terms", "/api/runs/r"]);
+});
+
+test("a save whose answer was lost still says so when nothing is left to ask", async () => {
+  let isSaved = false;
+  const settled = { ...investedMissing, deal: { ...investedMissing.deal, status: "ok", missing: [] } };
+  const ready = { ...done, result: result(scored("two times")) };
+  const fetch = vi.fn(async (url: string) => {
+    if (url === "/api/uploads") return reply({ run_id: "r" }, 202);
+    if (url.endsWith("/confirm")) {
+      isSaved = true;
+      throw new TypeError("fetch failed");
+    }
+    if (url.endsWith("/deal-terms")) return reply(isSaved ? settled : investedMissing);
+    return reply(ready);
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(<Upload />);
+  await chooseFile();
+  await saveInvested();
+
+  await waitFor(() => expect(screen.queryByLabelText("Invested amount")).toBeNull());
+  expect(screen.getByRole("alert").textContent).toContain("The server could not be reached");
 });
