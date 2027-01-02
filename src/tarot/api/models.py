@@ -6,7 +6,8 @@ from pydantic import BeforeValidator, Field, StrictBool
 
 from tarot.policy import PolicyResult
 from tarot.schemas import RunId, Status, TarotModel
-from tarot.schemas.deal import DealTermName, StatedValue
+from tarot.schemas.deal import DealTermName, DealTerms, StatedValue
+from tarot.schemas.ocr import Comparison
 from tarot.schemas.scoring import Money, NonEmpty, PayoutResult
 from tarot.slice.run import ClauseReading
 
@@ -31,11 +32,54 @@ class StepDone(TarotModel):
     status: Status
 
 
+class OcrDoubt(TarotModel):
+    scope: Literal["clause", "deal"]
+    clause_id: str | None = None
+    attribute: str
+    page: int
+    first: str
+    second: str | None = None
+    comparison: Comparison
+    reason: str | None = None
+    candidates: tuple[str, ...] = ()
+    image_url: str | None = None
+
+
 class UploadResult(TarotModel):
     status: Literal["ok", "quarantined"]
     document_id: str
     policy: PolicyResult
     readings: tuple[ClauseReading, ...] = ()
+    ocr_doubts: tuple[OcrDoubt, ...] = ()
+
+
+class DealReview(TarotModel):
+    deal: DealTerms
+    ocr_doubts: tuple[OcrDoubt, ...] = ()
+
+
+class ClauseChoiceInput(TarotModel):
+    clause_id: str = Field(min_length=1)
+    attribute: str = Field(min_length=1)
+    value: bool | int | float | str | list[str] | None
+
+
+class DealChoiceInput(TarotModel):
+    name: DealTermName
+    value: str
+    currency: str | None = None
+
+
+class ConfirmRequest(TarotModel):
+    clauses: tuple[ClauseChoiceInput, ...] = ()
+    deal_terms: tuple[DealChoiceInput, ...] = ()
+
+
+class ConfirmResponse(TarotModel):
+    result: UploadResult
+    deal: DealTerms | None = None
+    deal_doubts: tuple[OcrDoubt, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 class RunState(TarotModel):
@@ -91,3 +135,7 @@ class PayoutResponse(TarotModel):
 
 class Problem(TarotModel):
     detail: str
+
+
+class ValidationProblem(Problem):
+    field_errors: dict[str, str] = Field(default_factory=dict)

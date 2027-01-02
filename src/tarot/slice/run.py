@@ -35,7 +35,7 @@ _AMBIGUOUS_DEAL = (
 _OTHER_PREFERRED = (
     "Payout skipped: other preferred stock shares the exit, and its terms are not simulated"
 )
-_UNNAMED_TERMS = "Check by hand: the filing also states terms without naming a series"
+UNNAMED_TERMS = "Check by hand: the filing also states terms without naming a series"
 _POLICY_DOWN = "policy check unavailable"
 _OUTPUT_POLICIES = (Policy.legal_advice, Policy.alarmism)
 
@@ -155,7 +155,7 @@ def run_slice(
     )
 
     has_unnamed_terms = len(clauses) > 1 and any(c.series is None for c in clauses)
-    shared_notes: tuple[str, ...] = (_UNNAMED_TERMS,) if has_unnamed_terms else ()
+    shared_notes: tuple[str, ...] = (UNNAMED_TERMS,) if has_unnamed_terms else ()
 
     def read_clause(clause: ExtractedClause) -> ClauseReading:
         ocr_notes = tuple(
