@@ -9,6 +9,7 @@ import pytest
 from qdrant_client import QdrantClient, models
 
 from eval import run
+from tarot.ingest import index as index_module
 from tarot.ingest.chunk import chunk
 from tarot.ingest.index import (
     SPARSE_VECTOR_NAME,
@@ -17,6 +18,7 @@ from tarot.ingest.index import (
     index_chunks,
 )
 from tarot.ingest.parse import parse_file
+from tarot.retrieval import index_g1
 from tarot.retrieval.search import (
     DEFAULT_MODE,
     RERANK_INSTRUCTION,
@@ -178,16 +180,98 @@ def test_collection_without_sparse_vectors_raises_reindex_needed(tmp_path: Path)
             rerank=lambda _q, docs: [1.0] * len(docs),
         )
 
-    chunks = _chunk_text(tmp_path, "d", DOC_TEXT, ChunkingVariant.C2)
-    with pytest.raises(ValueError, match="re-index needed"):
-        index_chunks(qdrant, chunks, _simple_embed, {})
+    # Dense is the default: a legacy collection keeps accepting new and changed documents.
+    chunks = _chunk_text(tmp_path, "new", DOC_TEXT, ChunkingVariant.C2)
+    assert index_chunks(qdrant, chunks, _simple_embed, {}) == len(chunks)
+    changed = _chunk_text(
+        tmp_path, "new", DOC_TEXT.replace("one vote", "two votes"), chunks[0].variant
+    )
+    assert index_chunks(qdrant, changed, _simple_embed, {}) > 0
+    hits = search(qdrant, _simple_embed, ChunkingVariant.C2, "new", "vote", 10)
+    assert len(hits) == len(changed)
+    assert any("two votes" in h.text for h in hits)
+    with pytest.raises(ValueError, match="python -m tarot.ingest.index --variants c2"):
+        search(qdrant, _simple_embed, ChunkingVariant.C2, "new", "vote", 5, mode="hybrid")
 
     # Deleting a document from a legacy dense-only collection still succeeds.
     assert (
         index_chunks(qdrant, [], _simple_embed, {}, variant=ChunkingVariant.C2, document_ids=["d"])
         == 0
     )
-    assert qdrant.count("chunks_c2").count == 0
+    assert qdrant.count("chunks_c2").count == len(changed)
+
+
+def test_rebuild_then_hybrid_search_keeps_every_document(tmp_path: Path):
+    qdrant = QdrantClient(path=str(tmp_path / "qdrant"))
+    _create_legacy_dense_only_collection(qdrant, ChunkingVariant.C2)
+    chunks = _chunk_text(tmp_path, "new", DOC_TEXT, ChunkingVariant.C2)
+    index_chunks(qdrant, chunks, _simple_embed, {})
+    qdrant.close()
+
+    index_module.main(
+        ["--variants", "c2", "--qdrant-path", str(tmp_path / "qdrant")], embed=_simple_embed
+    )
+
+    qdrant = QdrantClient(path=str(tmp_path / "qdrant"))
+    hits = search(
+        qdrant, _simple_embed, ChunkingVariant.C2, "new", "Qualified IPO", 1, mode="hybrid"
+    )
+    assert "Qualified IPO" in hits[0].text
+    legacy = search(qdrant, _simple_embed, ChunkingVariant.C2, "d", "legacy", 1, mode="hybrid")
+    assert [h.text for h in legacy] == ["Legacy text"]
+    # Rebuilt points carry the current fingerprint, so nothing is embedded again.
+    assert index_chunks(qdrant, chunks, _simple_embed, {}) == 0
+    qdrant.close()
+
+
+def test_half_rebuilt_collection_still_raises_reindex_needed():
+    qdrant = QdrantClient(":memory:")
+    _create_legacy_dense_only_collection(qdrant, ChunkingVariant.C2)
+
+    def crash(_texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("embedder crashed")
+
+    with pytest.raises(RuntimeError, match="embedder crashed"):
+        index_module.rebuild_collection(qdrant, ChunkingVariant.C2, crash)
+    with pytest.raises(ValueError, match="re-index needed"):
+        search(qdrant, _simple_embed, ChunkingVariant.C2, "d", "legacy", 5, mode="hybrid")
+
+
+def test_rebuild_of_a_missing_collection_fails(tmp_path: Path):
+    with pytest.raises(SystemExit, match="no chunks_c2 collection"):
+        index_module.main(
+            ["--variants", "c2", "--qdrant-path", str(tmp_path / "qdrant")], embed=_simple_embed
+        )
+
+
+def test_index_g1_fails_on_a_collection_without_bm25(tmp_path: Path, monkeypatch):
+    qdrant = QdrantClient(path=str(tmp_path / "qdrant"))
+    _create_legacy_dense_only_collection(qdrant, ChunkingVariant.C2)
+    qdrant.close()
+    monkeypatch.setattr(index_g1, "parsed_g1", lambda: [])
+    monkeypatch.setattr(index_g1, "qwen_embedder", lambda: _simple_embed)
+    monkeypatch.setattr(index_g1, "qwen_token_counter", lambda: lambda s: len(s.split()))
+
+    with pytest.raises(ValueError, match="re-index needed"):
+        index_g1.main(["--qdrant-path", str(tmp_path / "qdrant"), "--variants", "c2"])
+
+
+def test_bm25_scheme_change_makes_the_index_stale(tmp_path: Path, monkeypatch):
+    path = tmp_path / "d.txt"
+    path.write_text(DOC_TEXT)
+    parsed = parse_file(path, "d", DocumentSource.UPLOAD)
+    chunks = chunk(parsed, ChunkingVariant.C2, lambda s: len(s.split()))
+    monkeypatch.setattr(run, "parsed_g1", lambda: [parsed])
+    monkeypatch.setattr(run, "qwen_token_counter", lambda: lambda s: len(s.split()))
+    qdrant = QdrantClient(":memory:")
+    with monkeypatch.context() as old:
+        old.setattr(index_module, "BM25_SCHEME", "older", raising=False)
+        index_chunks(qdrant, chunks, _simple_embed, {})
+
+    with pytest.raises(SystemExit, match="does not match the current corpus"):
+        run.require_current_index(qdrant, [{"document_id": "d"}], ChunkingVariant.C2)
+    assert index_chunks(qdrant, chunks, _simple_embed, {}) == len(chunks)
+    run.require_current_index(qdrant, [{"document_id": "d"}], ChunkingVariant.C2)
 
 
 def test_fewer_than_50_candidates_and_k_larger_than_chunks(tmp_path: Path):
@@ -707,11 +791,14 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
             calls["eval_called"] = True
             return self
 
-        def __call__(self, *, input_ids: FakeTensor):
+        def __call__(self, *, input_ids: FakeTensor, logits_to_keep: int = 0, use_cache=None):
+            # Only the last position is read, so the model must not compute or cache the rest.
+            assert logits_to_keep == 1
+            assert use_cache is False
             batches = calls["batches"]
             assert isinstance(batches, list)
             batches.append(input_ids.data)
-            # Produce [batch, seq=2, vocab=2] logits where last-token [no, yes] reflects signal.
+            # Produce [batch, seq=1, vocab=2] logits where last-token [no, yes] reflects signal.
             logits = []
             for row in input_ids.data:
                 if 99 in row:
@@ -720,7 +807,7 @@ def _fake_ml_modules(*, mps: bool = False, cuda: bool = False):
                     pair = [0.0, 0.0]  # 0.5
                 else:
                     pair = [2.0, -1.0]  # low P(yes)
-                logits.append([[0.0, 0.0], pair])
+                logits.append([pair])
             return SimpleNamespace(logits=FakeTensor(logits))
 
     class FakeAutoTokenizer:

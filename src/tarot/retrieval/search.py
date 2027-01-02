@@ -111,7 +111,7 @@ def qwen_reranker(
             batch = tokenizer.pad(encoded, padding=True, return_tensors="pt")
             batch = {key: value.to(device) for key, value in batch.items()}
             with torch.no_grad():
-                logits = model(**batch).logits[:, -1, :]
+                logits = model(**batch, logits_to_keep=1, use_cache=False).logits[:, -1, :]
                 stacked = torch.stack(
                     [logits[:, token_false_id], logits[:, token_true_id]], dim=1
                 ).float()

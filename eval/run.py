@@ -13,7 +13,13 @@ from pydantic import Field
 from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
-from tarot.ingest.index import EMBEDDING_MODEL, has_sparse_vector, qwen_embedder
+from tarot.ingest.index import (
+    BM25_SCHEME,
+    EMBEDDING_MODEL,
+    has_sparse_vector,
+    qwen_embedder,
+    reindex_needed,
+)
 from tarot.retrieval.evaluate import G2, load_split, score_questions
 from tarot.retrieval.index_g1 import parsed_g1
 from tarot.retrieval.search import SearchMode, qwen_reranker
@@ -72,13 +78,13 @@ def require_current_index(
     if not qdrant.collection_exists(name):
         raise SystemExit(f"no {name} collection in the index; build it with index_g1")
     if require_sparse and not has_sparse_vector(qdrant, name):
-        raise SystemExit(f"{name}: collection has no sparse vector; re-index needed")
+        raise SystemExit(reindex_needed(name))
     expected, indexed, count = defaultdict(set), defaultdict(set), qwen_token_counter()
     for doc in parsed_g1():
         if (document_id := doc.document.document_id) in wanted:
             for c in chunk(doc, variant, count):
                 body = f"{c.header}\n\n{c.text}" if c.header else c.text
-                key = json.dumps([EMBEDDING_MODEL.name, EMBEDDING_MODEL.version, body])
+                key = json.dumps([EMBEDDING_MODEL.name, EMBEDDING_MODEL.version, BM25_SCHEME, body])
                 expected[document_id].add((str(c.chunk_id), sha256_hex(key)))
     points, offset = qdrant.scroll(name, limit=256, with_payload=True)
     while True:

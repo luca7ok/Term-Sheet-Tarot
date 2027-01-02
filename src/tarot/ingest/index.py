@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import importlib
 import json
@@ -23,6 +24,8 @@ SPARSE_VECTOR_NAME = "bm25"
 BM25_K1 = 1.2
 BM25_B = 0.75
 BM25_AVG_LEN = 256.0
+# Part of every chunk fingerprint: bump the version when the tokenizer or weighting code changes.
+BM25_SCHEME = f"bm25-v1:k1={BM25_K1}:b={BM25_B}:avg_len={BM25_AVG_LEN}"
 _TOKEN_RE = re.compile(r"[^\W_]+")
 SLICE = 64  # upsert every 64 chunks so a crash keeps finished work
 
@@ -58,11 +61,23 @@ def has_sparse_vector(client: QdrantClient, collection: str) -> bool:
     return bool(sparse and SPARSE_VECTOR_NAME in sparse)
 
 
+def reindex_needed(collection: str) -> str:
+    variant = collection.removeprefix("chunks_")
+    return (
+        f"{collection}: collection has no {SPARSE_VECTOR_NAME!r} sparse vector; re-index needed, "
+        f"run: python -m tarot.ingest.index --variants {variant} "
+        "(--qdrant-url URL | --qdrant-path PATH)"
+    )
+
+
 def require_sparse_vector(client: QdrantClient, collection: str) -> None:
-    if not has_sparse_vector(client, collection):
-        raise ValueError(
-            f"{collection}: collection has no {SPARSE_VECTOR_NAME!r} sparse vector; re-index needed"
-        )
+    """Refuse a collection where any point lacks BM25, as after an interrupted rebuild."""
+    missing = models.Filter(must_not=[models.HasVectorCondition(has_vector=SPARSE_VECTOR_NAME)])
+    if (
+        not has_sparse_vector(client, collection)
+        or client.count(collection, count_filter=missing, exact=True).count
+    ):
+        raise ValueError(reindex_needed(collection))
 
 
 def qwen_embedder(batch_size: int = 16, allow_cpu: bool = False) -> Embedder:
@@ -115,6 +130,15 @@ def _collection_write_lock(name: str) -> Iterator[None]:
         yield
 
 
+def _fingerprint(model: ComponentVersion, body: str) -> str:
+    return sha256_hex(json.dumps([model.name, model.version, BM25_SCHEME, body]))
+
+
+def _vectors(dense: list[float], body: str, *, sparse: bool) -> dict:
+    extra = {SPARSE_VECTOR_NAME: bm25_document_vector(body)} if sparse else {}
+    return {"dense": dense, **extra}
+
+
 def index_chunks(
     client: QdrantClient,
     chunks: list[Chunk],
@@ -159,11 +183,11 @@ def _index_locked(
         point_id = str(c.chunk_id)
         current_ids.add(point_id)
         body = f"{c.header}\n\n{c.text}" if c.header else c.text
-        fingerprint = sha256_hex(json.dumps([model.name, model.version, body]))
+        fingerprint = _fingerprint(model, body)
         if have.get(point_id) != fingerprint:
             new.append((c, body, fingerprint))
-    if new and client.collection_exists(name):
-        require_sparse_vector(client, name)
+    # A collection from before BM25 stays dense-only until rebuild_collection is run on it.
+    sparse = not client.collection_exists(name) or has_sparse_vector(client, name)
     for i in range(0, len(new), SLICE):
         batch = new[i : i + SLICE]
         vectors = embed([body for _, body, _ in batch])
@@ -185,7 +209,7 @@ def _index_locked(
             [
                 models.PointStruct(
                     id=str(c.chunk_id),
-                    vector={"dense": v, SPARSE_VECTOR_NAME: bm25_document_vector(body)},
+                    vector=_vectors(v, body, sparse=sparse),
                     payload={
                         "document_id": c.document_id,
                         "variant": str(c.variant),
@@ -221,3 +245,77 @@ def _index_locked(
                 f"{name}: obsolete point deletion did not complete ({result.status})"
             )
     return len(new)
+
+
+def rebuild_collection(client: QdrantClient, variant: ChunkingVariant, embed: Embedder) -> int:
+    """Re-embed every stored point with dense and BM25 vectors, in place.
+
+    Nothing is deleted and the text comes from the payload, so uploads survive.
+    If it stops part way, hybrid search keeps refusing the collection: run it again.
+    """
+    name = f"chunks_{variant}"
+    with _collection_write_lock(name):
+        if not has_sparse_vector(client, name):
+            client.create_vector_name(
+                name,
+                SPARSE_VECTOR_NAME,
+                models.SparseVectorNameConfig(
+                    sparse=models.SparseVectorConfig(modifier=models.Modifier.IDF)
+                ),
+            )
+        count, offset = 0, None
+        while True:
+            points, offset = client.scroll(name, offset=offset, limit=SLICE, with_payload=True)
+            payloads = [p.payload or {} for p in points]
+            bodies = [
+                f"{p['header']}\n\n{p['text']}" if p.get("header") else p["text"] for p in payloads
+            ]
+            if points:
+                result = client.upsert(
+                    name,
+                    [
+                        models.PointStruct(
+                            id=point.id,
+                            vector=_vectors(v, body, sparse=True),
+                            payload={
+                                **payload,
+                                "embedding_fingerprint": _fingerprint(EMBEDDING_MODEL, body),
+                            },
+                        )
+                        for point, payload, body, v in zip(
+                            points, payloads, bodies, embed(bodies), strict=True
+                        )
+                    ],
+                    wait=True,
+                )
+                if result.status != models.UpdateStatus.COMPLETED:
+                    raise RuntimeError(f"{name}: rebuild upsert did not complete ({result.status})")
+                count += len(points)
+            if offset is None:
+                return count
+
+
+def main(argv: list[str] | None = None, *, embed: Embedder | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="python -m tarot.ingest.index",
+        description="Rebuild existing collections so that they support hybrid search.",
+    )
+    p.add_argument("--variants", nargs="+", type=ChunkingVariant, required=True)
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--qdrant-url")
+    where.add_argument("--qdrant-path")
+    p.add_argument("--allow-cpu", action="store_true")
+    a = p.parse_args(argv)
+    client = QdrantClient(path=a.qdrant_path) if a.qdrant_path else QdrantClient(a.qdrant_url)
+    try:
+        if missing := [v for v in a.variants if not client.collection_exists(f"chunks_{v}")]:
+            raise SystemExit(f"no chunks_{missing[0]} collection to rebuild")
+        embed = embed or qwen_embedder(allow_cpu=a.allow_cpu)
+        for v in a.variants:
+            print(f"{v}: rebuilt {rebuild_collection(client, v, embed)} points")
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    main()
