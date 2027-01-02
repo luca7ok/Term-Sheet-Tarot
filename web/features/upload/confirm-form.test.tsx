@@ -795,3 +795,218 @@ test("Upload clears resolved deal OCR doubts, hides form, and displays warnings"
   await waitFor(() => expect(screen.queryByRole("form", { name: /Missing and doubtful/ })).toBeNull());
   expect(screen.getByRole("alert").textContent).toContain("multiple contradicts clause 'lp-2'");
 });
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const savedReply = () =>
+  json({ result: okResult(), deal: null, deal_doubts: [], warnings: [] });
+
+function show(
+  result: UploadResult,
+  deal: DealTerms | null = null,
+  ocrDoubts: OcrDoubt[] = [],
+) {
+  const fetch = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => savedReply());
+  vi.stubGlobal("fetch", fetch);
+  const onSkip = vi.fn<(gaps: string[]) => void>();
+  render(
+    <ConfirmForm
+      runId="r1"
+      result={result}
+      deal={deal}
+      ocrDoubts={ocrDoubts}
+      onSaved={vi.fn()}
+      onSkip={onSkip}
+    />,
+  );
+  return { onSkip, sent: () => JSON.parse(String(fetch.mock.calls[0][1].body)) };
+}
+
+const save = () => userEvent.click(screen.getByRole("button", { name: "Save answers" }));
+
+function heldReading(
+  overrides: Partial<ClauseReading["clause"]>,
+  notes: string[] = [],
+): ClauseReading {
+  const clause = baseClause({ status: "needs_review", ...overrides });
+  return { clause, status: "needs_review", conflict_quotes: [], sheet: null, notes };
+}
+
+const doubtfulCap = () =>
+  heldReading({
+    attributes: { multiple: 1, participating: false },
+    evidence: {
+      multiple: { quote: "one times", span: spanA },
+      participating: { quote: "and no more", span: { start: 10, end: 21 } },
+    },
+    to_review: ["participation_cap_multiple"],
+  });
+
+function ocrDoubt(overrides: Partial<OcrDoubt> = {}): OcrDoubt {
+  return {
+    scope: "clause",
+    clause_id: "lp-1",
+    attribute: "multiple",
+    page: 1,
+    first: "1x",
+    second: "2x",
+    comparison: "differ",
+    reason: null,
+    candidates: [],
+    image_url: null,
+    ...overrides,
+  };
+}
+
+test.each(["USD", "EUR"])("a quoted %s amount is sent with its own currency", async (currency) => {
+  const deal = emptyDeal(["invested"]);
+  deal.terms.invested = {
+    status: "conflict_detected",
+    stated: null,
+    candidates: ["USD", "EUR"].map((code, index) => ({
+      value: "2000000",
+      currency: code,
+      evidence: { quote: `${code} 2,000,000`, span: { start: index * 20, end: index * 20 + 13 } },
+    })),
+    user_supplied: false,
+    user_confirmed: false,
+  };
+  const { sent } = show(okResult(), deal);
+
+  await userEvent.click(screen.getByRole("radio", { name: new RegExp(`^${currency} 2000000`) }));
+  await save();
+
+  expect(sent().deal_terms).toEqual([{ name: "invested", value: "2000000", currency }]);
+});
+
+test("an optional attribute left in doubt also says that the clause gets no score", async () => {
+  const { onSkip } = show(okResult(doubtfulCap()));
+
+  expect(screen.getByText("If skipped, this clause will not be scored.")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Skip all" }));
+  expect(onSkip.mock.calls[0][0]).toEqual([
+    "participation cap multiple (liquidation preference, Series A): clause will not be scored",
+  ]);
+});
+
+test("a doubtful optional attribute can be settled as not stated, a required one cannot", async () => {
+  const reading = doubtfulCap();
+  reading.clause.to_review = ["multiple", "participation_cap_multiple"];
+  const { sent } = show(okResult(reading));
+
+  const required = screen.getByRole("group", { name: /^multiple/ });
+  expect(within(required).queryByLabelText("Not stated in the document")).toBeNull();
+  const optional = screen.getByRole("group", { name: /^participation cap multiple/ });
+  const input = within(optional).getByRole("textbox") as HTMLInputElement;
+  const absent = within(optional).getByLabelText("Not stated in the document") as HTMLInputElement;
+  await userEvent.click(absent);
+  await userEvent.type(input, "3");
+  expect(absent.checked).toBe(false);
+  await userEvent.click(absent);
+  expect(input.value).toBe("");
+  await save();
+
+  expect(sent().clauses).toEqual([
+    { clause_id: "lp-1", attribute: "participation_cap_multiple", value: null },
+  ]);
+});
+
+test("the fields and gaps of two clauses have different names", async () => {
+  const other = doubtfulCap();
+  const result = okResult(doubtfulCap());
+  result.readings.push({ ...other, clause: { ...other.clause, clause_id: "lp-2", series: null } });
+  const { onSkip } = show(result);
+
+  const name = "participation cap multiple (liquidation preference, ";
+  expect(screen.getByRole("textbox", { name: `${name}Series A)` })).toBeTruthy();
+  expect(screen.getByRole("textbox", { name: `${name}series not stated)` })).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Skip all" }));
+  expect(new Set(onSkip.mock.calls[0][0]).size).toBe(2);
+});
+
+test("a doubtful clause value is shown with its quote and the reason", () => {
+  const note = "Check by hand: multiple read from a scanned page by one OCR reader only";
+  const reading = heldReading({ to_review: ["multiple", "original_issue_price"] }, [
+    "not settled yet: multiple, original_issue_price",
+    note,
+  ]);
+  show(okResult(reading));
+
+  const multiple = screen.getByRole("group", { name: /^multiple/ }).textContent;
+  expect(multiple).toContain("Document states 1: “one times” [0–9]");
+  expect(multiple).toContain(`Reason: ${note}`);
+  expect(multiple).not.toContain("not settled yet");
+  const price = screen.getByRole("group", { name: /^original issue price/ }).textContent;
+  expect(price).not.toContain("Document states");
+  expect(price).toContain("Reason: No value could be confirmed in the document");
+});
+
+test("a valuation mismatch shows the stated values, their quotes and the reason", () => {
+  const terms = emptyDeal([]).terms;
+  const reason = "pre-money plus invested is not the stated post-money";
+  show(
+    okResult(),
+    emptyDeal(["invested", "pre_money", "post_money"], {
+      terms,
+      ownership: null,
+      ownership_reason: reason,
+      conflict: {
+        pre_money: "8000000",
+        invested: "2000000",
+        stated_post_money: "12000000",
+        computed_post_money: "10000000",
+      },
+    }),
+  );
+
+  const banner = screen.getByRole("alert").textContent;
+  for (const quote of ["$8,000,000 pre-money", "$2,000,000 invested", "$10,000,000 post-money"]) {
+    expect(banner).toContain(`“${quote}”`);
+  }
+  const invested = screen.getByRole("group", { name: "Invested amount" }).textContent;
+  expect(invested).toContain("Document states USD 2000000: “$2,000,000 invested” [0–19]");
+  expect(invested).toContain(`Reason: ${reason}`);
+});
+
+test("OCR doubts on two pages are both shown, and one broken image does not hide the other", () => {
+  const doubts = [1, 2].map((page) =>
+    ocrDoubt({ page, first: `${page}x`, second: "9x", image_url: `/api/runs/r1/pages/${page}` }),
+  );
+  show(okResult(heldReading({ to_review: ["multiple"] }), doubts), null, doubts);
+
+  const group = screen.getByRole("group", { name: /^multiple/ });
+  expect(group.textContent).toContain("First reading: 1x");
+  expect(group.textContent).toContain("First reading: 2x");
+  fireEvent.error(within(group).getByRole("img", { name: /page 1/ }));
+  expect(within(group).queryByRole("img", { name: /page 1/ })).toBeNull();
+  expect(within(group).getByRole("img", { name: /page 2/ })).toBeTruthy();
+});
+
+test.each([
+  ["radio", conflictResult(), "clause:lp-1:multiple"],
+  [
+    "checkbox",
+    okResult(
+      heldReading({
+        clause_type: "drag_along",
+        attributes: { trigger_holders: null, founder_carve_outs: false },
+        evidence: { founder_carve_outs: { quote: "no founder", span: { start: 0, end: 10 } } },
+        to_review: ["trigger_holders"],
+      }),
+    ),
+    "clause:lp-1:trigger_holders",
+  ],
+] as const)("an error is linked to its %s group", async (role, result, key) => {
+  show(result);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => json({ detail: "Not saved", field_errors: { [key]: "choose again" } }, 422)),
+  );
+
+  const group = screen.getByRole("group");
+  await userEvent.click(within(group).getAllByRole(role)[0]);
+  await save();
+
+  await within(group).findByRole("alert");
+  const linked = (group.getAttribute("aria-describedby") ?? "").split(" ");
+  expect(linked.map((id) => document.getElementById(id)?.textContent)).toContain("choose again");
+});

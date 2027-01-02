@@ -27,6 +27,8 @@ interface ConfirmFormProps {
   columnMapping?: ColumnMappingSuggestion;
   onConfirmMapping?: (mapping: Record<string, string>) => void;
   onSaved: (response: ConfirmResponse) => void;
+  // some answers can be stored although the save failed, so the page has to read the run again
+  onSaveFailed?: () => Promise<void>;
   onSkip: (gaps: string[]) => void;
 }
 
@@ -36,6 +38,14 @@ interface ConflictOption {
   quote: string;
   span: Span | null;
   rawValue: boolean | number | string | string[];
+  currency: string | null;
+}
+
+interface StatedItem {
+  valueLabel: string;
+  quote: string | null;
+  span: Span | null;
+  byUser?: boolean;
 }
 
 interface FieldItem {
@@ -50,9 +60,14 @@ interface FieldItem {
   inputType: "positive" | "int" | "boolean" | "text" | "enum" | "multi" | "money" | "shares";
   options?: readonly string[];
   conflictOptions?: readonly ConflictOption[];
-  singleQuote?: { valueLabel: string; quote: string; span: Span | null };
-  ocrDoubt?: OcrDoubt;
+  stated?: StatedItem;
+  reason?: string;
+  mayBeAbsent?: boolean;
+  ocrDoubts: readonly OcrDoubt[];
 }
+
+// the id of the "Not stated in the document" choice. The other choices have a number
+const ABSENT = "absent";
 
 const CLAUSE_REQUIRED: Record<string, readonly string[]> = {
   liquidation_preference: ["multiple", "participating"],
@@ -125,6 +140,9 @@ const DEAL_LABELS: Record<DealTermName, string> = {
 };
 
 const words = (name: string) => name.replaceAll("_", " ");
+const valueText = (raw: unknown) => (Array.isArray(raw) ? raw.map(words).join(", ") : String(raw));
+const moneyText = ({ value, currency }: Schemas["StatedValue"]) =>
+  currency ? `${currency} ${value}` : value;
 const cite = (quote: string, span: Span | null) =>
   span ? `“${quote}” [${span.start}–${span.end}]` : `“${quote}”`;
 
@@ -148,19 +166,43 @@ function dealSkipCopy(name: DealTermName): { skipHint: string; gapText: string }
   };
 }
 
-function clauseSkipCopy(
-  clauseType: string | undefined,
-  attr: string,
-): { skipHint: string; gapText: string } {
-  const required = new Set(clauseType ? (CLAUSE_REQUIRED[clauseType] ?? []) : []);
-  const isReq = required.has(attr);
+// one attribute in doubt is enough to stop the score, whether the score needs it or not
+function clauseCopy(clause: ClauseReading["clause"] | undefined, attr: string) {
+  const label = clause
+    ? `${words(attr)} (${words(clause.clause_type)}, ${clause.series ?? "series not stated"})`
+    : words(attr);
   return {
-    skipHint: isReq
-      ? "If skipped, this clause will not be scored."
-      : "If skipped, this detail stays marked as not stated.",
-    gapText: `${words(attr)}: ${isReq ? "clause will not be scored" : "not stated"}`,
+    label,
+    skipHint: "If skipped, this clause will not be scored.",
+    gapText: `${label}: clause will not be scored`,
+    mayBeAbsent: clause && !CLAUSE_REQUIRED[clause.clause_type]?.includes(attr),
   };
 }
+
+function statedInClause({ clause }: ClauseReading, attr: string): StatedItem | undefined {
+  const value =
+    attr === "series" ? clause.series : (clause.attributes as Record<string, unknown>)[attr];
+  if (value === null || value === undefined) return undefined;
+  const evidence = clause.evidence?.[attr];
+  return {
+    valueLabel: valueText(value),
+    quote: evidence?.quote ?? null,
+    span: evidence?.span ?? null,
+  };
+}
+
+function clauseReason(reading: ClauseReading, attr: string): string {
+  const about = reading.notes.filter(
+    // a note can quote the document after its first quote mark
+    (note) => !note.startsWith("not settled yet") && note.split('"')[0].split(/\W+/).includes(attr),
+  );
+  if (about.length > 0) return about.join(" ");
+  if (statedInClause(reading, attr)) return "The check against the document did not settle this value";
+  return reading.clause.status === "missing_evidence"
+    ? "Not found in the document"
+    : "No value could be confirmed in the document";
+}
+
 function clauseInputType(name: string): FieldItem["inputType"] {
   if (POSITIVE_FIELDS.has(name)) return "positive";
   if (INT_FIELDS.has(name)) return "int";
@@ -188,45 +230,39 @@ function buildItems(
   deal: DealTerms | null,
   ocrDoubts: readonly OcrDoubt[],
 ): FieldItem[] {
-  const doubtsByKey = new Map<string, OcrDoubt>();
+  const doubtsByKey = new Map<string, OcrDoubt[]>();
   for (const doubt of ocrDoubts) {
-    doubtsByKey.set(doubtKey(doubt), doubt);
+    const key = doubtKey(doubt);
+    doubtsByKey.set(key, [...(doubtsByKey.get(key) ?? []), doubt]);
   }
   const usedDoubts = new Set<string>();
   const items: FieldItem[] = [];
 
   for (const reading of result.readings) {
     const { clause } = reading;
-    const required = new Set(CLAUSE_REQUIRED[clause.clause_type] ?? []);
     const conflicting = new Set(clause.conflicts.map((conflict) => conflict.attribute));
 
     for (const conflict of clause.conflicts) {
       const key = `clause:${clause.clause_id}:${conflict.attribute}`;
-      const isReq = required.has(conflict.attribute);
-      const skipHint = isReq
-        ? "If skipped, this clause will not be scored."
-        : "If skipped, this detail stays marked as not stated.";
       const options: ConflictOption[] = conflict.pairs.map(([raw, span], idx) => ({
         id: `${idx}`,
-        valueLabel: Array.isArray(raw) ? raw.map(words).join(", ") : String(raw),
+        valueLabel: valueText(raw),
         quote: quoteFor(reading, span),
         span,
         rawValue: Array.isArray(raw) ? [...raw] : raw,
+        currency: null,
       }));
-      const ocrDoubt = doubtsByKey.get(key);
-      if (ocrDoubt) usedDoubts.add(key);
+      usedDoubts.add(key);
       items.push({
         key,
-        label: words(conflict.attribute),
-        skipHint,
-        gapText: `${words(conflict.attribute)}: ${isReq ? "clause will not be scored" : "not stated"}`,
+        ...clauseCopy(clause, conflict.attribute),
         kind: "clause",
         clauseId: clause.clause_id,
         attribute: conflict.attribute,
         inputType: clauseInputType(conflict.attribute),
         options: ENUM_OPTIONS[conflict.attribute],
         conflictOptions: options,
-        ocrDoubt,
+        ocrDoubts: doubtsByKey.get(key) ?? [],
       });
     }
 
@@ -245,23 +281,18 @@ function buildItems(
     for (const attr of doubtful) {
       if (conflicting.has(attr)) continue;
       const key = `clause:${clause.clause_id}:${attr}`;
-      const isReq = required.has(attr);
-      const skipHint = isReq
-        ? "If skipped, this clause will not be scored."
-        : "If skipped, this detail stays marked as not stated.";
-      const ocrDoubt = doubtsByKey.get(key);
-      if (ocrDoubt) usedDoubts.add(key);
+      usedDoubts.add(key);
       items.push({
         key,
-        label: words(attr),
-        skipHint,
-        gapText: `${words(attr)}: ${isReq ? "clause will not be scored" : "not stated"}`,
+        ...clauseCopy(clause, attr),
         kind: "clause",
         clauseId: clause.clause_id,
         attribute: attr,
         inputType: clauseInputType(attr),
         options: ENUM_OPTIONS[attr],
-        ocrDoubt,
+        stated: statedInClause(reading, attr),
+        reason: clauseReason(reading, attr),
+        ocrDoubts: doubtsByKey.get(key) ?? [],
       });
     }
   }
@@ -276,25 +307,23 @@ function buildItems(
       term && (term.status === "conflict_detected" || candidates.length >= 2)
         ? candidates.map((candidate, idx) => ({
             id: `${idx}`,
-            valueLabel: candidate.currency ? `${candidate.currency} ${candidate.value}` : candidate.value,
+            valueLabel: moneyText(candidate),
             quote: candidate.evidence?.quote ?? "",
             span: candidate.evidence?.span ?? null,
             rawValue: candidate.value,
+            currency: candidate.currency ?? null,
           }))
         : undefined;
-    const singleCandidate = !conflictOptions && candidates.length === 1 ? candidates[0] : null;
-    const singleQuote =
-      singleCandidate && singleCandidate.evidence
-        ? {
-            valueLabel: singleCandidate.currency
-              ? `${singleCandidate.currency} ${singleCandidate.value}`
-              : singleCandidate.value,
-            quote: singleCandidate.evidence.quote,
-            span: singleCandidate.evidence.span,
-          }
-        : undefined;
-    const ocrDoubt = doubtsByKey.get(key);
-    if (ocrDoubt) usedDoubts.add(key);
+    const single = term?.stated ?? (conflictOptions ? null : candidates[0]);
+    const stated: StatedItem | undefined = single
+      ? {
+          valueLabel: moneyText(single),
+          quote: single.evidence?.quote ?? null,
+          span: single.evidence?.span ?? null,
+          byUser: term?.user_supplied,
+        }
+      : undefined;
+    usedDoubts.add(key);
     items.push({
       key,
       label,
@@ -304,16 +333,19 @@ function buildItems(
       dealName: name,
       inputType: dealInputType(name),
       conflictOptions,
-      singleQuote,
-      ocrDoubt,
+      stated,
+      // a term that is ok by itself is in doubt because of the reason that stopped the ownership
+      reason: term?.reason ?? (term?.stated ? (deal?.ownership_reason ?? undefined) : undefined),
+      ocrDoubts: doubtsByKey.get(key) ?? [],
     });
   }
 
-  const clauseTypes = new Map(
-    result.readings.map((reading) => [reading.clause.clause_id, reading.clause.clause_type]),
+  const clauses = new Map(
+    result.readings.map((reading) => [reading.clause.clause_id, reading.clause]),
   );
-  for (const [key, doubt] of doubtsByKey) {
+  for (const [key, doubts] of doubtsByKey) {
     if (usedDoubts.has(key)) continue;
+    const [doubt] = doubts;
     if (doubt.scope === "deal") {
       const name = doubt.attribute as DealTermName;
       const { skipHint, gapText } = dealSkipCopy(name);
@@ -325,24 +357,18 @@ function buildItems(
         kind: "deal",
         dealName: name,
         inputType: dealInputType(name),
-        ocrDoubt: doubt,
+        ocrDoubts: doubts,
       });
     } else {
-      const { skipHint, gapText } = clauseSkipCopy(
-        doubt.clause_id ? clauseTypes.get(doubt.clause_id) : undefined,
-        doubt.attribute,
-      );
       items.push({
         key,
-        label: words(doubt.attribute),
-        skipHint,
-        gapText,
+        ...clauseCopy(clauses.get(doubt.clause_id ?? ""), doubt.attribute),
         kind: "clause",
         clauseId: doubt.clause_id ?? undefined,
         attribute: doubt.attribute,
         inputType: clauseInputType(doubt.attribute),
         options: ENUM_OPTIONS[doubt.attribute],
-        ocrDoubt: doubt,
+        ocrDoubts: doubts,
       });
     }
   }
@@ -448,6 +474,7 @@ export function ConfirmForm({
   columnMapping,
   onConfirmMapping,
   onSaved,
+  onSaveFailed,
   onSkip,
 }: ConfirmFormProps) {
   const [selected, setSelected] = useState<Record<string, string>>({});
@@ -460,7 +487,10 @@ export function ConfirmForm({
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const items = buildItems(result, deal, ocrDoubts);
-  if (items.length === 0 && !deal?.conflict && !columnMapping) return null;
+  if (items.length === 0 && !deal?.conflict && !columnMapping) {
+    // the last answers can be stored although the reply to the save was lost
+    return formError ? <p role="alert">{formError}</p> : null;
+  }
 
   const gaps = items.map((item) => item.gapText);
 
@@ -508,12 +538,15 @@ export function ConfirmForm({
       const raw = typed[item.key] ?? "";
       const chosenMulti = multi[item.key] ?? [];
 
+      const isAbsent = chosenId === ABSENT;
       const hasInput =
-        Boolean(chosenOption) || raw.trim() !== "" || (item.inputType === "multi" && chosenMulti.length > 0);
+        isAbsent || Boolean(chosenOption) || raw.trim() !== "" || (item.inputType === "multi" && chosenMulti.length > 0);
       if (!hasInput) continue;
 
       if (item.kind === "clause" && item.clauseId && item.attribute) {
-        const parsed = validateAndParseClause(item, raw, chosenOption, chosenMulti);
+        const parsed = isAbsent
+          ? { ok: true as const, value: null }
+          : validateAndParseClause(item, raw, chosenOption, chosenMulti);
         if (!parsed.ok) {
           nextErrors[item.key] = parsed.error;
         } else {
@@ -532,7 +565,7 @@ export function ConfirmForm({
             continue;
           }
         }
-        const curr = currency[item.key]?.trim().toUpperCase() || null;
+        const curr = chosenOption?.currency ?? (currency[item.key]?.trim().toUpperCase() || null);
         dealTerms.push({ name: item.dealName, value, currency: curr });
       }
     }
@@ -568,12 +601,14 @@ export function ConfirmForm({
           setFormError(
             typeof body?.detail === "string" ? body.detail : "The answers could not be saved",
           );
+          await onSaveFailed?.();
         }
         return;
       }
       onSaved(body as ConfirmResponse);
     } catch {
       setFormError("The server could not be reached. Your answers were kept.");
+      await onSaveFailed?.();
     } finally {
       setSaving(false);
     }
@@ -599,6 +634,21 @@ export function ConfirmForm({
             </p>
             <p>Stated post-money: {deal.conflict.stated_post_money}</p>
           </div>
+          <ul>
+            {(["pre_money", "invested", "post_money"] as const).map((name) => {
+              const stated = deal.terms[name]?.stated;
+              return (
+                stated && (
+                  <li key={name}>
+                    {DEAL_LABELS[name]}: {moneyText(stated)},{" "}
+                    {stated.evidence
+                      ? cite(stated.evidence.quote, stated.evidence.span)
+                      : "supplied by you"}
+                  </li>
+                )
+              );
+            })}
+          </ul>
         </div>
       )}
 
@@ -607,55 +657,56 @@ export function ConfirmForm({
         const errorId = `${item.key}-error`;
         const hintId = `${item.key}-hint`;
         const describedBy = error ? `${errorId} ${hintId}` : hintId;
+        const hasChoices =
+          Boolean(item.conflictOptions) || item.inputType === "multi" || item.mayBeAbsent;
 
         return (
-          <fieldset key={item.key}>
+          <fieldset key={item.key} aria-describedby={hasChoices ? describedBy : undefined}>
             <legend>{item.label}</legend>
-            {item.ocrDoubt && (
-              <OcrPanel
-                doubt={item.ocrDoubt}
-                broken={Boolean(brokenImages[item.key])}
-                onBreak={() => setBrokenImages((prev) => ({ ...prev, [item.key]: true }))}
-              />
-            )}
-            {item.singleQuote && (
+            {item.ocrDoubts.map((doubt, index) => {
+              const imageKey = `${item.key}:${index}`;
+              return (
+                <OcrPanel
+                  key={imageKey}
+                  doubt={doubt}
+                  broken={Boolean(brokenImages[imageKey])}
+                  onBreak={() => setBrokenImages((prev) => ({ ...prev, [imageKey]: true }))}
+                />
+              );
+            })}
+            {item.stated && (
               <p>
-                Document states <strong>{item.singleQuote.valueLabel}</strong>:{" "}
-                {cite(item.singleQuote.quote, item.singleQuote.span)}
+                {item.stated.byUser ? "You entered" : "Document states"}{" "}
+                <strong>{item.stated.valueLabel}</strong>
+                {item.stated.quote && `: ${cite(item.stated.quote, item.stated.span)}`}
               </p>
             )}
+            {item.reason && <p>Reason: {item.reason}</p>}
 
             {item.conflictOptions && (
-              <>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                    gap: "0.75rem",
-                  }}
-                >
-                  {item.conflictOptions.map((option) => (
-                    <label key={option.id}>
-                      <input
-                        type="radio"
-                        name={item.key}
-                        value={option.id}
-                        checked={(selected[item.key] ?? "") === option.id}
-                        onChange={() => setRadioValue(item.key, option.id)}
-                      />{" "}
-                      <span>
-                        <strong>{option.valueLabel}</strong>
-                        {option.quote && `: ${cite(option.quote, option.span)}`}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-                {(selected[item.key] ?? "") !== "" && (
-                  <button type="button" onClick={() => clearChoice(item.key)}>
-                    Clear choice (skip)
-                  </button>
-                )}
-              </>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                  gap: "0.75rem",
+                }}
+              >
+                {item.conflictOptions.map((option) => (
+                  <label key={option.id}>
+                    <input
+                      type="radio"
+                      name={item.key}
+                      value={option.id}
+                      checked={(selected[item.key] ?? "") === option.id}
+                      onChange={() => setRadioValue(item.key, option.id)}
+                    />{" "}
+                    <span>
+                      <strong>{option.valueLabel}</strong>
+                      {option.quote && `: ${cite(option.quote, option.span)}`}
+                    </span>
+                  </label>
+                ))}
+              </div>
             )}
 
             {item.inputType === "boolean" && !item.conflictOptions && (
@@ -737,6 +788,24 @@ export function ConfirmForm({
                   )}
                 </div>
               )}
+
+            {item.mayBeAbsent && (
+              <label>
+                <input
+                  type="radio"
+                  name={item.key}
+                  value={ABSENT}
+                  checked={selected[item.key] === ABSENT}
+                  onChange={() => setRadioValue(item.key, ABSENT)}
+                />{" "}
+                Not stated in the document
+              </label>
+            )}
+            {(selected[item.key] ?? "") !== "" && (
+              <button type="button" onClick={() => clearChoice(item.key)}>
+                Clear choice (skip)
+              </button>
+            )}
 
             <p id={hintId}>{item.skipHint}</p>
             {error && (
