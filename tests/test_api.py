@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import anyio
@@ -29,7 +30,7 @@ from tarot.api.app import create_app
 from tarot.ingest.parse import PAGE_IMAGE_FOLDER, PDF_PARSER_VERSION, Store
 from tarot.llm import LlmClient, LlmError
 from tarot.policy import PolicyResult, PolicyServiceError
-from tarot.retention import Places, delete_document, expire_uploads
+from tarot.retention import Places, append_trace, delete_document, expire_uploads
 from tarot.schemas import FileType, Page, PageEngine, Span, Status, TraceRecord
 from tarot.schemas.base import sha256_hex
 from tarot.schemas.ocr import Comparison, OcrReading
@@ -545,6 +546,8 @@ def test_upload_with_ocr_doubt_includes_page_image_url_and_serves_png(tmp_path):
     (deps,) = held
     document_id = first["result"]["document_id"]
     clause_id = _add_ocr_doubt(tmp_path, deps, first["run_id"], document_id, with_image=True)
+    # the doubt was added after the run ended, and only a save reads the trace for doubts again
+    assert client.post(f"/api/runs/{first['run_id']}/confirm", json={}).status_code == 200
 
     state = client.get(f"/api/runs/{first['run_id']}").json()
     (doubt,) = state["result"]["ocr_doubts"]
@@ -585,6 +588,8 @@ def test_ocr_doubt_without_page_image_sets_image_url_none(tmp_path):
     (deps,) = held
     document_id = first["result"]["document_id"]
     _add_ocr_doubt(tmp_path, deps, first["run_id"], document_id, with_image=False)
+    # the doubt was added after the run ended, and only a save reads the trace for doubts again
+    assert client.post(f"/api/runs/{first['run_id']}/confirm", json={}).status_code == 200
 
     state = client.get(f"/api/runs/{first['run_id']}").json()
     (doubt,) = state["result"]["ocr_doubts"]
@@ -922,3 +927,210 @@ def test_page_image_rejects_traversal_and_symlink_escape(tmp_path):
     traversal_resp = client.get(f"/api/runs/{run_id}/pages/1")
     assert traversal_resp.status_code == 404
     assert b"SECRET" not in traversal_resp.content
+
+
+UNNAMED_2X = "Section 4.2 Liquidation Preference. Holders receive two times their price."
+UNNAMED_2X_REPLY = {"multiple": {"value": 2, "quote": "two times"}}
+UNNAMED_NOTE = "Check by hand: the filing also states terms without naming a series"
+
+
+def confirm(client, state, *choices, deal_terms=()):
+    clauses = [{"clause_id": c, "attribute": name, "value": value} for c, name, value in choices]
+    return client.post(
+        f"/api/runs/{state['run_id']}/confirm",
+        json={"clauses": clauses, "deal_terms": list(deal_terms)},
+    )
+
+
+def read_named_and_unnamed(tmp_path):
+    client = make_client(
+        tmp_path, replies={"one times": ONE_X_REPLY, "two times": UNNAMED_2X_REPLY}
+    )
+    state = read(client, f"{ONE_X}\n\n{UNNAMED_2X}")
+    named, unnamed = state["result"]["readings"]
+    assert (named["clause"]["series"], unnamed["clause"]["series"]) == ("Series A", None)
+    assert UNNAMED_NOTE in named["notes"]
+    assert UNNAMED_NOTE in unnamed["notes"]
+    return client, state, named["clause"]["clause_id"], unnamed["clause"]["clause_id"]
+
+
+@pytest.mark.parametrize("path", ["confirm", "deal-terms", "pages/1"])
+def test_a_half_written_trace_line_is_a_retryable_error_and_keeps_the_run(tmp_path, path):
+    client = make_client(tmp_path)
+    state = read(client, ONE_X)
+    url = f"/api/runs/{state['run_id']}"
+
+    def ask():
+        if path == "pages/1":
+            return client.get(f"{url}/{path}")
+        return client.post(f"{url}/{path}", json={} if path == "confirm" else None)
+
+    trace = tmp_path / "data" / "runs" / state["run_id"] / "trace.jsonl"
+    written = trace.read_bytes()
+    trace.write_bytes(written + b'{"run_id":')
+
+    response = ask()
+    assert response.status_code == 503, response.text
+    assert "again" in response.json()["detail"]
+
+    trace.write_bytes(written)
+    assert client.get(url).json() == state
+    assert ask().status_code == (404 if path == "pages/1" else 200)
+
+
+def fail_the_second_write(monkeypatch):
+    written = []
+
+    def append(store, record, runs):
+        if record.step in ("confirm_value", "supply_deal_term"):
+            written.append(record.step)
+            if len(written) == 2:
+                raise OSError("no space left at /private/runs")
+        append_trace(store, record, runs)
+
+    monkeypatch.setattr("tarot.mcp_server.server.append_trace", append)
+
+
+def test_a_failure_on_the_second_write_shows_and_names_what_was_saved(tmp_path, monkeypatch):
+    client = make_client(tmp_path, replies={"one times": ONE_X_REPLY, "two times": TWO_X_REPLY})
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    clause_id = state["result"]["readings"][0]["clause"]["clause_id"]
+    fail_the_second_write(monkeypatch)
+    multiple, participating = (clause_id, "multiple", 2), (clause_id, "participating", False)
+
+    failed = confirm(client, state, multiple, participating)
+
+    assert failed.status_code == 409
+    detail = failed.json()["detail"]
+    assert "Saved: multiple (liquidation preference, Series A)." in detail
+    assert "Not saved: participating (liquidation preference, Series A)." in detail
+    assert "/private" not in detail
+    (shown,) = client.get(f"/api/runs/{state['run_id']}").json()["result"]["readings"]
+    assert shown["clause"]["attributes"]["multiple"] == 2
+    assert shown["clause"]["user_confirmed"] == ["multiple"]
+    assert shown["status"] == "conflict_detected"
+
+    (saved,) = confirm(client, state, participating).json()["result"]["readings"]
+    assert saved["sheet"]["rule_result"]["score"] == 50
+
+
+def test_a_deal_write_that_fails_after_a_clause_write_keeps_the_clause(tmp_path, monkeypatch):
+    client = make_client(tmp_path, replies={"one times": ONE_X_REPLY, "two times": TWO_X_REPLY})
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    clause_id = state["result"]["readings"][0]["clause"]["clause_id"]
+    assert client.post(f"/api/runs/{state['run_id']}/deal-terms").status_code == 200
+    fail_the_second_write(monkeypatch)
+    invested = {"name": "invested", "value": "2000000", "currency": "USD"}
+
+    failed = confirm(client, state, (clause_id, "multiple", 2), deal_terms=[invested])
+
+    assert failed.status_code == 409
+    assert "Not saved: invested." in failed.json()["detail"]
+    (shown,) = client.get(f"/api/runs/{state['run_id']}").json()["result"]["readings"]
+    assert shown["clause"]["user_confirmed"] == ["multiple"]
+    deal = client.post(f"/api/runs/{state['run_id']}/deal-terms").json()["deal"]
+    assert "invested" in deal["missing"]
+
+
+def test_a_finished_run_with_an_ocr_doubt_does_not_wait_for_another_upload(tmp_path):
+    release, started, held = threading.Event(), threading.Event(), []
+    started.set()
+
+    def slow(deps):
+        held.append(deps)
+        answer = deps.llm.complete_json
+
+        def wait(messages, schema):
+            started.set()
+            release.wait(10)
+            return answer(messages, schema)
+
+        deps.llm.complete_json = wait
+
+    release.set()
+    client = make_client(
+        tmp_path, factory=deps_with(tmp_path, slow, replies={"one times": BAD_QUOTE_REPLY})
+    )
+    first = read(client, ONE_X)
+    run_id, document_id = first["run_id"], first["result"]["document_id"]
+    _add_ocr_doubt(tmp_path, held[0], run_id, document_id, with_image=True)
+    (stored_doubt,) = confirm(client, first).json()["result"]["ocr_doubts"]
+    release.clear()
+    started.clear()
+    second = upload(client, TWO_X).json()["run_id"]
+    try:
+        assert started.wait(5)
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(client.get, f"/api/runs/{run_id}")
+            try:
+                state = asked.result(timeout=2).json()
+            finally:
+                release.set()
+    finally:
+        release.set()
+    assert state["result"]["ocr_doubts"] == [stored_doubt]
+    assert finished(client, second)["state"] == "done"
+
+
+def test_notes_that_still_apply_are_kept_and_two_equal_values_do_not_warn(tmp_path):
+    client, state, named, unnamed = read_named_and_unnamed(tmp_path)
+
+    saved = confirm(client, state, (named, "multiple", 1), (unnamed, "multiple", 1))
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["warnings"] == []
+    for reading in saved.json()["result"]["readings"]:
+        assert UNNAMED_NOTE in reading["notes"]
+        assert not any("contradicts" in note for note in reading["notes"])
+
+
+def test_a_later_save_refreshes_the_notes_of_the_other_clauses(tmp_path):
+    client, state, named, unnamed = read_named_and_unnamed(tmp_path)
+    warning = f"multiple contradicts clause '{unnamed}'"
+
+    first = confirm(client, state, (named, "multiple", 1)).json()
+    assert first["warnings"] == [warning]
+    assert warning in first["result"]["readings"][0]["notes"]
+
+    second = confirm(client, state, (unnamed, "multiple", 1)).json()
+    assert second["warnings"] == []
+    assert warning not in second["result"]["readings"][0]["notes"]
+    assert second["result"]["readings"][0]["sheet"]["rule_result"]["score"] == 20
+
+    third = confirm(client, state, (unnamed, "series", "Series B")).json()
+    assert all(UNNAMED_NOTE not in r["notes"] for r in third["result"]["readings"])
+
+
+def test_an_ocr_note_stays_until_the_user_settles_its_attribute(tmp_path, monkeypatch):
+    note = "Check by hand: original_issue_price read from a scanned page by one OCR reader only"
+    monkeypatch.setattr("tarot.slice.run.review_ocr_numbers", lambda clause, _: (clause, (note,)))
+    client = make_client(tmp_path, replies={"one times": ONE_X_REPLY, "two times": TWO_X_REPLY})
+    state = read(client, f"{ONE_X}\n\n{TWO_X}")
+    clause_id = state["result"]["readings"][0]["clause"]["clause_id"]
+
+    both = (clause_id, "multiple", 2), (clause_id, "participating", False)
+    (scored,) = confirm(client, state, *both).json()["result"]["readings"]
+    assert scored["status"] == "ok"
+    assert note in scored["notes"]
+
+    (settled,) = confirm(client, state, (clause_id, "original_issue_price", 3)).json()["result"][
+        "readings"
+    ]
+    assert note not in settled["notes"]
+
+
+def test_a_doubtful_cap_can_be_settled_as_not_stated_and_the_clause_is_scored(tmp_path):
+    cap = {"participation_cap_multiple": {"value": 3, "quote": "three times"}}
+    client = make_client(tmp_path, replies={"one times": ONE_X_REPLY | cap})
+    state = read(client, ONE_X)
+    (reading,) = state["result"]["readings"]
+    assert reading["clause"]["attributes"]["participating"] is False
+    assert reading["clause"]["to_review"] == ["participation_cap_multiple"]
+    assert reading["sheet"] is None
+
+    clause_id = reading["clause"]["clause_id"]
+    saved = confirm(client, state, (clause_id, "participation_cap_multiple", None))
+
+    (settled,) = saved.json()["result"]["readings"]
+    assert settled["clause"]["user_left_out"] == ["participation_cap_multiple"]
+    assert (settled["status"], settled["sheet"]["rule_result"]["score"]) == ("ok", 20)

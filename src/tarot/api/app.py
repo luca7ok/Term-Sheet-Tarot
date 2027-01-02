@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -53,11 +54,11 @@ from tarot.schemas import RunId, Status, TarotModel, TraceRecord
 from tarot.schemas.deal import DealTermName, DealTerms
 from tarot.schemas.extraction import ExtractedClause, attributes_to_review
 from tarot.schemas.ocr import Comparison, OcrReading
-from tarot.slice.confirm import Choice, ChoiceRejected, settle
+from tarot.slice.confirm import Choice, ChoiceRejected, contradictions, settle
 from tarot.slice.deal import Choice as DealChoice
 from tarot.slice.deal import DealRejected, supply, typed_value
 from tarot.slice.explain import build_fact_sheet, render_template
-from tarot.slice.run import ClauseReading, run_slice
+from tarot.slice.run import UNNAMED_TERMS, ClauseReading, run_slice
 from tarot.slice.verify import verify_paragraph
 
 _OUTPUT_POLICIES = (Policy.legal_advice, Policy.alarmism)
@@ -69,6 +70,7 @@ _LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 _NOT_PROCESSED = "The upload could not be processed. The server log has the reason"
 _GONE = "The document was deleted or has expired, so its result is no longer shown"
 _NOT_READY = "The run has not finished with a readable document yet"
+_BUSY = "The run is being written at this moment. Try again"
 _NO_IMAGE = "The page image is not available"
 _CHOICE: TypeAdapter[Choice] = TypeAdapter(Choice)
 
@@ -302,18 +304,6 @@ def _unresolved_map(readings: tuple[ClauseReading, ...]) -> dict[str, set[str]]:
     }
 
 
-def _has_clause_ocr_doubt(records: list[TraceRecord]) -> bool:
-    for record in records:
-        if record.step != "ocr_check":
-            continue
-        raw = record.output.get("readings")
-        if isinstance(raw, list) and any(
-            OcrReading.model_validate(entry).comparison is not Comparison.agree for entry in raw
-        ):
-            return True
-    return False
-
-
 def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadResult:
     deps.upload_dir.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
@@ -424,12 +414,82 @@ def _validate_confirm(
     return errors
 
 
+def _chosen_by_user(clause: ExtractedClause) -> set[str]:
+    return {*clause.user_supplied, *clause.user_confirmed, *clause.user_left_out}
+
+
+def _attributes_named(clause: ExtractedClause, note: str) -> set[str]:
+    # only before the first quote mark: the rest can be text from the document
+    words = re.findall(r"\w+", note.partition('"')[0])
+    return type(clause.attributes).model_fields.keys() & set(words)
+
+
+def _cross_clause_notes(
+    reading: ClauseReading, readings: tuple[ClauseReading, ...]
+) -> tuple[str, ...]:
+    """The notes that depend on the other clauses, so a choice for one can change them for all."""
+    clauses = [other.clause for other in readings]
+    unnamed = len(clauses) > 1 and any(clause.series is None for clause in clauses)
+    others = [clause for clause in clauses if clause.clause_id != reading.clause.clause_id]
+    warnings = contradictions(reading.clause, others) if _chosen_by_user(reading.clause) else ()
+    return (*((UNNAMED_TERMS,) if unnamed else ()), *warnings)
+
+
+def _readings_after(
+    before: tuple[ClauseReading, ...],
+    records: list[TraceRecord],
+    saved: set[str],
+    document_text: str,
+    check_policy: Callable[[str, Policy], PolicyResult],
+) -> tuple[ClauseReading, ...]:
+    extractions = _newest_extraction(records)
+    confirmed = {
+        record.clause_id: ConfirmResult.model_validate_json(json.dumps(record.output))
+        for record in records
+        if record.step == "confirm_value" and record.clause_id in saved
+    }
+    readings: list[ClauseReading] = []
+    for reading in before:
+        clause_id = reading.clause.clause_id
+        if clause_id in confirmed:
+            ocr_notes = extractions[clause_id].input.get("notes")
+            updated = _updated_reading(
+                confirmed[clause_id],
+                tuple(map(str, ocr_notes)) if isinstance(ocr_notes, list) else (),
+                document_text,
+                check_policy,
+            )
+        else:
+            stale = _cross_clause_notes(reading, before)
+            own = tuple(note for note in reading.notes if note not in stale)
+            updated = reading.model_copy(update={"notes": own})
+        readings.append(updated)
+    after = tuple(readings)
+    return tuple(
+        reading.model_copy(update={"notes": (*_cross_clause_notes(reading, after), *reading.notes)})
+        for reading in after
+    )
+
+
 def _updated_reading(
     confirm: ConfirmResult,
+    ocr_notes: tuple[str, ...],
     document_text: str,
     check_policy: Callable[[str, Policy], PolicyResult],
 ) -> ClauseReading:
-    notes = [*([confirm.reason] if confirm.reason else []), *confirm.warnings]
+    reason = confirm.reason
+    for note in ocr_notes:
+        # the tool joins the notes into its reason, and here each one stays a note of its own
+        reason = reason.replace(f"; {note}", "") if reason else None
+    chosen = _chosen_by_user(confirm.clause)
+    notes = [
+        *([reason] if reason else []),
+        *(
+            n
+            for n in ocr_notes
+            if not (named := _attributes_named(confirm.clause, n)) or named - chosen
+        ),
+    ]
     status = confirm.status
     sheet = None
     paragraph = None
@@ -476,56 +536,39 @@ def _updated_reading(
 
 
 async def _apply_confirm(
-    deps: Deps,
-    run_id: str,
-    document_id: str,
-    payload: ConfirmRequest,
-) -> tuple[dict[str, ConfirmResult], DealTerms | None]:
-    clause_raw: list[tuple[str, CallToolResult]] = []
-    deal_raw: list[CallToolResult] = []
-    failed: tuple[str, CallToolResult, type[TarotModel]] | None = None
-    async with Client(build_server(lambda: deps)) as client:
-        for item in payload.clauses:
-            result = await client.call_tool(
-                "confirm_value",
-                {
-                    "document_id": document_id,
-                    "run_id": run_id,
-                    "clause_id": item.clause_id,
-                    "attribute": item.attribute,
-                    "value": item.value,
-                },
-            )
-            if result.is_error:
-                failed = ("confirm_value", result, ConfirmResult)
-                break
-            clause_raw.append((item.clause_id, result))
-        if failed is None:
-            for deal_item in payload.deal_terms:
-                result = await client.call_tool(
-                    "supply_deal_term",
-                    {
-                        "document_id": document_id,
-                        "run_id": run_id,
-                        "name": deal_item.name.value,
-                        "value": deal_item.value,
-                        "currency": deal_item.currency,
-                    },
-                )
-                if result.is_error:
-                    failed = ("supply_deal_term", result, DealResult)
-                    break
-                deal_raw.append(result)
-    if failed is not None:
-        _unwrap_tool(failed[0], failed[1], failed[2])
-    updated_clauses = {
-        clause_id: _unwrap_tool("confirm_value", result, ConfirmResult)
-        for clause_id, result in clause_raw
-    }
-    latest_deal = (
-        _unwrap_tool("supply_deal_term", deal_raw[-1], DealResult).deal if deal_raw else None
-    )
-    return updated_clauses, latest_deal
+    deps: Deps, run_id: str, document_id: str, payload: ConfirmRequest
+) -> None:
+    handles = {"document_id": document_id, "run_id": run_id}
+    for item in payload.clauses:
+        await _call_tool(
+            deps, "confirm_value", handles | item.model_dump(mode="json"), ConfirmResult
+        )
+    for deal_item in payload.deal_terms:
+        await _call_tool(
+            deps, "supply_deal_term", handles | deal_item.model_dump(mode="json"), DealResult
+        )
+
+
+def _what_was_saved(
+    payload: ConfirmRequest, written: list[TraceRecord], readings: tuple[ClauseReading, ...]
+) -> str:
+    clauses = {reading.clause.clause_id: reading.clause for reading in readings}
+
+    def label(attribute: str, clause_id: str) -> str:
+        clause = clauses[clause_id]
+        series = clause.series or "series not stated"
+        return f"{attribute} ({clause.clause_type}, {series})".replace("_", " ")
+
+    saved_clauses = {(r.clause_id, r.input["attribute"]) for r in written if r.clause_id}
+    saved_deal = {r.input["name"] for r in written if r.step == "supply_deal_term"}
+    saved: list[str] = []
+    lost: list[str] = []
+    for item in payload.clauses:
+        kept = (item.clause_id, item.attribute) in saved_clauses
+        (saved if kept else lost).append(label(item.attribute, item.clause_id))
+    for deal_item in payload.deal_terms:
+        (saved if deal_item.name in saved_deal else lost).append(deal_item.name.replace("_", " "))
+    return f"Saved: {', '.join(saved) or 'nothing'}. Not saved: {', '.join(lost) or 'nothing'}."
 
 
 def _confirm_work(
@@ -543,19 +586,27 @@ def _confirm_work(
     field_errors = _validate_confirm(records, parsed.text, payload)
     if field_errors:
         return field_errors
-    updated_clauses, latest_deal = anyio.run(
-        lambda: _apply_confirm(deps, run_id, base_result.document_id, payload)
-    )
-    if latest_deal is None:
-        _, _, latest_deal = _prior_deal(records)
-    readings = tuple(
-        _updated_reading(updated_clauses[r.clause.clause_id], parsed.text, deps.check_policy)
-        if r.clause.clause_id in updated_clauses
-        else r
-        for r in base_result.readings
-    )
-    warnings = tuple(dict.fromkeys(w for res in updated_clauses.values() for w in res.warnings))
+    failure: _Refused | None = None
+    try:
+        anyio.run(lambda: _apply_confirm(deps, run_id, base_result.document_id, payload))
+    except _Refused as refusal:
+        failure = refusal
+    # the trace says what was stored, also when a later write failed
     after_records = traces.read(run_id, deps.runs)
+    written = after_records[len(records) :]
+    saved = {r.clause_id for r in written if r.step == "confirm_value" and r.clause_id}
+    readings = _readings_after(
+        base_result.readings, after_records, saved, parsed.text, deps.check_policy
+    )
+    _, _, latest_deal = _prior_deal(after_records)
+    warnings = tuple(
+        dict.fromkeys(
+            note
+            for reading in readings
+            for note in _cross_clause_notes(reading, readings)
+            if note != UNNAMED_TERMS
+        )
+    )
     ocr_doubts = _ocr_doubts(
         deps,
         run_id,
@@ -574,6 +625,11 @@ def _confirm_work(
     )
     updated_result = base_result.model_copy(update={"readings": readings, "ocr_doubts": ocr_doubts})
     job.latest_result = updated_result
+    if failure is not None:
+        reason = str(failure)
+        if reason == _NOT_PROCESSED:
+            reason = "The answers could not all be saved. The server log has the reason"
+        raise _Refused(f"{reason}. {_what_was_saved(payload, written, readings)}") from failure
     return ConfirmResponse(
         result=updated_result, deal=latest_deal, deal_doubts=deal_doubts, warnings=warnings
     )
@@ -626,12 +682,14 @@ def create_app(
         future = job.future
         if future is None or not future.done() or future.exception() is not None:
             raise HTTPException(409, _NOT_READY)
-        records = _read_trace(job, run_id) or []
+        records = _read_trace(job, run_id)
         result = job.latest_result if job.latest_result is not None else future.result()
         has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())
         if records == [] or not has_file:
             jobs.pop(run_id, None)
             raise HTTPException(404, _GONE)
+        if records is None:
+            raise HTTPException(503, _BUSY)
         if result.status != "ok":
             raise HTTPException(409, _NOT_READY)
         return job, records, result
@@ -704,28 +762,16 @@ def create_app(
             job.future = None
             return RunState(run_id=run_id, state="failed", steps=job.steps, error=message)
         result = job.latest_result if job.latest_result is not None else future.result()
-        # no sqlite here unless a finished run has an OCR doubt whose image URL must be verified
+        # no sqlite here: it stays on the worker, which can be busy with another upload
         has_file = result.status != "ok" or (job.upload is not None and job.upload.is_file())
         if records == [] or not has_file:
             jobs.pop(run_id, None)
             raise HTTPException(404, _GONE)
-        if result.status == "ok" and records is not None and _has_clause_ocr_doubt(records):
-            doubts = worker.submit(
-                lambda: _ocr_doubts(
-                    deps(),
-                    run_id,
-                    result.document_id,
-                    records,
-                    scope="clause",
-                    unresolved=_unresolved_map(result.readings),
-                )
-            ).result()
-            result = result.model_copy(update={"ocr_doubts": doubts})
         return RunState(run_id=run_id, state="done", steps=job.steps, result=result)
 
     @app.get(
         "/api/runs/{run_id}/pages/{page_number}",
-        responses={404: {"model": Problem}, 409: {"model": Problem}},
+        responses={code: {"model": Problem} for code in (404, 409, 503)},
     )
     def page_image(run_id: RunId, page_number: int = ApiPath(ge=1)) -> Response:
         _, _, result = _live_run(run_id)
@@ -762,6 +808,7 @@ def create_app(
             404: {"model": Problem},
             409: {"model": Problem},
             422: {"model": ValidationProblem},
+            503: {"model": Problem},
         },
     )
     def confirm(run_id: RunId, payload: ConfirmRequest) -> ConfirmResponse | JSONResponse:
