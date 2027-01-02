@@ -7,6 +7,7 @@ import { PayoutSimulator } from "./payout-simulator";
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 const OK_CONTEXT = {
@@ -16,6 +17,7 @@ const OK_CONTEXT = {
   has_deal_terms: true,
   reason: null,
   missing: [],
+  conflicts: [],
   invested: "4000000",
   ownership: "0.2",
   currency: "USD",
@@ -87,7 +89,8 @@ test("missing deal terms shows what is missing instead of the slider and chart, 
         benchmark_conversion_point: null,
       }),
     )
-    .mockResolvedValueOnce(jsonResponse({ document_id: "d", run_id: "r1", deal: {}, dropped: [] }))
+    .mockResolvedValueOnce(jsonResponse({ run_id: "r1", state: "running", error: null }, 202))
+    .mockResolvedValueOnce(jsonResponse({ run_id: "r1", state: "done", error: null }))
     .mockResolvedValueOnce(jsonResponse(OK_CONTEXT));
   vi.stubGlobal("fetch", fetchMock);
 
@@ -102,8 +105,14 @@ test("missing deal terms shows what is missing instead of the slider and chart, 
 
   await userEvent.click(screen.getByRole("button", { name: /read deal numbers/i }));
 
-  expect(await screen.findByLabelText(/choose an exit value/i)).toBeTruthy();
-  expect(fetchMock).toHaveBeenCalledWith("/api/runs/r1/deal", { method: "POST" });
+  expect(screen.getByRole("button", { name: /reading deal numbers/i })).toBeTruthy();
+  const slider = await screen.findByLabelText(/choose an exit value/i, {}, { timeout: 5000 });
+  expect(slider).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/api/runs/r1/deal",
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(fetchMock).toHaveBeenCalledTimes(4);
 });
 
 test("missing valuation shows what is missing instead of the chart and does not offer extraction again", async () => {
@@ -360,4 +369,121 @@ test("renders dynamic holder rows for multi-holder responses", async () => {
   expect(within(table).getByRole("rowheader", { name: "Series A" })).toBeTruthy();
   expect(within(table).getByRole("rowheader", { name: "common" })).toBeTruthy();
   expect(within(table).getByText("-EUR 2,000,000")).toBeTruthy();
+});
+
+const NO_DEAL_CONTEXT = {
+  ...OK_CONTEXT,
+  status: "missing_evidence",
+  has_deal_terms: false,
+  reason: "deal terms have not been read yet",
+};
+
+test("a failed extraction is shown, and a lost poll is asked again", async () => {
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(jsonResponse(NO_DEAL_CONTEXT))
+    .mockResolvedValueOnce(jsonResponse({ run_id: "r1", state: "running", error: null }, 202))
+    .mockRejectedValueOnce(new TypeError("fetch failed"))
+    .mockResolvedValueOnce(
+      jsonResponse({ run_id: "r1", state: "failed", error: "the language model is unavailable" }),
+    );
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+  await userEvent.click(await screen.findByRole("button", { name: /read deal numbers/i }));
+
+  const alert = await screen.findByRole("alert", {}, { timeout: 5000 });
+  expect(alert.textContent).toBe("the language model is unavailable");
+  const button = screen.getByRole("button", { name: /^read deal numbers$/i });
+  expect(button.getAttribute("aria-disabled")).toBe("false");
+}, 10_000);
+
+test("polling stops when the simulator is removed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(jsonResponse(NO_DEAL_CONTEXT))
+    .mockImplementation(async () => jsonResponse({ run_id: "r1", state: "running", error: null }));
+  vi.stubGlobal("fetch", fetchMock);
+
+  const { unmount } = render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+  fireEvent.click(await screen.findByRole("button", { name: /read deal numbers/i }));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  unmount();
+  await vi.advanceTimersByTimeAsync(5000);
+
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+test("a failed first load can be tried again", async () => {
+  const fetchMock = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError("fetch failed"))
+    .mockResolvedValueOnce(jsonResponse(OK_CONTEXT));
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+
+  expect(await screen.findByLabelText(/choose an exit value/i)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a failed payout request can be tried again at exit value 0", async () => {
+  let posts = 0;
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (!init || init.method !== "POST") return jsonResponse(OK_CONTEXT);
+    posts += 1;
+    if (posts === 1) return jsonResponse({ detail: "The database is unavailable" }, 502);
+    return jsonResponse(payoutBody("0", "0", "0", "0", "0", "0", "0"));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+  await userEvent.click(await screen.findByLabelText(/choose an exit value/i));
+  expect((await screen.findByRole("alert")).textContent).toBe("The database is unavailable");
+  await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+
+  expect(await screen.findByRole("table", { name: /payout at \$0/i })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /try again/i })).toBeNull();
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/api/runs/r1/payout",
+    expect.objectContaining({ body: JSON.stringify({ clause_id: "lp-1", exit_value: "0" }) }),
+  );
+});
+
+test("conflicting amounts are shown as a conflict and not as missing", async () => {
+  const stated = (value: string, currency: string, quote: string) => ({
+    value,
+    currency,
+    evidence: { quote, span: { start: 0, end: quote.length } },
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValueOnce(
+      jsonResponse({
+        ...OK_CONTEXT,
+        status: "conflict_detected",
+        reason: "pre-money plus invested is not the stated post-money",
+        conflicts: [
+          { name: "invested", stated: stated("4000000", "USD", "Investment: $4,000,000") },
+          { name: "pre_money", stated: stated("16000000", "EUR", "Pre-Money: EUR 16,000,000") },
+          { name: "post_money", stated: { value: "30000000", currency: "USD", evidence: null } },
+        ],
+      }),
+    ),
+  );
+
+  render(<PayoutSimulator runId="r1" clauseId="lp-1" />);
+
+  expect(await screen.findByText(/is not the stated post-money/i)).toBeTruthy();
+  const list = screen.getByRole("list", { name: /conflicting amounts/i });
+  expect(within(list).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    "Invested amount: $4,000,000 (“Investment: $4,000,000”)",
+    "Pre-money valuation: EUR 16,000,000 (“Pre-Money: EUR 16,000,000”)",
+    "Post-money valuation: $30,000,000 (entered by you)",
+  ]);
+  expect(screen.getAllByRole("list")).toHaveLength(1);
+  expect(screen.queryByRole("slider")).toBeNull();
 });
