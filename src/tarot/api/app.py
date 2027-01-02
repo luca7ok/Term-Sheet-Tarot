@@ -4,13 +4,16 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
+from threading import Lock
+from typing import Annotated
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import anyio
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -24,6 +27,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from tarot import traces
 from tarot.api.models import (
+    DealState,
     PayoutContext,
     PayoutRequest,
     PayoutResponse,
@@ -34,6 +38,7 @@ from tarot.api.models import (
     UploadResult,
 )
 from tarot.api.payout import build_payout_context, compute_payout
+from tarot.ingest.parse import Store
 from tarot.llm import LlmClient, LlmError
 from tarot.mcp_server.server import (
     POLICY_DOWN_REFUSAL,
@@ -59,10 +64,6 @@ log = logging.getLogger(__name__)
 
 class _Refused(Exception):
     """The message is written for the user and names no server path."""
-
-
-class _DocumentChanged(Exception):
-    """The stored document text no longer matches the run's recorded digest."""
 
 
 def _too_large(max_bytes: int) -> str:
@@ -141,9 +142,11 @@ class _Job:
     def __init__(self) -> None:
         self.runs: Path | None = None
         self.upload: Path | None = None
+        self.database: Path | None = None
         self.steps: tuple[StepDone, ...] = ()
         self.error: str | None = None
         self.future: Future[UploadResult] | None = None
+        self.deal: Future[DealResult] | None = None
 
 
 def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
@@ -153,6 +156,21 @@ def _finish(run_id: str, job: _Job, future: Future[UploadResult]) -> None:
         log.error("run %s failed: %s (cause: %r)", run_id, detail, type(error.__cause__))
         job.error = _message(error)
         job.future = None
+
+
+def _log_deal_failure(run_id: str, future: Future[DealResult]) -> None:
+    if (error := future.exception()) is not None:
+        # types only for the rest: their text can quote the document
+        detail = str(error) if isinstance(error, _Refused | LlmError) else type(error).__name__
+        log.error("the deal numbers of run %s were not read: %s", run_id, detail)
+
+
+def _deal_state(run_id: str, future: Future[DealResult]) -> DealState:
+    if not future.done():
+        return DealState(run_id=run_id, state="running")
+    if (error := future.exception()) is not None:
+        return DealState(run_id=run_id, state="failed", error=_message(error))
+    return DealState(run_id=run_id, state="done")
 
 
 def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadResult:
@@ -181,6 +199,10 @@ def _read_upload(deps: Deps, content: bytes, path: Path, run_id: str) -> UploadR
     )
 
 
+async def _raw_body(request: Request) -> bytes:
+    return await request.body()
+
+
 def create_app(
     deps_factory: Callable[[], Deps] = default_deps, *, max_bytes: int = MAX_UPLOAD_BYTES
 ) -> FastAPI:
@@ -191,8 +213,9 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: object, exc: RequestValidationError) -> JSONResponse:
-        # Python's json.loads accepts bare NaN/Infinity; encoding them back would raise 500
-        errors = jsonable_encoder(exc.errors(), custom_encoder={float: lambda v: str(v)})
+        # the input can be bytes or NaN, which JSON cannot hold, and it must not be echoed
+        errors = [{k: v for k, v in error.items() if k != "input"} for error in exc.errors()]
+        errors = jsonable_encoder(errors, custom_encoder={float: lambda v: str(v)})
         return JSONResponse({"detail": errors}, status_code=422)
 
     deps = cache(deps_factory)
@@ -200,6 +223,7 @@ def create_app(
     worker = ThreadPoolExecutor(max_workers=1)
     # shortcut: jobs live in memory until restart, drop old ones when a server runs for long
     jobs: dict[str, _Job] = {}
+    deal_lock = Lock()
 
     def work(job: _Job, content: bytes, suffix: str, run_id: str) -> UploadResult:
         try:
@@ -209,6 +233,7 @@ def create_app(
                 "The server could not start: a required service or file is not available"
             ) from error
         job.runs = d.runs
+        job.database = Path(d.store.db.execute("PRAGMA database_list").fetchone()[2])
         job.upload = d.upload_dir / f"{uuid4().hex}{suffix}"
         return _read_upload(d, content, job.upload, run_id)
 
@@ -298,53 +323,62 @@ def create_app(
             raise HTTPException(404, _GONE)
         return job, result, records
 
-    def open_document_text(document_id: str, run_id: str, records: list[TraceRecord]) -> str:
+    def open_document_text(job: _Job, document_id: str, records: list[TraceRecord]) -> str:
         if any(r.step == "extract" and r.text_sha256 is None for r in records):
             raise HTTPException(
                 409, "The run does not record which document text it read: upload again"
             )
-
-        def read_and_verify() -> str:
-            parsed = deps().store.get(document_id)
-            if parsed is None:
-                raise _Refused(_GONE)
-            digest = sha256_hex(parsed.text)
-            if any(r.text_sha256 not in (None, digest) for r in records):
-                raise _DocumentChanged(
-                    "The document has changed since this run started: upload again"
-                )
-            return parsed.text
-
+        assert job.database is not None
         try:
-            return worker.submit(read_and_verify).result()
-        except _Refused as error:
-            raise HTTPException(404, str(error)) from error
-        except _DocumentChanged as error:
-            raise HTTPException(409, str(error)) from error
+            # its own connection: the worker's belongs to that thread, which an upload can hold
+            store = Store(job.database)
+            with closing(store.db):
+                parsed = store.get(document_id)
+        except sqlite3.Error as error:
+            raise HTTPException(502, _message(error)) from error
+        if parsed is None:
+            raise HTTPException(404, _GONE)
+        digest = sha256_hex(parsed.text)
+        if any(r.text_sha256 not in (None, digest) for r in records):
+            raise HTTPException(
+                409, "The document has changed since this run started: upload again"
+            )
+        return parsed.text
 
     @app.post(
         "/api/runs/{run_id}/deal",
-        responses={code: {"model": Problem} for code in (404, 409, 502)},
+        status_code=202,
+        responses={code: {"model": Problem} for code in (404, 409)},
     )
-    def extract_deal(run_id: RunId) -> DealResult:
-        _, result, _ = finished_job(run_id)
+    def extract_deal(run_id: RunId) -> DealState:
+        job, result, _ = finished_job(run_id)
 
         def run_on_worker() -> DealResult:
-            d = deps()
-            return anyio.run(_call_extract_deal, d, result.document_id, run_id)
+            return anyio.run(_call_extract_deal, deps(), result.document_id, run_id)
 
-        try:
-            return worker.submit(run_on_worker).result()
-        except (_Refused, LlmError, ApiException, sqlite3.Error) as error:
-            raise HTTPException(502, _message(error)) from error
+        with deal_lock:
+            future = job.deal
+            if future is None or future.done():
+                future = job.deal = worker.submit(run_on_worker)
+                future.add_done_callback(partial(_log_deal_failure, run_id))
+        return _deal_state(run_id, future)
+
+    @app.get("/api/runs/{run_id}/deal", responses={404: {"model": Problem}})
+    def deal_state(run_id: RunId) -> DealState:
+        job = jobs.get(run_id)
+        if job is None:
+            raise HTTPException(404, "Unknown run. The server may have restarted: upload again")
+        if job.deal is None:
+            raise HTTPException(404, "The deal numbers of this run were not requested")
+        return _deal_state(run_id, job.deal)
 
     @app.get(
         "/api/runs/{run_id}/payout",
-        responses={code: {"model": Problem} for code in (404, 409)},
+        responses={code: {"model": Problem} for code in (404, 409, 502)},
     )
     def payout_context(run_id: RunId, clause_id: str) -> PayoutContext:
-        _, result, records = finished_job(run_id)
-        document_text = open_document_text(result.document_id, run_id, records)
+        job, result, records = finished_job(run_id)
+        document_text = open_document_text(job, result.document_id, records)
         context = build_payout_context(run_id, clause_id, records, document_text)
         if context is None:
             raise HTTPException(404, "Unknown clause in this run")
@@ -352,7 +386,7 @@ def create_app(
 
     @app.post(
         "/api/runs/{run_id}/payout",
-        responses={code: {"model": Problem} for code in (404, 409, 422)},
+        responses={code: {"model": Problem} for code in (404, 409, 422, 502)},
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -375,14 +409,15 @@ def create_app(
             }
         },
     )
-    async def simulate_clause_payout(run_id: RunId, request: Request) -> PayoutResponse:
-        _, result, records = finished_job(run_id)
-        raw_body = await request.body()
+    def simulate_clause_payout(
+        run_id: RunId, raw_body: Annotated[bytes, Depends(_raw_body)]
+    ) -> PayoutResponse:
+        job, result, records = finished_job(run_id)
         try:
             payload = PayoutRequest.model_validate_json(raw_body)
         except ValidationError as error:
             raise RequestValidationError(error.errors()) from error
-        document_text = open_document_text(result.document_id, run_id, records)
+        document_text = open_document_text(job, result.document_id, records)
         payout = compute_payout(
             run_id,
             payload.clause_id,

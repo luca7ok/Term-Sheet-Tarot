@@ -6,7 +6,7 @@ from pydantic import BeforeValidator, Field, StrictBool
 
 from tarot.policy import PolicyResult
 from tarot.schemas import RunId, Status, TarotModel
-from tarot.schemas.deal import DealTermName
+from tarot.schemas.deal import DealTermName, StatedValue
 from tarot.schemas.scoring import Money, NonEmpty, PayoutResult
 from tarot.slice.run import ClauseReading
 
@@ -46,9 +46,20 @@ class RunState(TarotModel):
     result: UploadResult | None = None
 
 
+class DealState(TarotModel):
+    run_id: RunId
+    state: Literal["running", "done", "failed"]
+    error: str | None = None
+
+
 class PayoutRequest(TarotModel):
     clause_id: NonEmpty
     exit_value: Annotated[Money, Field(ge=0), BeforeValidator(_plain_non_negative_money)]
+
+
+class ConflictingAmount(TarotModel):
+    name: DealTermName
+    stated: StatedValue
 
 
 class PayoutContext(TarotModel):
@@ -58,6 +69,7 @@ class PayoutContext(TarotModel):
     has_deal_terms: StrictBool
     reason: str | None = None
     missing: tuple[DealTermName, ...] = ()
+    conflicts: tuple[ConflictingAmount, ...] = ()
     invested: Decimal | None = None
     ownership: Decimal | None = None
     currency: str | None = None

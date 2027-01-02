@@ -45,7 +45,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Deal State */
+        get: operations["deal_state_api_runs__run_id__deal_get"];
         put?: never;
         /** Extract Deal */
         post: operations["extract_deal_api_runs__run_id__deal_post"];
@@ -189,73 +190,28 @@ export interface components {
             /** Section */
             section?: string | null;
         };
-        /** DealResult */
-        DealResult: {
-            /** Document Id */
-            document_id: string;
+        /** ConflictingAmount */
+        ConflictingAmount: {
+            name: components["schemas"]["DealTermName"];
+            stated: components["schemas"]["StatedValue"];
+        };
+        /** DealState */
+        DealState: {
             /** Run Id */
             run_id: string;
-            deal: components["schemas"]["DealTerms"];
             /**
-             * Dropped
-             * @description What the user had given before this new extraction and no longer counts
-             * @default []
+             * State
+             * @enum {string}
              */
-            dropped: components["schemas"]["SuppliedDealValue"][];
-        };
-        /** DealTerm */
-        DealTerm: {
-            status: components["schemas"]["Status"];
-            stated?: components["schemas"]["StatedValue"] | null;
-            /**
-             * Candidates
-             * @description Every value found, when the document does not settle on one
-             * @default []
-             */
-            candidates: components["schemas"]["StatedValue"][];
-            /**
-             * User Supplied
-             * @description The user typed this value
-             * @default false
-             */
-            user_supplied: boolean;
-            /**
-             * User Confirmed
-             * @description The user chose this value from those in the document
-             * @default false
-             */
-            user_confirmed: boolean;
-            /** Reason */
-            reason?: string | null;
+            state: "running" | "done" | "failed";
+            /** Error */
+            error?: string | null;
         };
         /**
          * DealTermName
          * @enum {string}
          */
         DealTermName: "company_name" | "round" | "series" | "invested" | "pre_money" | "post_money" | "share_price" | "shares_purchased" | "fully_diluted_shares";
-        /** DealTerms */
-        DealTerms: {
-            /** Document Id */
-            document_id: string;
-            status: components["schemas"]["Status"];
-            /** Terms */
-            terms: {
-                [key: string]: components["schemas"]["DealTerm"];
-            };
-            /**
-             * Missing
-             * @description Every value that the user still has to give, choose or correct
-             */
-            missing: components["schemas"]["DealTermName"][];
-            conflict?: components["schemas"]["ValuationConflict"] | null;
-            /**
-             * Ownership
-             * @description Share of the company bought in this round, computed by code
-             */
-            ownership?: string | null;
-            /** Ownership Reason */
-            ownership_reason?: string | null;
-        };
         /**
          * DividendsIncluded
          * @enum {string}
@@ -398,6 +354,11 @@ export interface components {
              * @default []
              */
             missing: components["schemas"]["DealTermName"][];
+            /**
+             * Conflicts
+             * @default []
+             */
+            conflicts: components["schemas"]["ConflictingAmount"][];
             /** Invested */
             invested?: string | null;
             /** Ownership */
@@ -581,14 +542,6 @@ export interface components {
          * @enum {string}
          */
         Suit: "pentacles" | "swords" | "wands";
-        /** SuppliedDealValue */
-        SuppliedDealValue: {
-            name: components["schemas"]["DealTermName"];
-            /** Value */
-            value: string;
-            /** Currency */
-            currency: string | null;
-        };
         /** UploadAccepted */
         UploadAccepted: {
             /** Run Id */
@@ -622,17 +575,6 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
-        };
-        /** ValuationConflict */
-        ValuationConflict: {
-            /** Pre Money */
-            pre_money: string;
-            /** Invested */
-            invested: string;
-            /** Stated Post Money */
-            stated_post_money: string;
-            /** Computed Post Money */
-            computed_post_money: string;
         };
         /**
          * VetoMatter
@@ -762,7 +704,7 @@ export interface operations {
             };
         };
     };
-    extract_deal_api_runs__run_id__deal_post: {
+    deal_state_api_runs__run_id__deal_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -779,7 +721,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DealResult"];
+                    "application/json": components["schemas"]["DealState"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    extract_deal_api_runs__run_id__deal_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DealState"];
                 };
             };
             /** @description Not Found */
@@ -807,15 +789,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-            /** @description Bad Gateway */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -869,6 +842,15 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     simulate_clause_payout_api_runs__run_id__payout_post: {
@@ -918,6 +900,15 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

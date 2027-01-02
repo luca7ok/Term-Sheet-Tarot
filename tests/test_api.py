@@ -7,7 +7,9 @@ import sqlite3
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import anyio
 import httpx
@@ -26,7 +28,7 @@ from test_slice import (
 
 from tarot.api.app import create_app
 from tarot.ingest.parse import Store
-from tarot.llm import LlmClient
+from tarot.llm import LlmClient, LlmError
 from tarot.policy import PolicyResult, PolicyServiceError
 from tarot.retention import Places, delete_document, expire_uploads
 
@@ -536,6 +538,15 @@ def payout_client(tmp_path, clause_replies=None, deal_reply=None):
     return make_client(tmp_path, factory=deps_with(tmp_path, attach_router))
 
 
+def finished_deal(client, run_id):
+    for _ in range(500):
+        state = client.get(f"/api/runs/{run_id}/deal").json()
+        if state["state"] != "running":
+            return state
+        time.sleep(0.01)
+    raise AssertionError("the deal numbers were never read")
+
+
 def upload_with_deal(client, text=f"{SPEC_CLAUSE}\n\n{SPEC_DEAL}", *, extract_deal=True):
     state = read(client, text)
     assert state["state"] == "done"
@@ -543,7 +554,8 @@ def upload_with_deal(client, text=f"{SPEC_CLAUSE}\n\n{SPEC_DEAL}", *, extract_de
     clause_id = state["result"]["readings"][0]["clause"]["clause_id"]
     if extract_deal:
         deal_response = client.post(f"/api/runs/{run_id}/deal")
-        assert deal_response.status_code == 200, deal_response.text
+        assert deal_response.status_code == 202, deal_response.text
+        assert finished_deal(client, run_id) == {"run_id": run_id, "state": "done", "error": None}
     return run_id, clause_id, state
 
 
@@ -914,3 +926,219 @@ def test_payout_for_two_preferred_series_is_skipped(tmp_path):
 
     assert context["status"] == "needs_review"
     assert "other preferred stock" in context["reason"]
+
+
+def hold_model_calls(monkeypatch, marker):
+    """Returns (held, release, calls). Model calls with the marker wait for the release."""
+    held, release, calls = threading.Event(), threading.Event(), []
+    answer = LlmClient.complete_json
+
+    def wait(self, messages, schema):
+        if marker in json.dumps(messages):
+            calls.append(marker)
+            held.set()
+            release.wait(30)
+        return answer(self, messages, schema)
+
+    monkeypatch.setattr(LlmClient, "complete_json", wait)
+    return held, release, calls
+
+
+def test_payouts_and_polls_answer_while_an_upload_waits_for_the_model(tmp_path, monkeypatch):
+    # one event loop for every request, as on the real server
+    with payout_client(tmp_path) as client, ThreadPoolExecutor() as pool:
+        run_id, clause_id, _ = upload_with_deal(client)
+        held, release, _ = hold_model_calls(monkeypatch, "Second upload")
+        second = upload(client, f"{SPEC_CLAUSE} Second upload.").json()["run_id"]
+        try:
+            assert held.wait(10)
+            url = f"/api/runs/{run_id}/payout"
+            body = {"clause_id": clause_id, "exit_value": "10000000"}
+            post = pool.submit(client.post, url, json=body)
+            context = pool.submit(client.get, url, params={"clause_id": clause_id})
+            poll = pool.submit(client.get, f"/api/runs/{second}")
+
+            assert post.result(5).json()["result"]["payouts"]["common"] == "3200000.000000"
+            assert context.result(5).json()["status"] == "ok"
+            assert poll.result(5).json()["state"] == "running"
+        finally:
+            release.set()
+        assert finished(client, second)["state"] == "done"
+
+
+def test_a_second_deal_request_during_extraction_does_not_start_another(tmp_path, monkeypatch):
+    client = payout_client(tmp_path)
+    run_id, _, _ = upload_with_deal(client, extract_deal=False)
+    assert client.get(f"/api/runs/{run_id}/deal").status_code == 404
+    held, release, calls = hold_model_calls(monkeypatch, "numbers of the deal")
+    running = {"run_id": run_id, "state": "running", "error": None}
+    with ThreadPoolExecutor() as pool:
+        try:
+            first = pool.submit(client.post, f"/api/runs/{run_id}/deal").result(5)
+            assert held.wait(10)
+            second = pool.submit(client.post, f"/api/runs/{run_id}/deal").result(5)
+            assert (first.status_code, first.json()) == (202, running)
+            assert (second.status_code, second.json()) == (202, running)
+            assert client.get(f"/api/runs/{run_id}/deal").json() == running
+        finally:
+            release.set()
+    assert finished_deal(client, run_id)["state"] == "done"
+    steps = [step["step"] for step in client.get(f"/api/runs/{run_id}").json()["steps"]]
+    assert (len(calls), steps.count("extract_deal_terms")) == (1, 1)
+
+
+def test_a_failed_deal_extraction_is_reported_and_can_be_started_again(tmp_path, monkeypatch):
+    client = payout_client(tmp_path)
+    run_id, _, _ = upload_with_deal(client, extract_deal=False)
+
+    def down(self, messages, schema):
+        raise LlmError("http://internal:8000 did not answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LlmClient, "complete_json", down)
+        assert client.post(f"/api/runs/{run_id}/deal").status_code == 202
+        failed = finished_deal(client, run_id)
+
+    assert failed["state"] == "failed"
+    assert failed["error"] == "the language model is unavailable: nothing was extracted"
+    assert client.post(f"/api/runs/{run_id}/deal").status_code == 202
+    assert finished_deal(client, run_id)["state"] == "done"
+
+
+def deal_of(invested, pre_money, post_money):
+    """The text and the model reply of a deal. A None amount is left out."""
+    labels = {
+        "invested": ("Investment Amount", invested),
+        "pre_money": ("Pre-Money Valuation", pre_money),
+        "post_money": ("Post-Money Valuation", post_money),
+    }
+    lines = {name: f"{label}: {text}" for name, (label, text) in labels.items() if text}
+    reply = {k: v for k, v in SPEC_DEAL_REPLY.items() if k not in labels}
+    for name, line in lines.items():
+        reply[name] = [{"value": re.sub(r"\D", "", line), "quote": line}]
+    text = "Company: Acme, Inc.\nRound: Series A\n" + "\n".join(lines.values()) + "\n"
+    return text, reply
+
+
+@pytest.mark.parametrize(
+    ("invested", "post_money", "point"),
+    [
+        ("$5,000,000", "$30,000,000", "30000000"),
+        ("$1,000,000", "$6,000,000", "6000000"),
+        ("$2,000,000", "$6,000,000", "6000000"),
+    ],
+)
+def test_the_conversion_point_is_exact_for_a_repeating_ownership(
+    tmp_path, invested, post_money, point
+):
+    text, reply = deal_of(invested, None, post_money)
+    client = payout_client(tmp_path, clause_replies={"one times": ONE_X_REPLY}, deal_reply=reply)
+    run_id, clause_id, _ = upload_with_deal(client, f"{ONE_X}\n\n{text}")
+
+    context = client.get(f"/api/runs/{run_id}/payout", params={"clause_id": clause_id}).json()
+    result = client.post(
+        f"/api/runs/{run_id}/payout", json={"clause_id": clause_id, "exit_value": point}
+    ).json()["result"]
+
+    assert context["conversion_point"] == point
+    assert context["benchmark_conversion_point"] == point
+    for key in ("payouts", "benchmark_payouts"):
+        assert sum(Decimal(v) for v in result[key].values()) == Decimal(point)
+
+
+@pytest.mark.parametrize(
+    ("amounts", "status", "reason", "conflicts"),
+    [
+        (
+            ("$4,000,000", "$16,000,000", "$30,000,000"),
+            "conflict_detected",
+            "pre-money plus invested is not the stated post-money",
+            [
+                ("invested", "4000000", "USD"),
+                ("pre_money", "16000000", "USD"),
+                ("post_money", "30000000", "USD"),
+            ],
+        ),
+        (
+            ("$4,000,000", "EUR 16,000,000", None),
+            "needs_review",
+            "the invested amount and the valuation are in different currencies",
+            [("invested", "4000000", "USD"), ("pre_money", "16000000", "EUR")],
+        ),
+        (
+            ("$40,000,000", None, "$30,000,000"),
+            "needs_review",
+            "the invested amount is larger than the post-money valuation",
+            [("invested", "40000000", "USD"), ("post_money", "30000000", "USD")],
+        ),
+    ],
+)
+def test_contradictory_deal_numbers_are_not_reported_as_missing(
+    tmp_path, amounts, status, reason, conflicts
+):
+    text, reply = deal_of(*amounts)
+    client = payout_client(tmp_path, deal_reply=reply)
+    run_id, clause_id, _ = upload_with_deal(client, f"{SPEC_CLAUSE}\n\n{text}")
+
+    context = client.get(f"/api/runs/{run_id}/payout", params={"clause_id": clause_id}).json()
+    payout = client.post(
+        f"/api/runs/{run_id}/payout", json={"clause_id": clause_id, "exit_value": "0"}
+    ).json()
+
+    assert (context["status"], context["reason"], context["missing"]) == (status, reason, [])
+    found = [
+        (c["name"], c["stated"]["value"], c["stated"]["currency"]) for c in context["conflicts"]
+    ]
+    assert found == conflicts
+    assert all(c["stated"]["evidence"]["quote"] in text for c in context["conflicts"])
+    assert (payout["status"], payout["reason"], payout["result"]) == (status, reason, None)
+
+
+def test_two_values_for_the_invested_amount_are_a_conflict(tmp_path):
+    text, reply = deal_of("$4,000,000", "$16,000,000", None)
+    other = "Aggregate Investment: $5,000,000"
+    reply["invested"].append({"value": "5000000", "quote": other})
+    client = payout_client(tmp_path, deal_reply=reply)
+    run_id, clause_id, _ = upload_with_deal(client, f"{SPEC_CLAUSE}\n\n{text}{other}\n")
+
+    context = client.get(f"/api/runs/{run_id}/payout", params={"clause_id": clause_id}).json()
+
+    assert context["status"] == "conflict_detected"
+    assert "invested" not in context["missing"]
+    found = [(c["name"], c["stated"]["value"]) for c in context["conflicts"]]
+    assert found == [("invested", "4000000"), ("invested", "5000000")]
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b'{"clause_id": "my secret"', b'{"my": "secret"}'])
+def test_an_unreadable_payout_body_is_refused_without_an_echo(tmp_path, raw):
+    client = payout_client(tmp_path)
+    run_id, _, _ = upload_with_deal(client, extract_deal=False)
+
+    response = client.post(f"/api/runs/{run_id}/payout", content=raw)
+
+    assert response.status_code == 422
+    assert all("input" not in error for error in response.json()["detail"])
+    assert "secret" not in response.text
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_database_that_is_down_is_named_by_the_payout(tmp_path, monkeypatch, method):
+    client = payout_client(tmp_path)
+    run_id, clause_id, _ = upload_with_deal(client)
+
+    def locked(self, document_id):
+        raise sqlite3.OperationalError("database is locked at /private/tarot.db")
+
+    monkeypatch.setattr(Store, "get", locked)
+    url = f"/api/runs/{run_id}/payout"
+    if method == "GET":
+        response = client.get(url, params={"clause_id": clause_id})
+    else:
+        response = client.post(url, json={"clause_id": clause_id, "exit_value": "0"})
+
+    assert (response.status_code, response.json()) == (
+        502,
+        {"detail": "The database is unavailable"},
+    )
+    declared = client.get("/openapi.json").json()["paths"]["/api/runs/{run_id}/payout"]
+    assert "502" in declared[method.lower()]["responses"]

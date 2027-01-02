@@ -1,12 +1,12 @@
 """Pure helpers that turn a run trace and W2-21 deal terms into payout context and results."""
 
 import json
-from decimal import ROUND_CEILING, ROUND_DOWN, Context, Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from typing import NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
-from tarot.api.models import PayoutContext, PayoutResponse
+from tarot.api.models import ConflictingAmount, PayoutContext, PayoutResponse
 from tarot.ontology import ClauseType
 from tarot.schemas import Status, TraceRecord
 from tarot.schemas.deal import DealTermName, DealTerms
@@ -30,6 +30,7 @@ class _Prepared(NamedTuple):
     status: Status
     reason: str | None
     missing: tuple[DealTermName, ...] = ()
+    conflicts: tuple[ConflictingAmount, ...] = ()
     invested: Decimal | None = None
     ownership: Decimal | None = None
     currency: str | None = None
@@ -138,6 +139,22 @@ def _missing_for_payout(deal: DealTerms) -> tuple[DealTermName, ...]:
     return tuple(needed)
 
 
+def _conflicts(deal: DealTerms, needed: tuple[DealTermName, ...]) -> tuple[ConflictingAmount, ...]:
+    """A needed term that is stated but still in doubt contradicts another amount."""
+    return tuple(
+        ConflictingAmount(name=name, stated=stated)
+        for name in needed
+        for term in [deal.terms[name]]
+        for stated in (
+            term.candidates
+            if term.status is Status.conflict_detected
+            else (term.stated,)
+            if term.stated is not None
+            else ()
+        )
+    )
+
+
 def _prepare(
     run_id: str,
     records: list[TraceRecord],
@@ -186,24 +203,23 @@ def _prepare(
     invested_term = deal.terms[DealTermName.invested].stated
     invested_value = Decimal(invested_term.value) if invested_term is not None else None
     currency = invested_term.currency if invested_term is not None else None
-    missing = _missing_for_payout(deal)
-    if invested_term is None or DealTermName.invested in deal.missing:
-        return _Prepared(
-            clause,
-            True,
-            Status.missing_evidence,
-            deal.terms[DealTermName.invested].reason or "the invested amount is not settled",
-            missing=missing,
-            invested=invested_value,
-            currency=currency,
-        )
     if deal.ownership is None:
+        needed = _missing_for_payout(deal)
+        conflicts = _conflicts(deal, needed)
+        status = Status.missing_evidence
+        if deal.conflict or any(
+            deal.terms[name].status is Status.conflict_detected for name in needed
+        ):
+            status = Status.conflict_detected
+        elif conflicts:
+            status = Status.needs_review
         return _Prepared(
             clause,
             True,
-            Status.missing_evidence,
-            deal.ownership_reason,
-            missing=missing,
+            status,
+            deal.terms[DealTermName.invested].reason or deal.ownership_reason,
+            missing=tuple(name for name in needed if name not in {c.name for c in conflicts}),
+            conflicts=conflicts,
             invested=invested_value,
             currency=currency,
         )
@@ -221,7 +237,7 @@ def _prepare(
 def _conversion_point(multiple: Decimal, invested: Decimal, ownership: Decimal) -> Decimal | None:
     if invested <= 0 or ownership <= 0:
         return None
-    with localcontext(Context(prec=100, rounding=ROUND_DOWN)):
+    with localcontext(Context(prec=100, rounding=ROUND_HALF_EVEN)):
         point = (multiple * invested / ownership).quantize(MICRO)
     return _plain(point) if point <= _MONEY_MAX else None
 
@@ -262,6 +278,7 @@ def build_payout_context(
             has_deal_terms=prepared.has_deal_terms,
             reason=prepared.reason,
             missing=prepared.missing,
+            conflicts=prepared.conflicts,
             invested=_plain(prepared.invested) if prepared.invested is not None else None,
             ownership=_plain(prepared.ownership) if prepared.ownership is not None else None,
             currency=prepared.currency,
