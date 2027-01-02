@@ -38,6 +38,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{run_id}/deal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Deal State */
+        get: operations["deal_state_api_runs__run_id__deal_get"];
+        put?: never;
+        /** Extract Deal */
+        post: operations["extract_deal_api_runs__run_id__deal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{run_id}/payout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Payout Context */
+        get: operations["payout_context_api_runs__run_id__payout_get"];
+        put?: never;
+        /** Simulate Clause Payout */
+        post: operations["simulate_clause_payout_api_runs__run_id__payout_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{run_id}/pages/{page_number}": {
         parameters: {
             query?: never;
@@ -247,6 +283,11 @@ export interface components {
              */
             warnings: string[];
         };
+        /** ConflictingAmount */
+        ConflictingAmount: {
+            name: components["schemas"]["DealTermName"];
+            stated: components["schemas"]["StatedValue"];
+        };
         /** DealChoiceInput */
         DealChoiceInput: {
             name: components["schemas"]["DealTermName"];
@@ -263,6 +304,18 @@ export interface components {
              * @default []
              */
             ocr_doubts: components["schemas"]["OcrDoubt"][];
+        };
+        /** DealState */
+        DealState: {
+            /** Run Id */
+            run_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "running" | "done" | "failed";
+            /** Error */
+            error?: string | null;
         };
         /** DealTerm */
         DealTerm: {
@@ -470,6 +523,57 @@ export interface components {
             claims: components["schemas"]["Claim"][];
             /** Is Fallback */
             is_fallback: boolean;
+        };
+        /** PayoutContext */
+        PayoutContext: {
+            /** Run Id */
+            run_id: string;
+            /** Clause Id */
+            clause_id: string;
+            status: components["schemas"]["Status"];
+            /** Has Deal Terms */
+            has_deal_terms: boolean;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Missing
+             * @default []
+             */
+            missing: components["schemas"]["DealTermName"][];
+            /**
+             * Conflicts
+             * @default []
+             */
+            conflicts: components["schemas"]["ConflictingAmount"][];
+            /** Invested */
+            invested?: string | null;
+            /** Ownership */
+            ownership?: string | null;
+            /** Currency */
+            currency?: string | null;
+            /** Min Exit */
+            min_exit?: string | null;
+            /** Max Exit */
+            max_exit?: string | null;
+            /** Step */
+            step?: string | null;
+            /** Conversion Point */
+            conversion_point?: string | null;
+            /** Benchmark Conversion Point */
+            benchmark_conversion_point?: string | null;
+        };
+        /** PayoutResponse */
+        PayoutResponse: {
+            /** Run Id */
+            run_id: string;
+            /** Clause Id */
+            clause_id: string;
+            status: components["schemas"]["Status"];
+            /** Reason */
+            reason?: string | null;
+            /** Currency */
+            currency?: string | null;
+            result?: components["schemas"]["PayoutResult"] | null;
         };
         /**
          * PayoutResult
@@ -807,6 +911,220 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deal_state_api_runs__run_id__deal_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DealState"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    extract_deal_api_runs__run_id__deal_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DealState"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    payout_context_api_runs__run_id__payout_get: {
+        parameters: {
+            query: {
+                clause_id: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayoutContext"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    simulate_clause_payout_api_runs__run_id__payout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    clause_id: string;
+                    exit_value: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayoutResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

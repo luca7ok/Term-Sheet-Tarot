@@ -6,7 +6,7 @@ from pathlib import Path
 from qdrant_client import QdrantClient
 
 from tarot.ingest.chunk import chunk, qwen_token_counter
-from tarot.ingest.index import index_chunks, qwen_embedder
+from tarot.ingest.index import index_chunks, qwen_embedder, require_sparse_vector
 from tarot.ingest.parse import ParsedDocument, find_headings
 from tarot.schemas import ChunkingVariant, Document, DocumentSource, FileType, sha256_hex
 
@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> None:
     qdrant = QdrantClient(path=a.qdrant_path)
     count_tokens, embed = qwen_token_counter(), qwen_embedder()
     for v in map(ChunkingVariant, a.variants):
+        if qdrant.collection_exists(f"chunks_{v}"):
+            require_sparse_vector(qdrant, f"chunks_{v}")
         chunks = [c for d in docs for c in chunk(d, v, count_tokens)]
         ids = [d.document.document_id for d in docs]
         new = index_chunks(qdrant, chunks, embed, {}, variant=v, document_ids=ids)

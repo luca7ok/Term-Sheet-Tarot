@@ -780,6 +780,12 @@ test("Upload clears resolved deal OCR doubts, hides form, and displays warnings"
         { status: 200 },
       );
     }
+    if (path.startsWith("/api/runs/r1/payout?")) {
+      return new Response(
+        JSON.stringify({ status: "missing_evidence", has_deal_terms: true, missing: [], conflicts: [] }),
+        { status: 200 },
+      );
+    }
     return new Response("unexpected", { status: 500 });
   });
   vi.stubGlobal("fetch", fetch);

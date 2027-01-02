@@ -2,6 +2,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 
+import { PayoutSimulator } from "../payout/payout-simulator";
 import type { components } from "./api-types";
 import { ConfirmForm } from "./confirm-form";
 import { RiskTable } from "./risk-table";
@@ -104,6 +105,8 @@ export function Upload() {
   const [deal, setDeal] = useState<Schemas["DealTerms"] | null>(null);
   const [dealDoubts, setDealDoubts] = useState<Schemas["OcrDoubt"][]>([]);
   const [dealLoading, setDealLoading] = useState(false);
+  // a payout read before a save is out of date, so each change loads the simulators again
+  const [dealVersion, setDealVersion] = useState(0);
   const [savedNotice, setSavedNotice] = useState<Schemas["ConfirmResponse"] | null>(null);
   const [skippedGaps, setSkippedGaps] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -172,6 +175,7 @@ export function Upload() {
     if (response.deal) setDeal(response.deal);
     setDealDoubts(response.deal_doubts ?? []);
     setSavedNotice(response);
+    setDealVersion((version) => version + 1);
     setSkippedGaps(null);
   }
 
@@ -185,6 +189,7 @@ export function Upload() {
       setDeal(review.deal);
       setDealDoubts(review.ocr_doubts ?? []);
       setRun(state);
+      setDealVersion((version) => version + 1);
     } catch (problem) {
       if (currentRun.current !== runId) return;
       const reason = problem instanceof Refused ? problem.message : "The server could not be reached";
@@ -266,6 +271,21 @@ export function Upload() {
           onSkip={setSkippedGaps}
         />
       )}
+      {run?.state === "done" &&
+        run.result?.status === "ok" &&
+        !dealLoading &&
+        run.result.readings
+          .filter(
+            (reading) =>
+              reading.status === "ok" && reading.clause.clause_type === "liquidation_preference",
+          )
+          .map((reading) => (
+            <PayoutSimulator
+              key={`${reading.clause.clause_id}:${dealVersion}`}
+              runId={run.run_id}
+              clauseId={reading.clause.clause_id}
+            />
+          ))}
     </>
   );
 }

@@ -1,0 +1,4 @@
+variant: c2
+mode: dense
+k: 10
+qdrant_path: data/interim/e2/qdrant
